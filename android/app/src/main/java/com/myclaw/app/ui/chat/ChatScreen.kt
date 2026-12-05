@@ -797,7 +797,9 @@ private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: Stri
                     Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
                     Text(
                         when (state.status) {
-                            DownloadStatus.RUNNING -> "下载中 ${(state.progress * 100).toInt()}%"
+                            DownloadStatus.RUNNING ->
+                                if (state.progress < 0f) "下载中 · ${fmtBytes(state.bytes)}"
+                                else "下载中 ${(state.progress * 100).toInt()}% · ${fmtBytes(state.bytes)}"
                             DownloadStatus.DONE -> "已下载 · 点开"
                             DownloadStatus.FAILED -> "下载失败 · 点重试"
                             DownloadStatus.IDLE -> "点一下下载"
@@ -817,16 +819,27 @@ private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: Stri
                 }
             }
             if (state.status == DownloadStatus.RUNNING) {
-                LinearProgressIndicator(
-                    progress = { state.progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp)
-                        .padding(bottom = 10.dp),
-                )
+                val bar = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .padding(bottom = 10.dp)
+                if (state.progress < 0f) {
+                    // 总长未知（代理/隧道拿掉 Content-Length）：走不确定进度，至少让用户看到在动。
+                    LinearProgressIndicator(modifier = bar)
+                } else {
+                    LinearProgressIndicator(progress = { state.progress }, modifier = bar)
+                }
             }
         }
     }
+}
+
+private fun fmtBytes(bytes: Long): String {
+    if (bytes <= 0) return "0 B"
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return String.format("%.1f KB", kb)
+    return String.format("%.1f MB", kb / 1024.0)
 }
 
 private fun mimeFor(name: String, mime: String): String {

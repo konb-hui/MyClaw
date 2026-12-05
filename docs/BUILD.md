@@ -3,10 +3,10 @@
 本机已产出可安装的 debug APK：
 
 ```
-F:\workspace\MyClaw\dist\MyClaw-0.1.6.apk
+F:\workspace\MyClaw\dist\MyClaw-0.1.7.apk
 ```
 
-- 包名 `com.myclaw.app`，versionCode 7 / versionName 0.1.6
+- 包名 `com.myclaw.app`，versionCode 8 / versionName 0.1.7
 - minSdk 29（Android 10）、targetSdk / compileSdk 36
 - 已用 Android Debug 证书签名（`apksigner verify` 通过），可直接 `adb install` 或拷到手机安装。
 
@@ -43,7 +43,7 @@ Release 构建（需要正式签名，交给用户自己的 keystore）：
 ## 安装
 
 ```bash
-adb install -r F:/workspace/MyClaw/dist/MyClaw-0.1.6.apk
+adb install -r F:/workspace/MyClaw/dist/MyClaw-0.1.7.apk
 ```
 
 或直接把 APK 拷到小米/红米手机点安装（需允许「安装未知应用」）。

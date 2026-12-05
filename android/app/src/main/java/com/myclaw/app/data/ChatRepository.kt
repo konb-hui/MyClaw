@@ -12,6 +12,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -811,7 +812,7 @@ class ChatRepository(private val c: AppContainer) {
 
     fun mediaUrl(id: String, thumbWidth: Int? = null): String = c.fileUrl(id, thumbWidth)
 
-    suspend fun upload(uri: Uri, name: String, mime: String): UploadResponse {
+    suspend fun upload(uri: Uri, name: String, mime: String): UploadResponse = withContext(Dispatchers.IO) {
         val bytes = c.appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: throw RepoException("读不到这个文件")
         if (bytes.size > 40 * 1024 * 1024) throw RepoException("文件太大（上限 40MB）")
@@ -822,7 +823,7 @@ class ChatRepository(private val c: AppContainer) {
             .header("Content-Type", mime)
             .post(bytes.toRequestBody(mime.toMediaTypeOrNull()))
             .build()
-        return c.http.newCall(req).execute().use { res ->
+        c.http.newCall(req).execute().use { res ->
             val text = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
                 val err = runCatching { json.decodeFromString(ErrorBody.serializer(), text) }.getOrNull()
@@ -837,16 +838,25 @@ class ChatRepository(private val c: AppContainer) {
      * - 已存在且非空（上次下完的）直接复用，不重复下载。
      * - 先写 .part 临时文件，成功后 rename，避免半截文件被当成完整文件打开。
      */
-    suspend fun downloadFile(id: String, name: String, onProgress: (Float) -> Unit = {}): File {
+    suspend fun downloadFile(
+        id: String,
+        name: String,
+        onProgress: (Float, Long) -> Unit = { _, _ -> },
+    ): File = withContext(Dispatchers.IO) {
         val dir = File(c.appContext.cacheDir, "downloads").apply { mkdirs() }
         val safe = name.ifBlank { id }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val file = File(dir, safe)
-        if (file.exists() && file.length() > 0) { onProgress(1f); return file }
+        if (file.exists() && file.length() > 0) {
+            onProgress(1f, file.length())
+            return@withContext file
+        }
         val body = c.api().downloadFile(id, 1)
         body.use { resp ->
+            // 经过隧道/代理时可能没有 Content-Length：此时用 -1 表示总长未知，界面走不确定进度。
             val total = resp.contentLength()
             val part = File(dir, "$safe.part")
             var written = 0L
+            var lastReport = 0L
             java.io.FileOutputStream(part).use { out ->
                 resp.byteStream().use { input ->
                     val buf = ByteArray(64 * 1024)
@@ -855,16 +865,20 @@ class ChatRepository(private val c: AppContainer) {
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         written += n
-                        if (total > 0) onProgress((written.toDouble() / total).toFloat().coerceIn(0f, 1f))
+                        // 每 256KB 报一次，避免高频状态更新把主线程刷爆。
+                        if (written - lastReport >= 256 * 1024) {
+                            lastReport = written
+                            onProgress(if (total > 0) (written.toDouble() / total).toFloat().coerceIn(0f, 1f) else -1f, written)
+                        }
                     }
                     out.flush()
                 }
             }
             if (file.exists()) file.delete()
             if (!part.renameTo(file)) { part.copyTo(file, overwrite = true); part.delete() }
-            onProgress(1f)
+            onProgress(1f, written)
         }
-        return file
+        file
     }
 
     /** 缓存里是否已经有这个附件（下载完成后点开用，不再重新下载）。 */

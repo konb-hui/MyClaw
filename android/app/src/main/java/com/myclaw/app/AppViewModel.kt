@@ -40,8 +40,10 @@ enum class DownloadStatus { IDLE, RUNNING, DONE, FAILED }
 
 data class DownloadState(
     val status: DownloadStatus = DownloadStatus.IDLE,
+    /** 0~1；负值表示服务端没给 Content-Length，总长未知。 */
     val progress: Float = 0f,
     val file: File? = null,
+    val bytes: Long = 0,
 )
 
 data class DashBot(
@@ -263,16 +265,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _downloads.value[id]
         if (cur?.status == DownloadStatus.RUNNING || cur?.status == DownloadStatus.DONE) return
         repo.cachedFile(id, name)?.let {
-            setDownload(id, DownloadState(DownloadStatus.DONE, 1f, it))
+            setDownload(id, DownloadState(DownloadStatus.DONE, 1f, it, it.length()))
             return
         }
         setDownload(id, DownloadState(DownloadStatus.RUNNING, 0f))
         viewModelScope.launch {
             try {
-                val file = repo.downloadFile(id, name) { p ->
-                    setDownload(id, DownloadState(DownloadStatus.RUNNING, p))
+                val file = repo.downloadFile(id, name) { p, b ->
+                    setDownload(id, DownloadState(DownloadStatus.RUNNING, p, bytes = b))
                 }
-                setDownload(id, DownloadState(DownloadStatus.DONE, 1f, file))
+                setDownload(id, DownloadState(DownloadStatus.DONE, 1f, file, file.length()))
             } catch (e: Exception) {
                 setDownload(id, DownloadState(DownloadStatus.FAILED, 0f))
                 repo.toast(e.message ?: "下载失败")
