@@ -35,6 +35,20 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, seq ASC")
     fun observe(conversationId: String): Flow<List<MessageEntity>>
 
+    /** 聊天窗口：先取最近 limit 条，外层再按时间正序交给 UI。 */
+    @Query(
+        "SELECT * FROM (SELECT * FROM messages WHERE conversationId = :conversationId " +
+            "ORDER BY createdAt DESC, seq DESC LIMIT :limit) ORDER BY createdAt ASC, seq ASC"
+    )
+    fun observeWindow(conversationId: String, limit: Int): Flow<List<MessageEntity>>
+
+    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId")
+    fun observeCount(conversationId: String): Flow<Int>
+
+    /** 全部会话里搜历史消息 */
+    @Query("SELECT * FROM messages WHERE content LIKE '%' || :q || '%' ORDER BY createdAt DESC LIMIT 200")
+    fun searchAll(q: String): Flow<List<MessageEntity>>
+
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND content LIKE '%' || :q || '%' ORDER BY createdAt DESC LIMIT 100")
     fun search(conversationId: String, q: String): Flow<List<MessageEntity>>
 

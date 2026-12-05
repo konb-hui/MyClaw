@@ -40,10 +40,13 @@ fun formatDayTime(ms: Long): String {
     if (ms <= 0) return ""
     val now = Calendar.getInstance()
     val then = Calendar.getInstance().apply { timeInMillis = ms }
-    val sameDay = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) &&
-        now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
-    return if (sameDay) formatClock(ms)
-    else SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(ms))
+    val sameYear = now.get(Calendar.YEAR) == then.get(Calendar.YEAR)
+    val sameDay = sameYear && now.get(Calendar.DAY_OF_YEAR) == then.get(Calendar.DAY_OF_YEAR)
+    return when {
+        sameDay -> "今天 " + formatClock(ms)
+        sameYear -> SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(ms))
+        else -> SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.CHINA).format(Date(ms))
+    }
 }
 
 fun formatSeconds(total: Int): String {

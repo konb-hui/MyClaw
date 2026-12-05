@@ -2,6 +2,10 @@ package com.myclaw.app.ui.chat
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,11 +42,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Refresh
@@ -58,6 +64,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +76,7 @@ import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -79,12 +87,14 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -105,14 +115,20 @@ import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.myclaw.app.AppViewModel
 import com.myclaw.app.DashBot
+import com.myclaw.app.DownloadState
+import com.myclaw.app.DownloadStatus
 import com.myclaw.app.data.FileRefDto
 import com.myclaw.app.data.SessionState
 import com.myclaw.app.data.db.ConversationEntity
 import com.myclaw.app.data.db.MessageEntity
 import com.myclaw.app.ui.StatusChip
 import com.myclaw.app.ui.formatClock
+import com.myclaw.app.ui.formatDayTime
 import com.myclaw.app.ui.parseMetadata
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
@@ -129,6 +145,8 @@ fun ChatScreen(vm: AppViewModel) {
     val conversations by vm.conversations.collectAsStateWithLifecycle()
     val selected by vm.selectedConversation.collectAsStateWithLifecycle()
     val messages by vm.messages.collectAsStateWithLifecycle()
+    val totalCount by vm.totalMessageCount.collectAsStateWithLifecycle()
+    val searchAll by vm.searchAll.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val title by vm.activeTitle.collectAsStateWithLifecycle()
     val attachments by vm.attachments.collectAsStateWithLifecycle()
@@ -141,6 +159,36 @@ fun ChatScreen(vm: AppViewModel) {
     var showNewConv by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<ConversationEntity?>(null) }
     var draft by rememberSaveable { mutableStateOf("") }
+
+    val searching = searchText.isNotBlank()
+    val canLoadOlder = !searching && messages.isNotEmpty() && totalCount > messages.size
+
+    /* 顶部加载更早：记下锚点 → 扩窗 → 有新消息落地后按增量补位，避免列表跳动 */
+    var pendingAnchor by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    fun triggerLoadOlder() {
+        if (pendingAnchor != null || !canLoadOlder) return
+        val before = messages.size
+        pendingAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        vm.loadOlder()
+        scope.launch {
+            withTimeoutOrNull(900) {
+                snapshotFlow { messages.size }.first { it > before }
+            }
+            val grew = maxOf(0, messages.size - before)
+            val anchor = pendingAnchor
+            if (anchor != null && grew > 0) {
+                listState.scrollToItem(anchor.first + grew, anchor.second)
+            }
+            pendingAnchor = null
+        }
+    }
+
+    LaunchedEffect(listState, canLoadOlder, searching) {
+        if (!canLoadOlder) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { idx -> if (idx == 0) triggerLoadOlder() }
+    }
 
     val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) vm.attachFile(uri)
@@ -163,7 +211,34 @@ fun ChatScreen(vm: AppViewModel) {
 
     LaunchedEffect(selected) { vm.selectConversation(selected) }
 
+    /* 进会话（或退出搜索）时直接落到底部最新；之后的“贴底才自动跟随”交给下面的效果。 */
+    var lastConv by remember { mutableStateOf("") }
+    var lastSearching by remember { mutableStateOf(false) }
+    LaunchedEffect(selected, searching) {
+        if (searching) { lastSearching = true; return@LaunchedEffect }
+        val entered = lastConv != selected
+        val leftSearch = lastSearching
+        lastConv = selected
+        lastSearching = false
+        if (entered || leftSearch) {
+            withTimeoutOrNull(1500) {
+                snapshotFlow { messages.lastOrNull()?.conversationId }.first { it == selected }
+            }
+            withTimeoutOrNull(800) {
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > 0 }
+            }
+            val last = listState.layoutInfo.totalItemsCount - 1
+            if (last >= 0) listState.scrollToItem(last)
+        }
+    }
+
+    val showJumpLatest by remember {
+        derivedStateOf { listState.canScrollForward && !searching }
+    }
+
     LaunchedEffect(messages.size, session.streamText.length, session.busy) {
+        if (searching || pendingAnchor != null) return@LaunchedEffect
+        if (messages.lastOrNull()?.conversationId != selected) return@LaunchedEffect
         if (messages.isNotEmpty() || session.streamText.isNotEmpty() || session.busy) {
             val last = listState.layoutInfo.totalItemsCount - 1
             if (last >= 0) {
@@ -259,48 +334,137 @@ fun ChatScreen(vm: AppViewModel) {
                     }
             ) {
                 if (searchOpen) {
-                    OutlinedTextField(
-                        value = searchText,
-                        onValueChange = {
-                            searchText = it
-                            vm.setSearchQuery(it)
-                        },
-                        placeholder = { Text("在当前会话里搜…") },
-                        leadingIcon = { Icon(Icons.Filled.Search, null) },
-                        trailingIcon = {
-                            if (searchText.isNotEmpty()) {
-                                IconButton(onClick = {
-                                    searchText = ""
-                                    vm.setSearchQuery("")
-                                }) { Icon(Icons.Filled.Close, null) }
+                    Column(Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = searchText,
+                            onValueChange = {
+                                searchText = it
+                                vm.setSearchQuery(it)
+                            },
+                            placeholder = { Text(if (searchAll) "在所有会话里搜…" else "在当前会话里搜…") },
+                            leadingIcon = { Icon(Icons.Filled.Search, null) },
+                            trailingIcon = {
+                                if (searchText.isNotEmpty()) {
+                                    IconButton(onClick = {
+                                        searchText = ""
+                                        vm.setSearchQuery("")
+                                    }) { Icon(Icons.Filled.Close, null) }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = !searchAll,
+                                onClick = { vm.setSearchAll(false) },
+                                label = { Text("本会话") },
+                            )
+                            FilterChip(
+                                selected = searchAll,
+                                onClick = { vm.setSearchAll(true) },
+                                label = { Text("全部会话") },
+                            )
+                            if (searching) {
+                                Text(
+                                    "${messages.size} 条结果",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
+                        }
+                    }
                 }
 
-                LazyColumn(
-                    state = listState,
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
+                ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(messages, key = { it.uid }) { msg ->
-                        MessageBubble(vm, msg)
+                    if (!searching && messages.isNotEmpty()) {
+                        item(key = "older") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    when {
+                                        canLoadOlder -> "↑ 上拉加载更早的 · 已显示 ${messages.size}/$totalCount"
+                                        else -> "已经是全部历史 · 共 $totalCount 条"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .clickable { if (canLoadOlder) triggerLoadOlder() }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
                     }
-                    if (session.busy && session.streamText.isBlank()) {
+                    items(messages, key = { it.uid }) { msg ->
+                        Column {
+                            if (searching && searchAll && msg.conversationId != selected) {
+                                val convTitle = conversations.firstOrNull { it.id == msg.conversationId }?.title
+                                    ?: msg.conversationId
+                                Text(
+                                    "来自：$convTitle",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .padding(start = 36.dp, bottom = 2.dp)
+                                        .clickable {
+                                            vm.openConversationFromSearch(msg.conversationId)
+                                            searchText = ""
+                                            searchOpen = false
+                                        }
+                                        .padding(vertical = 2.dp),
+                                )
+                            }
+                            MessageBubble(vm, msg)
+                        }
+                    }
+                    if (!searching && session.busy && session.streamText.isBlank()) {
                         item(key = "thinking") { ThinkingCard(session) }
                     }
-                    if (session.streamText.isNotBlank()) {
+                    if (!searching && session.streamText.isNotBlank()) {
                         item(key = "stream") { StreamingBubble(session) }
                     }
                     item(key = "tail") { Spacer(Modifier.height(4.dp)) }
+                }
+                    if (showJumpLatest) {
+                        SmallFloatingActionButton(
+                            onClick = {
+                                scope.launch {
+                                    val last = listState.layoutInfo.totalItemsCount - 1
+                                    if (last >= 0) listState.animateScrollToItem(last)
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 12.dp),
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ) {
+                            Icon(Icons.Filled.KeyboardArrowDown, contentDescription = "回到最新消息")
+                        }
+                    }
                 }
             }
         }
@@ -489,7 +653,7 @@ private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seria
                 )
             }
             Text(
-                formatClock(msg.createdAt),
+                formatDayTime(msg.createdAt),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
@@ -541,7 +705,7 @@ private fun AgentBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seri
         Spacer(Modifier.height(2.dp))
         Row(Modifier.padding(start = 36.dp)) {
             Text(
-                formatClock(msg.createdAt),
+                formatDayTime(msg.createdAt),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
@@ -609,8 +773,20 @@ private fun ImagePreviewDialog(vm: AppViewModel, mediaId: String, onDismiss: () 
 @Composable
 private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: String) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var busy by remember { mutableStateOf(false) }
+    val downloads by vm.downloads.collectAsStateWithLifecycle()
+    val cached = remember(mediaId, name) { vm.repo.cachedFile(mediaId, name) }
+    val state = downloads[mediaId]
+        ?: if (cached != null) DownloadState(DownloadStatus.DONE, 1f, cached) else DownloadState()
+    // 只在「这次会话里点过下载」完成后自动弹出打开，已下载的老附件不打扰。
+    var startedHere by remember(mediaId) { mutableStateOf(false) }
+
+    LaunchedEffect(state.status) {
+        if (startedHere && state.status == DownloadStatus.DONE) {
+            startedHere = false
+            state.file?.let { openFile(ctx, it, mime, name) }
+        }
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(12.dp),
@@ -618,41 +794,93 @@ private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: Stri
         modifier = Modifier
             .widthIn(max = 280.dp)
             .clickable {
-                if (busy) return@clickable
-                busy = true
-                scope.launch {
-                    try {
-                        val file = vm.repo.downloadFile(mediaId, name)
-                        openFile(ctx, file, mime)
-                    } catch (e: Exception) {
-                        vm.repo.toast(e.message ?: "下载失败")
-                    } finally {
-                        busy = false
+                when (state.status) {
+                    DownloadStatus.RUNNING -> Unit
+                    DownloadStatus.DONE -> {
+                        val file = state.file ?: vm.repo.cachedFile(mediaId, name)
+                        if (file != null) openFile(ctx, file, mime, name)
+                        else vm.downloadAttachment(mediaId, name)
+                    }
+                    else -> {
+                        startedHere = true
+                        vm.downloadAttachment(mediaId, name)
                     }
                 }
             },
     ) {
-        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Filled.InsertDriveFile, null, tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                Text(
-                    if (busy) "下载中…" else "点一下下载",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Column {
+            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.InsertDriveFile, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        when (state.status) {
+                            DownloadStatus.RUNNING -> "下载中 ${(state.progress * 100).toInt()}%"
+                            DownloadStatus.DONE -> "已下载 · 点开"
+                            DownloadStatus.FAILED -> "下载失败 · 点重试"
+                            DownloadStatus.IDLE -> "点一下下载"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                when (state.status) {
+                    DownloadStatus.RUNNING -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    DownloadStatus.DONE -> Icon(
+                        Icons.Filled.CheckCircle, null,
+                        tint = Color(0xFF81C784), modifier = Modifier.size(20.dp),
+                    )
+                    DownloadStatus.FAILED -> Icon(Icons.Filled.Refresh, null, tint = MaterialTheme.colorScheme.error)
+                    DownloadStatus.IDLE -> Icon(Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (state.status == DownloadStatus.RUNNING) {
+                LinearProgressIndicator(
+                    progress = { state.progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 10.dp),
                 )
             }
-            Icon(Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
-private fun openFile(ctx: android.content.Context, file: File, mime: String) {
+private fun mimeFor(name: String, mime: String): String {
+    val lower = name.lowercase()
+    return when {
+        lower.endsWith(".apk") -> "application/vnd.android.package-archive"
+        mime.isNotBlank() -> mime
+        lower.endsWith(".pdf") -> "application/pdf"
+        lower.endsWith(".zip") -> "application/zip"
+        lower.endsWith(".txt") || lower.endsWith(".md") -> "text/plain"
+        lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
+        lower.endsWith(".png") -> "image/png"
+        else -> "application/octet-stream"
+    }
+}
+
+private fun openFile(ctx: android.content.Context, file: File, mime: String, name: String) {
+    val resolved = mimeFor(name.ifBlank { file.name }, mime)
+    if (resolved == "application/vnd.android.package-archive" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val pm: PackageManager = ctx.packageManager
+        if (!pm.canRequestPackageInstalls()) {
+            android.widget.Toast.makeText(ctx, "请先允许 MyClaw 安装未知应用，再点一次", android.widget.Toast.LENGTH_LONG).show()
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${ctx.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+            return
+        }
+    }
     val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
     val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, mime.ifBlank { "*/*" })
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        setDataAndType(uri, resolved)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     try {
         ctx.startActivity(intent)

@@ -183,11 +183,17 @@ class ChatRepository(private val c: AppContainer) {
 
     /* ───────────── 消息读取 ───────────── */
 
-    fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
-        msgDao.observe(conversationId)
+    fun observeMessages(conversationId: String, limit: Int = 60): Flow<List<MessageEntity>> =
+        msgDao.observeWindow(conversationId, limit)
+
+    fun messageCount(conversationId: String): Flow<Int> =
+        msgDao.observeCount(conversationId)
 
     fun searchMessages(conversationId: String, q: String): Flow<List<MessageEntity>> =
         msgDao.search(conversationId, q.trim())
+
+    fun searchAllMessages(q: String): Flow<List<MessageEntity>> =
+        msgDao.searchAll(q.trim())
 
     fun observeTaskEvents(taskId: String): Flow<List<TaskEventEntity>> =
         taskDao.observeEvents(taskId)
@@ -204,7 +210,7 @@ class ChatRepository(private val c: AppContainer) {
         if (!_loggedIn.value) return
         var after = msgDao.maxSeq() ?: 0L
         var guard = 0
-        while (guard++ < 60) {
+        while (guard++ < 400) {
             val p = c.api().sync(after)
             if (p.messages.isNotEmpty()) {
                 p.messages.forEach { applyServerMessage(it, realtime = false) }
@@ -598,13 +604,47 @@ class ChatRepository(private val c: AppContainer) {
         }
     }
 
-    suspend fun downloadFile(id: String, name: String): File {
-        val body = c.api().downloadFile(id, 1)
+    /**
+     * 下载附件到缓存目录，带进度回调。
+     * - 已存在且非空（上次下完的）直接复用，不重复下载。
+     * - 先写 .part 临时文件，成功后 rename，避免半截文件被当成完整文件打开。
+     */
+    suspend fun downloadFile(id: String, name: String, onProgress: (Float) -> Unit = {}): File {
         val dir = File(c.appContext.cacheDir, "downloads").apply { mkdirs() }
         val safe = name.ifBlank { id }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val file = File(dir, safe)
-        body.use { bytes -> file.writeBytes(bytes.bytes()) }
+        if (file.exists() && file.length() > 0) { onProgress(1f); return file }
+        val body = c.api().downloadFile(id, 1)
+        body.use { resp ->
+            val total = resp.contentLength()
+            val part = File(dir, "$safe.part")
+            var written = 0L
+            java.io.FileOutputStream(part).use { out ->
+                resp.byteStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        written += n
+                        if (total > 0) onProgress((written.toDouble() / total).toFloat().coerceIn(0f, 1f))
+                    }
+                    out.flush()
+                }
+            }
+            if (file.exists()) file.delete()
+            if (!part.renameTo(file)) { part.copyTo(file, overwrite = true); part.delete() }
+            onProgress(1f)
+        }
         return file
+    }
+
+    /** 缓存里是否已经有这个附件（下载完成后点开用，不再重新下载）。 */
+    fun cachedFile(id: String, name: String): File? {
+        val dir = File(c.appContext.cacheDir, "downloads")
+        val safe = name.ifBlank { id }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val f = File(dir, safe)
+        return if (f.exists() && f.length() > 0) f else null
     }
 
     /* ───────────── 看板 ───────────── */

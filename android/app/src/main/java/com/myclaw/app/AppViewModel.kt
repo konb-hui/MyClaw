@@ -31,9 +31,18 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
 import java.util.UUID
 
 data class LoginUi(val loading: Boolean = false, val error: String? = null)
+
+enum class DownloadStatus { IDLE, RUNNING, DONE, FAILED }
+
+data class DownloadState(
+    val status: DownloadStatus = DownloadStatus.IDLE,
+    val progress: Float = 0f,
+    val file: File? = null,
+)
 
 data class DashBot(
     val id: String = "",
@@ -90,20 +99,44 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val selectedConversation: StateFlow<String> = _selectedConversation.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
+    private val _searchAll = MutableStateFlow(false)
+    private val _windowSize = MutableStateFlow(30)
+
+    val searchAll: StateFlow<Boolean> = _searchAll.asStateFlow()
+    val windowSize: StateFlow<Int> = _windowSize.asStateFlow()
+
+    private data class MsgScope(val id: String, val q: String, val window: Int, val all: Boolean)
 
     val messages: StateFlow<List<MessageEntity>> =
-        combine(_selectedConversation, _searchQuery) { id, q -> id to q }
-            .flatMapLatest { (id, q) ->
-                if (q.isBlank()) repo.observeMessages(id) else repo.searchMessages(id, q)
+        combine(_selectedConversation, _searchQuery, _windowSize, _searchAll) { id, q, window, all ->
+            MsgScope(id, q, window, all)
+        }.flatMapLatest { s ->
+            when {
+                s.q.isBlank() -> repo.observeMessages(s.id, s.window)
+                s.all -> repo.searchAllMessages(s.q)
+                else -> repo.searchMessages(s.id, s.q)
             }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    /** 当前会话消息总数：比窗口大就说明上面还有旧的。 */
+    val totalMessageCount: StateFlow<Int> = _selectedConversation
+        .flatMapLatest { repo.messageCount(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val activeTitle: StateFlow<String> = combine(_selectedConversation, repo.conversations) { id, list ->
         list.firstOrNull { it.id == id }?.title ?: "聊天"
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "聊天")
 
+    fun loadOlder() {
+        _windowSize.value = minOf(_windowSize.value + 30, 3000)
+    }
+
     fun setSearchQuery(q: String) {
         _searchQuery.value = q
+    }
+
+    fun setSearchAll(all: Boolean) {
+        _searchAll.value = all
     }
 
     fun selectConversation(id: String) {
@@ -112,7 +145,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _selectedConversation.value = id
+        _windowSize.value = 30
+        _searchQuery.value = ""
+        _searchAll.value = false
         repo.selectConversation(id)
+    }
+
+    /** 搜索里点一条跨会话结果：跳到那个会话并清空搜索。 */
+    fun openConversationFromSearch(conversationId: String) {
+        _searchQuery.value = ""
+        _searchAll.value = false
+        selectConversation(conversationId)
     }
 
     /* ───────────── 登录 ───────────── */
@@ -129,6 +172,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 repo.login(server, passphrase, deviceName, android.os.Build.MODEL)
                 _selectedConversation.value = "conv-main"
+                _windowSize.value = 30
+                _searchQuery.value = ""
+                _searchAll.value = false
                 repo.selectConversation("conv-main")
                 _loginUi.value = LoginUi()
             } catch (e: Exception) {
@@ -202,6 +248,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun retry(clientMsgId: String) = repo.retryMessage(clientMsgId)
 
     fun stop() = repo.stop()
+
+    /* ───────────── 附件下载 ───────────── */
+
+    private val _downloads = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
+    val downloads: StateFlow<Map<String, DownloadState>> = _downloads.asStateFlow()
+
+    private fun setDownload(id: String, st: DownloadState) {
+        _downloads.value = _downloads.value + (id to st)
+    }
+
+    /** 点一下下载：缓存里已有就秒开，否则流式下载并更新进度。下载完由界面弹出打开动作。 */
+    fun downloadAttachment(id: String, name: String) {
+        val cur = _downloads.value[id]
+        if (cur?.status == DownloadStatus.RUNNING || cur?.status == DownloadStatus.DONE) return
+        repo.cachedFile(id, name)?.let {
+            setDownload(id, DownloadState(DownloadStatus.DONE, 1f, it))
+            return
+        }
+        setDownload(id, DownloadState(DownloadStatus.RUNNING, 0f))
+        viewModelScope.launch {
+            try {
+                val file = repo.downloadFile(id, name) { p ->
+                    setDownload(id, DownloadState(DownloadStatus.RUNNING, p))
+                }
+                setDownload(id, DownloadState(DownloadStatus.DONE, 1f, file))
+            } catch (e: Exception) {
+                setDownload(id, DownloadState(DownloadStatus.FAILED, 0f))
+                repo.toast(e.message ?: "下载失败")
+            }
+        }
+    }
 
     /* ───────────── 会话管理 ───────────── */
 
