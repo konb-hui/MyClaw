@@ -19,3 +19,9 @@ Thumbs.db
 
 # 隔离测试沙箱（不入库）
 .sandbox/
+
+# 本地环境配置（含本机路径，不入库）
+.env
+.env.local
+.env.*.local
+myclaw.config.json

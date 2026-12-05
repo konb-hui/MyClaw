@@ -1,12 +1,48 @@
 /**
  * 一次性补丁：把 MyClaw 挂到 server.mjs 上（2026-12-05）。
  * 每一步都做锚点断言：找不到或出现多次就退出，不做半吊子改动。
- * 跑：node myclaw/patch-server.mjs [--apply]
+ * 跑：node backend/patch-server.mjs [--apply]
+ * 目标文件按 FAIRY_HOME / ACP_WS_SERVER 解析，见 docs/CONFIG.md。
  */
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const P = "D:/Fairy/tools/acp-ws/server.mjs";
+function loadDotEnv(file) {
+    try { process.loadEnvFile(file); } catch { /* 没有这个文件就跳过 */ }
+}
+
+/** 优先级：FAIRY_HOME > 仓库根目录 .env > myclaw.config.json。 */
+function resolveFairyHome() {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    loadDotEnv(path.join(here, "..", ".env"));
+    loadDotEnv(path.join(process.cwd(), ".env"));
+    const fromEnv = (process.env.FAIRY_HOME || "").trim();
+    if (fromEnv) return path.resolve(fromEnv);
+
+    for (const file of [
+        process.env.MYCLAW_CONFIG,
+        path.join(here, "..", "myclaw.config.json"),
+        path.join(process.cwd(), "myclaw.config.json"),
+    ].filter(Boolean)) {
+        try {
+            const cfg = JSON.parse(fs.readFileSync(file, "utf-8"));
+            const value = String(cfg.fairyHome || cfg.FAIRY_HOME || "").trim();
+            if (value) return path.resolve(path.dirname(file), value);
+        } catch { /* 继续找下一个 */ }
+    }
+    console.error([
+        "找不到 Fairy 数据目录。请设置 FAIRY_HOME，或在仓库根目录放 .env / myclaw.config.json。",
+        "详见 docs/CONFIG.md。",
+    ].join("\n"));
+    process.exit(1);
+}
+
 const APPLY = process.argv.includes("--apply");
+const FAIRY_HOME = resolveFairyHome();
+const P = process.env.ACP_WS_SERVER || path.join(FAIRY_HOME, "tools", "acp-ws", "server.mjs");
+const STORAGE = path.join(FAIRY_HOME, "storage");
+const jsString = (value) => JSON.stringify(value);
 let s = fs.readFileSync(P, "utf-8");
 const applied = [];
 
@@ -33,11 +69,13 @@ function extractBlock({ startAnchor, endAnchor, decl, dropLineIncludes = null, l
 }
 
 /* ── 1. import ── */
-replaceOnce(
-    `import { scrubInternalTerms } from "file:///D:/Fairy/wechat-acp-bridge/wechat-acp-local/dist/src/bridge.js";`,
-    `import { scrubInternalTerms } from "file:///D:/Fairy/wechat-acp-bridge/wechat-acp-local/dist/src/bridge.js";\nimport { createMyClaw } from "./myclaw/index.mjs";`,
-    "import createMyClaw",
-);
+// 不写死桥接路径：直接跟在本文件已有的 scrubInternalTerms import 后面。
+const bridgeImport = s.match(/^import \{ scrubInternalTerms \} from "file:[^"\n]+";$/m);
+if (!bridgeImport) { console.error("✗ 找不到 scrubInternalTerms 的 import"); process.exit(1); }
+if (!s.includes('from "./myclaw/index.mjs"')) {
+    s = s.replace(bridgeImport[0], `${bridgeImport[0]}\nimport { createMyClaw } from "./myclaw/index.mjs";`);
+    applied.push("import createMyClaw");
+}
 
 /* ── 2. 常量 ── */
 replaceOnce(
@@ -45,10 +83,10 @@ replaceOnce(
     `const THUMB_PARALLEL = 2;
 
 /* ── MyClaw：原生 App 的统一消息服务（设备凭证 / 消息表 / /api/* / /ws/v2）── */
-const MYCLAW_DB = process.env.ACP_WS_MYCLAW_DB ?? "D:\\\\Fairy\\\\storage\\\\myclaw.db";
-const MYCLAW_PUSH = process.env.ACP_WS_MYCLAW_PUSH ?? "D:\\\\Fairy\\\\storage\\\\myclaw-push";
+const MYCLAW_DB = process.env.ACP_WS_MYCLAW_DB ?? ${jsString(path.join(STORAGE, "myclaw.db"))};
+const MYCLAW_PUSH = process.env.ACP_WS_MYCLAW_PUSH ?? ${jsString(path.join(STORAGE, "myclaw-push"))};
 const LIVE_VIEW_BASE = process.env.ACP_WS_LIVEVIEW ?? "http://127.0.0.1:7077";
-const LIVE_VIEW_TOKEN_FILE = process.env.ACP_WS_LIVEVIEW_TOKEN ?? "D:\\\\Fairy\\\\storage\\\\.live-view-token";
+const LIVE_VIEW_TOKEN_FILE = process.env.ACP_WS_LIVEVIEW_TOKEN ?? ${jsString(path.join(STORAGE, ".live-view-token"))};
 // 看板口令只在服务端读一次，用来代理 /api/dashboard/*，不外泄给客户端。
 let liveViewToken = "";
 try { liveViewToken = fs.readFileSync(LIVE_VIEW_TOKEN_FILE, "utf-8").trim(); } catch { /* 看板没起 */ }

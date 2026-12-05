@@ -39,7 +39,7 @@ async function handlePrompt(msg) {
     // 模拟真实一轮里成串的工具调用：验证页面只留一行、不刷屏
     const names = ["bash", "read", "task_output"];
     for (let i = 2; i <= 16; i++) {
-        notify("session/update", { sessionId: "test-session", update: { sessionUpdate: "tool_call", toolCallId: "t" + i, title: names[i % 3], status: "in_progress", rawInput: { command: "node step-" + i + ".mjs", path: "D:\\Fairy\\storage\\tmp" + i } } });
+        notify("session/update", { sessionId: "test-session", update: { sessionUpdate: "tool_call", toolCallId: "t" + i, title: names[i % 3], status: "in_progress", rawInput: { command: "node step-" + i + ".mjs", path: "/tmp/step-" + i } } });
         if (SLOW) await sleep(180);
         notify("session/update", { sessionId: "test-session", update: { sessionUpdate: "tool_call_update", toolCallId: "t" + i, status: "completed" } });
         if (SLOW) await sleep(120);
