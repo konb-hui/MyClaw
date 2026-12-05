@@ -370,7 +370,11 @@ App 不直接持有 live-view 口令；服务端读 `<Fairy 数据目录>/storag
 
 ## 10. Agent 主动消息（推送的地基）
 
-她的主动消息必须**先落消息表、再进通知队列**（Outbox Pattern），不允许「只在 WS 里喊一声」。两条入口：
+她的主动消息必须**先落消息表、再进通知队列**（Outbox Pattern），不允许「只在 WS 里喊一声」。
+
+> **当前状态：厂商推送（MiPush 等）尚未实现。** `notification_events` / `outbox_events` 已按最终接口落库，推送 worker 留待二期；在此之前主动消息只走 WebSocket 实时下发，离线设备收不到系统通知。
+
+两条入口：
 
 ### 10.1 HTTP `POST /api/agent/push`（仅本机回环，或带 `x-agent-token: <共享口令>`）
 

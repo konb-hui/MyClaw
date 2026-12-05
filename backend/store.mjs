@@ -349,7 +349,11 @@ export function listTaskEvents(db, taskId, { afterSeq = 0, limit = 200 } = {}) {
         .map((r) => ({ ...r, payload: r.payload ? JSON.parse(r.payload) : null }));
 }
 
-/* ───────────── 通知 / Outbox ───────────── */
+/* ───────────── 通知 / Outbox ─────────────
+ * TODO(push): 厂商推送（MiPush 等）本轮尚未接入。notification_events / outbox_events
+ * 是保留的投递接口：消息落库时同事务入队，后续由推送 worker 消费（换 token、重试、回执）。
+ * 在此之前，主动消息只通过 WebSocket 实时下发，离线设备不会收到系统通知。
+ */
 
 export function enqueueNotification(db, { messageId = null, deviceId = null, priority = "NORMAL", category = "agent_message" }) {
     const id = newId();
