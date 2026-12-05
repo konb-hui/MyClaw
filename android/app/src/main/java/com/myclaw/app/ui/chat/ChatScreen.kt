@@ -37,6 +37,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
@@ -103,8 +105,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -613,7 +617,10 @@ private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seria
                 val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
                 if (mediaId != null) MediaImage(vm, mediaId)
             } else {
-                Text(msg.content, style = MaterialTheme.typography.bodyLarge, color = textColor)
+                // 长按气泡里的文字可以拖选一部分；右上角的复制按钮复制整条。
+                SelectionContainer {
+                    Text(msg.content, style = MaterialTheme.typography.bodyLarge, color = textColor)
+                }
             }
             val files = meta?.get("files")?.jsonArray
             if (files != null && files.isNotEmpty()) {
@@ -638,6 +645,9 @@ private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seria
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
+            if (msg.messageType != "image" && msg.content.isNotBlank()) {
+                CopyButton(msg.content)
+            }
         }
     }
 }
@@ -677,19 +687,26 @@ private fun AgentBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seri
                         tonalElevation = 1.dp,
                     ) {
                         Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                            MarkdownBubble(msg.content)
+                            SelectionContainer { MarkdownBubble(msg.content) }
                         }
                     }
                 }
             }
         }
         Spacer(Modifier.height(2.dp))
-        Row(Modifier.padding(start = 36.dp)) {
+        Row(
+            modifier = Modifier.padding(start = 36.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(
                 formatDayTime(msg.createdAt),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
             )
+            if (msg.messageType == "text" && msg.content.isNotBlank()) {
+                CopyButton(msg.content)
+            }
         }
     }
 }
@@ -701,6 +718,30 @@ private fun MarkdownBubble(content: String) {
         com.myclaw.app.ui.MarkdownText(content, modifier = Modifier.widthIn(max = 300.dp))
     } else {
         com.myclaw.app.ui.MarkdownText(content, modifier = Modifier.widthIn(max = 320.dp))
+    }
+}
+
+/** 一键复制整条消息；只想复制一部分时长按文本拖选，用系统菜单复制。 */
+@Composable
+private fun CopyButton(text: String) {
+    val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .clickable {
+                clipboard.setText(AnnotatedString(text))
+                android.widget.Toast.makeText(ctx, "已复制整条消息", android.widget.Toast.LENGTH_SHORT).show()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Filled.ContentCopy,
+            contentDescription = "复制整条消息",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.size(14.dp),
+        )
     }
 }
 
