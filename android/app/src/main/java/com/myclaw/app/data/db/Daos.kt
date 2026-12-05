@@ -20,7 +20,7 @@ interface ConversationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(item: ConversationEntity)
 
-    @Query("UPDATE conversations SET updatedAt = :at, unread = unread + :delta, lastSeq = MAX(lastSeq, :seq) WHERE id = :id")
+    @Query("UPDATE conversations SET updatedAt = MAX(updatedAt, :at), unread = unread + :delta, lastSeq = MAX(lastSeq, :seq) WHERE id = :id")
     suspend fun bump(id: String, at: Long, delta: Int, seq: Long)
 
     @Query("UPDATE conversations SET unread = 0 WHERE id = :id")
@@ -67,6 +67,10 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE clientMsgId = :clientMsgId")
     suspend fun deleteByClientMsgId(clientMsgId: String)
+
+    /** 批量同步时一次性清掉与本地 pending 行重复的 cmid，避免逐条查库。 */
+    @Query("DELETE FROM messages WHERE clientMsgId IN (:clientMsgIds)")
+    suspend fun deleteByClientMsgIds(clientMsgIds: List<String>)
 
     @Query("SELECT * FROM messages WHERE clientMsgId = :clientMsgId LIMIT 1")
     suspend fun findByClientMsgId(clientMsgId: String): MessageEntity?

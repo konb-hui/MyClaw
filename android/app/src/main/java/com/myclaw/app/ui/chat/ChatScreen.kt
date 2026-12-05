@@ -163,24 +163,14 @@ fun ChatScreen(vm: AppViewModel) {
     val searching = searchText.isNotBlank()
     val canLoadOlder = !searching && messages.isNotEmpty() && totalCount > messages.size
 
-    /* 顶部加载更早：记下锚点 → 扩窗 → 有新消息落地后按增量补位，避免列表跳动 */
-    var pendingAnchor by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    /*
+     * 顶部加载更早：只扩窗，不手动改滚动位置。
+     * LazyColumn 的 item 有稳定 key（uid），插入前置消息时它会按 key 锚住当前可见项；
+     * 再手动 scrollToItem(+grew) 会二次位移，表现就是「往上翻一点突然跳很远」。
+     */
     fun triggerLoadOlder() {
-        if (pendingAnchor != null || !canLoadOlder) return
-        val before = messages.size
-        pendingAnchor = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        if (!canLoadOlder) return
         vm.loadOlder()
-        scope.launch {
-            withTimeoutOrNull(900) {
-                snapshotFlow { messages.size }.first { it > before }
-            }
-            val grew = maxOf(0, messages.size - before)
-            val anchor = pendingAnchor
-            if (anchor != null && grew > 0) {
-                listState.scrollToItem(anchor.first + grew, anchor.second)
-            }
-            pendingAnchor = null
-        }
     }
 
     LaunchedEffect(listState, canLoadOlder, searching) {
@@ -237,7 +227,7 @@ fun ChatScreen(vm: AppViewModel) {
     }
 
     LaunchedEffect(messages.size, session.streamText.length, session.busy) {
-        if (searching || pendingAnchor != null) return@LaunchedEffect
+        if (searching) return@LaunchedEffect
         if (messages.lastOrNull()?.conversationId != selected) return@LaunchedEffect
         if (messages.isNotEmpty() || session.streamText.isNotEmpty() || session.busy) {
             val last = listState.layoutInfo.totalItemsCount - 1
@@ -385,6 +375,19 @@ fun ChatScreen(vm: AppViewModel) {
                     }
                 }
 
+                if (!searching && canLoadOlder && messages.isNotEmpty()) {
+                    // 放在列表外：列表首项必须是真实消息，加载更早时才能按 key 锚住当前阅读位置。
+                    Text(
+                        "↑ 上拉加载更早的 · 已显示 ${messages.size}/$totalCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { triggerLoadOlder() }
+                            .padding(vertical = 4.dp),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -396,28 +399,6 @@ fun ChatScreen(vm: AppViewModel) {
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    if (!searching && messages.isNotEmpty()) {
-                        item(key = "older") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    when {
-                                        canLoadOlder -> "↑ 上拉加载更早的 · 已显示 ${messages.size}/$totalCount"
-                                        else -> "已经是全部历史 · 共 $totalCount 条"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier
-                                        .clickable { if (canLoadOlder) triggerLoadOlder() }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                                )
-                            }
-                        }
-                    }
                     items(messages, key = { it.uid }) { msg ->
                         Column {
                             if (searching && searchAll && msg.conversationId != selected) {

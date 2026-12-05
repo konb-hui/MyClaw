@@ -23,6 +23,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -94,6 +96,9 @@ class ChatRepository(private val c: AppContainer) {
     }
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<SendAck>>()
     private val ACK_TIMEOUT_MS = 10_000L
+
+    /** hello 与启动会同时触发 syncDelta；串行化，避免两套全量同步抢游标、重复写库。 */
+    private val syncMutex = Mutex()
 
     init {
         c.onAuthLost = {
@@ -219,36 +224,77 @@ class ChatRepository(private val c: AppContainer) {
         if (!_loggedIn.value) return
         val page = c.api().conversations()
         convDao.upsertAll(page.conversations.map { it.toEntity() })
+        // 冷启动/清库后：先把每个会话的尾巴拉下来，界面立刻能看到最新几条，
+        // 再从 0 全量补齐历史（批量去重，不会重复）。
+        val coldStart = c.settings.flow.first().lastSyncedSeq <= 0 && (msgDao.maxSeq() ?: 0L) == 0L
+        if (coldStart) {
+            page.conversations.forEach { conv ->
+                if (conv.lastSeq > 0) {
+                    runCatching {
+                        val tail = c.api().messages(conv.id, maxOf(0L, conv.lastSeq - 120), 120)
+                        applyServerPage(tail.messages)
+                    }
+                }
+            }
+        }
         syncDelta()
         _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, page.latestSeq))
     }
 
     suspend fun syncDelta() {
         if (!_loggedIn.value) return
-        // 游标单独存 DataStore，不从 MAX(seq) 反推：本地只缓存了部分消息时，
-        // MAX(seq) 会把中间缺口永远跳过。
-        var after = c.settings.flow.first().lastSyncedSeq
-        if (after <= 0) {
-            // 升级/清库后的第一跑：以本地已有最大 seq 为起点，避免把全部历史再拉一遍。
-            val localMax = msgDao.maxSeq() ?: 0L
-            if (localMax > 0) {
-                after = localMax
-                c.settings.setLastSyncedSeq(localMax)
+        syncMutex.withLock {
+            // 游标单独存 DataStore，不从 MAX(seq) 反推：本地只缓存了部分消息时，
+            // MAX(seq) 会把中间缺口永远跳过。
+            var after = c.settings.flow.first().lastSyncedSeq
+            if (after <= 0) {
+                // 升级/清库后的第一跑：以本地已有最大 seq 为起点，避免把全部历史再拉一遍。
+                val localMax = msgDao.maxSeq() ?: 0L
+                if (localMax > 0) {
+                    after = localMax
+                    c.settings.setLastSyncedSeq(localMax)
+                }
+            }
+            var guard = 0
+            while (guard++ < 2000) {
+                val p = c.api().sync(after)
+                if (p.messages.isNotEmpty()) {
+                    // 整页批量写库（单事务）；写库抛错时游标不前进，下次会重拉这一段。
+                    applyServerPage(p.messages)
+                    val last = p.messages.last().seq
+                    c.settings.setLastSyncedSeq(last)
+                    after = last
+                }
+                if (!p.hasMore) break
+            }
+            _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, after))
+        }
+    }
+
+    /**
+     * 增量同步的整页快路径：只做批量去重 + 批量插入 + 一次会话摘要更新。
+     * 历史页不走逐条的已读回执（否则一万条历史会发上千个 HTTP 请求，尾巴永远追不上）。
+     */
+    private suspend fun applyServerPage(msgs: List<MessageDto>) {
+        val cmids = msgs.mapNotNull { it.clientMsgId?.takeIf { id -> id.isNotBlank() } }
+        if (cmids.isNotEmpty()) msgDao.deleteByClientMsgIds(cmids)
+        msgDao.insertAllIgnore(msgs.map { it.toEntity() })
+
+        msgs.groupBy { it.conversationId }.forEach { (convId, list) ->
+            val maxSeq = list.maxOf { it.seq }
+            val maxAt = list.maxOf { it.createdAt }
+            convDao.bump(convId, maxAt, 0, maxSeq)
+            if (convDao.get(convId) == null) {
+                convDao.upsert(ConversationEntity(convId, "fairy-a", "新会话", maxAt, 0, maxSeq))
+                scope.launch { runCatching { syncAll() } }
             }
         }
-        var guard = 0
-        while (guard++ < 400) {
-            val p = c.api().sync(after)
-            if (p.messages.isNotEmpty()) {
-                // 先落库；写库抛错时游标不前进，下次会重拉这一段。
-                p.messages.forEach { applyServerMessage(it, realtime = false) }
-                val last = p.messages.last().seq
-                c.settings.setLastSyncedSeq(last)
-                after = last
+        if (msgs.any { it.sender != "user" }) {
+            val convId = _activeConversation.value
+            if (convId != null && _session.value.streamConvId == convId) {
+                _session.value = _session.value.copy(streamConvId = null, streamText = "")
             }
-            if (!p.hasMore) break
         }
-        _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, after))
     }
 
     suspend fun refreshTasks() {
