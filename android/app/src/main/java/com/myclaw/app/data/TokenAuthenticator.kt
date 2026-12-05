@@ -48,7 +48,8 @@ class TokenAuthenticator(
                     } else {
                         val text = r.body?.string().orEmpty()
                         val tr = json.decodeFromString(TokenResponse.serializer(), text)
-                        local.setTokens(tr.accessToken, tr.refreshToken)
+                        // 新令牌必须真正加密落盘；失败就当登录失效，绝不带着内存里的临时值继续跑。
+                        if (!local.setTokens(tr.accessToken, tr.refreshToken)) return lost()
                         response.request.newBuilder()
                             .header("Authorization", "Bearer ${tr.accessToken}")
                             .build()

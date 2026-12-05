@@ -118,6 +118,8 @@ data class MessageDto(
     val content: String = "",
     val metadata: JsonObject? = null,
     @SerialName("client_msg_id") val clientMsgId: String? = null,
+    /** pending | accepted | failed（服务端发送状态） */
+    val status: String = "accepted",
     @SerialName("created_at") val createdAt: Long = 0,
     @SerialName("read_at") val readAt: Long? = null,
 )
@@ -127,6 +129,13 @@ data class MessagesPage(
     val messages: List<MessageDto> = emptyList(),
     @SerialName("latest_seq") val latestSeq: Long = 0,
     @SerialName("has_more") val hasMore: Boolean = false,
+)
+
+/** 按 client_msg_id 查单条（ACK 丢失/重连恢复用）。 */
+@Serializable
+data class MessageLookupResponse(
+    val message: MessageDto? = null,
+    @SerialName("latest_seq") val latestSeq: Long = 0,
 )
 
 @Serializable
@@ -213,4 +222,11 @@ data class UploadResponse(
 data class DashboardSendRequest(val bot: String, val text: String)
 
 @Serializable
-data class ErrorBody(val error: String = "", val code: String? = null)
+data class ErrorBody(
+    val error: String = "",
+    val code: String? = null,
+    val accepted: Boolean? = null,
+    @SerialName("client_msg_id") val clientMsgId: String? = null,
+    @SerialName("retry_after") val retryAfter: Int? = null,
+    val message: MessageDto? = null,
+)

@@ -18,10 +18,13 @@ const ok = (name, cond) => { assert.ok(cond, name); pass++; console.log("  ✓",
 
 console.log("== schema ==");
 const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-for (const t of ["devices", "auth_tokens", "conversations", "messages", "tasks", "task_events", "notification_events", "outbox_events", "audit_log"]) {
+for (const t of ["devices", "auth_tokens", "conversations", "messages", "tasks", "task_events", "notification_events", "outbox_events", "audit_log", "login_attempts"]) {
     ok(`表 ${t} 存在`, tables.includes(t));
 }
-ok("schema_version=1", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "1");
+ok("schema_version=2", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "2");
+ok("messages 有 status 列", db.prepare("PRAGMA table_info(messages)").all().some((c) => c.name === "status"));
+ok("tasks 有 user_id 列", db.prepare("PRAGMA table_info(tasks)").all().some((c) => c.name === "user_id"));
+ok("(task_id,seq) 唯一索引", db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_task_events_unique'").get() !== undefined);
 
 console.log("== 认证 ==");
 const auth = createAuth(db, { sharedToken: "s3cret-口令" });
@@ -36,9 +39,24 @@ const rf = auth.refresh({ refreshToken: lg.refresh_token });
 ok("refresh 换新对", rf.ok && rf.access_token !== lg.access_token);
 ok("旧 refresh 已作废", auth.refresh({ refreshToken: lg.refresh_token }).ok === false);
 ok("旧 access 仍可用（未过期）", auth.verifyAccess(lg.access_token)?.id === lg.device.id);
+
+console.log("== refresh 事务原子性 ==");
+const dev3 = auth.login({ passphrase: "s3cret-口令", deviceName: "原子机", ip: "4.4.4.4" });
+db.exec(`CREATE TRIGGER fail_access BEFORE INSERT ON auth_tokens
+         WHEN NEW.kind = 'access' BEGIN SELECT RAISE(ABORT, 'boom'); END`);
+let threw = false;
+try { auth.refresh({ refreshToken: dev3.refresh_token }); } catch { threw = true; }
+db.exec("DROP TRIGGER fail_access");
+ok("写新令牌失败时抛错", threw);
+ok("回滚后没有残留半套令牌",
+    db.prepare("SELECT COUNT(*) n FROM auth_tokens WHERE device_id = ? AND revoked_at IS NULL").get(dev3.device.id).n === 2);
+ok("失败整体回滚：旧 refresh 仍有效", auth.refresh({ refreshToken: dev3.refresh_token }).ok === true);
 for (let i = 0; i < 12; i++) auth.login({ passphrase: "nope", deviceName: "x", ip: "9.9.9.9" });
 ok("连错 10 次后限流 429", auth.login({ passphrase: "s3cret-口令", deviceName: "x", ip: "9.9.9.9" }).status === 429);
 ok("限流不影响别的 IP", auth.login({ passphrase: "s3cret-口令", deviceName: "y", ip: "2.2.2.2" }).ok === true);
+// 限流必须落库：换一个 auth 实例（模拟进程重启）仍然拦得住
+const auth2 = createAuth(db, { sharedToken: "s3cret-口令" });
+ok("重启后限流仍生效（持久化）", auth2.login({ passphrase: "s3cret-口令", deviceName: "x", ip: "9.9.9.9" }).status === 429);
 
 console.log("== 撤销设备 ==");
 const dev2 = auth.login({ passphrase: "s3cret-口令", deviceName: "备用机", ip: "3.3.3.3" });
@@ -75,6 +93,34 @@ ok("事件 seq 递增", s2 === 2);
 const done = store.updateTask(db, task.id, { status: "done", result: "好了", finishedAt: Date.now() });
 ok("任务完成带时长", done.status === "done" && done.duration_ms >= 0);
 ok("事件可按游标拉", store.listTaskEvents(db, task.id, { afterSeq: 1 }).length === 1);
+
+console.log("== 消息状态 ==");
+const pend = store.insertMessage(db, {
+    conversationId: "conv-main", sender: "user", content: "抢占中的消息", clientMsgId: "c-pend", status: "pending",
+});
+ok("消息可以 pending 落库", pend.message.status === "pending");
+ok("按 client_msg_id 查回同一条", store.getMessageByClientId(db, "conv-main", "c-pend")?.id === pend.message.id);
+ok("状态可推进到 accepted", store.setMessageStatus(db, pend.message.id, "accepted").status === "accepted");
+ok("状态可标记 failed", store.setMessageStatus(db, pend.message.id, "failed").status === "failed");
+ok("普通消息默认 accepted", store.getMessage(db, m1.message.id).status === "accepted");
+
+console.log("== 任务事件唯一约束 / 启动恢复 ==");
+const t2 = store.createTask(db, { conversationId: "conv-main", title: "待恢复的任务" });
+store.appendTaskEvent(db, t2.id, { kind: "tool", payload: { title: "x" } });
+let dupErr = false;
+try {
+    db.prepare("INSERT INTO task_events (task_id, seq, kind, at) VALUES (?, ?, ?, ?)").run(t2.id, 1, "tool", Date.now());
+} catch { dupErr = true; }
+ok("(task_id,seq) 唯一约束生效", dupErr);
+const rec = store.recoverStaleState(db);
+ok("启动恢复把 running 任务标 failed", rec.tasks >= 1 && store.getTask(db, t2.id).status === "failed");
+ok("恢复补了 server_restart 事件",
+    store.listTaskEvents(db, t2.id).some((e) => e.kind === "status" && e.payload?.reason === "server_restart"));
+const stuck = store.insertMessage(db, {
+    conversationId: "conv-main", sender: "user", content: "卡在半路的消息", clientMsgId: "c-stuck", status: "pending",
+});
+const rec2 = store.recoverStaleState(db);
+ok("启动恢复把 pending 消息标 failed", rec2.messages >= 1 && store.getMessage(db, stuck.message.id).status === "failed");
 
 console.log("== 审计 ==");
 ok("审计有记录", store.listAudit(db).some((r) => r.action === "login_failed"));

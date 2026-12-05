@@ -17,18 +17,43 @@ export function createHttpRoutes(svc, ctx) {
         res.end(s);
     };
     const fail = (res, code, error, extra = {}) => send(res, code, { error, ...extra });
-    const ipOf = (req) => req.socket.remoteAddress || "?";
     const isLoopback = (ip) => ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+    const TRUST_PROXY = ["1", "true", "yes"].includes(String(process.env.ACP_WS_TRUST_PROXY || "").toLowerCase());
+    /**
+     * 真实客户端 IP：
+     * - 只有「本机回环」或显式 ACP_WS_TRUST_PROXY=1 时才信任 X-Forwarded-For，
+     *   避免公网客户端伪造 XFF 绕过登录限流。
+     * - 反向代理（cloudflared / nginx 本机转发）请设 ACP_WS_TRUST_PROXY=1。
+     * - 注意：反向代理的 access log 可能记下 Authorization 头，部署时应关闭或脱敏，
+     *   本服务已不再接受 URL Query 传递 access_token。
+     */
+    function clientIp(req) {
+        const remote = req.socket.remoteAddress || "?";
+        if (TRUST_PROXY || isLoopback(remote)) {
+            const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+            if (xff) return xff;
+        }
+        return remote;
+    }
 
-    function bearer(req, url) {
+    function bearer(req) {
         const h = req.headers.authorization || "";
         if (/^Bearer\s+/i.test(h)) return h.replace(/^Bearer\s+/i, "").trim();
-        return url.searchParams.get("access_token") || "";
+        return "";
     }
-    function needAuth(req, res, url) {
-        const device = auth.verifyAccess(bearer(req, url));
+    function needAuth(req, res) {
+        const device = auth.verifyAccess(bearer(req));
         if (!device) { fail(res, 401, "登录已失效，请重新登录", { code: "unauthorized" }); return null; }
         return device;
+    }
+    /** 资源归属：不属于当前设备用户的会话一律按不存在处理，避免枚举。 */
+    function convFor(device, convId, res) {
+        const conv = store.getConversation(db, convId);
+        if (!conv || conv.user_id !== device.user_id) {
+            fail(res, 404, "会话不存在", { code: "not_found" });
+            return null;
+        }
+        return conv;
     }
     function readJson(req) {
         return new Promise((resolve, reject) => {
@@ -71,13 +96,18 @@ export function createHttpRoutes(svc, ctx) {
             clientMsgId: body.client_msg_id ? str(body.client_msg_id, 80) : null,
             deviceId: device.id,
             source: "app",
+            userId: device.user_id,
         });
         if (!r.ok) {
             return fail(res, r.status || 400, r.error, {
                 code: r.code, accepted: r.accepted, message: r.message, retry_after: r.retry_after,
+                client_msg_id: r.client_msg_id ?? (body.client_msg_id || null),
             });
         }
-        return send(res, 201, { accepted: true, message: r.message, task_id: r.task?.id ?? null });
+        return send(res, 201, {
+            accepted: true, message: r.message, task_id: r.task?.id ?? null,
+            client_msg_id: r.client_msg_id ?? (body.client_msg_id || null),
+        });
     }
 
     /* ───────────── 看板代理 ───────────── */
@@ -135,7 +165,7 @@ export function createHttpRoutes(svc, ctx) {
                     platform: str(body.platform, 20) || "android",
                     pushProvider: str(body.push_provider, 20) || null,
                     pushToken: str(body.push_token, 512) || null,
-                    ip: ipOf(req),
+                    ip: clientIp(req),
                 });
                 return r.ok ? (send(res, 200, r), true) : (fail(res, r.status, r.error), true);
             }
@@ -145,15 +175,15 @@ export function createHttpRoutes(svc, ctx) {
                 return r.ok ? (send(res, 200, r), true) : (fail(res, r.status, r.error), true);
             }
             if (m === "POST" && p === "/api/auth/logout") {
-                const device = needAuth(req, res, url); if (!device) return true;
-                auth.logout(bearer(req, url));
+                const device = needAuth(req, res); if (!device) return true;
+                auth.logout(bearer(req));
                 return send(res, 200, { ok: true }), true;
             }
 
             /* Agent 主动消息：只接受本机回环或带共享口令的调用 */
             if (m === "POST" && p === "/api/agent/push") {
                 const okToken = ctx.sharedToken && req.headers["x-agent-token"] === ctx.sharedToken;
-                if (!okToken && !isLoopback(ipOf(req))) return fail(res, 403, "只允许本机调用"), true;
+                if (!okToken && !isLoopback(req.socket.remoteAddress || "")) return fail(res, 403, "只允许本机调用"), true;
                 let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                 try {
                     const message = svc.agentPush({
@@ -169,12 +199,12 @@ export function createHttpRoutes(svc, ctx) {
             }
 
             /* 以下都要设备凭证 */
-            const device = needAuth(req, res, url);
+            const device = needAuth(req, res);
             if (!device) return true;
 
-            /* 设备 */
+            /* 设备：只能看到/撤销自己用户名下的设备 */
             if (m === "GET" && p === "/api/devices") {
-                return send(res, 200, { devices: store.listDevices(db) }), true;
+                return send(res, 200, { devices: store.listDevices(db, { userId: device.user_id }) }), true;
             }
             if (m === "POST" && p === "/api/devices/register") {
                 let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
@@ -190,6 +220,8 @@ export function createHttpRoutes(svc, ctx) {
             let mm = /^\/api\/devices\/([^/]+)$/.exec(p);
             if (mm && m === "DELETE") {
                 const id = decodeURIComponent(mm[1]);
+                const target = store.getDevice(db, id);
+                if (!target || target.user_id !== device.user_id) return fail(res, 404, "设备不存在或已撤销"), true;
                 const revoked = store.revokeDevice(db, id);
                 store.audit(db, { deviceId: device.id, action: "device_revoke", detail: id });
                 return revoked ? send(res, 200, { ok: true, id }) : fail(res, 404, "设备不存在或已撤销"), true;
@@ -197,28 +229,42 @@ export function createHttpRoutes(svc, ctx) {
 
             /* 会话 */
             if (m === "GET" && p === "/api/conversations") {
-                return send(res, 200, { conversations: store.listConversations(db), latest_seq: store.latestSeq(db) }), true;
+                return send(res, 200, {
+                    conversations: store.listConversations(db, { userId: device.user_id }),
+                    latest_seq: store.latestSeq(db),
+                }), true;
             }
             if (m === "POST" && p === "/api/conversations") {
                 let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                 const title = str(body.title, 60) || "新会话";
-                const conv = store.createConversation(db, { agentId: str(body.agent_id, 40) || "fairy-a", title });
+                const conv = store.createConversation(db, {
+                    agentId: str(body.agent_id, 40) || "fairy-a", title, userId: device.user_id,
+                });
                 store.audit(db, { deviceId: device.id, action: "conversation_create", detail: title });
                 return send(res, 201, { conversation: conv }), true;
             }
             mm = /^\/api\/conversations\/([^/]+)$/.exec(p);
             if (mm && m === "PATCH") {
+                const convId = decodeURIComponent(mm[1]);
+                if (!convFor(device, convId, res)) return true;
                 let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                 const title = str(body.title, 60);
                 if (!title) return fail(res, 400, "标题空"), true;
-                const conv = store.renameConversation(db, decodeURIComponent(mm[1]), title);
+                const conv = store.renameConversation(db, convId, title);
                 return conv ? send(res, 200, { conversation: conv }) : fail(res, 404, "会话不存在"), true;
             }
             mm = /^\/api\/conversations\/([^/]+)\/messages$/.exec(p);
             if (mm) {
                 const convId = decodeURIComponent(mm[1]);
+                if (!convFor(device, convId, res)) return true;
                 if (m === "GET") {
-                    if (!store.getConversation(db, convId)) return fail(res, 404, "会话不存在"), true;
+                    // 按 client_msg_id 查单条（ACK 丢失后客户端恢复用）
+                    const cmid = str(url.searchParams.get("client_msg_id"), 80);
+                    if (cmid) {
+                        const one = store.getMessageByClientId(db, convId, cmid);
+                        if (!one) return fail(res, 404, "消息不存在", { code: "not_found", client_msg_id: cmid }), true;
+                        return send(res, 200, { message: one, latest_seq: store.latestSeq(db) }), true;
+                    }
                     const afterSeq = int(url.searchParams.get("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
                     const limit = int(url.searchParams.get("limit"), 100, 1, 500);
                     const messages = store.listMessages(db, convId, { afterSeq, limit });
@@ -232,6 +278,7 @@ export function createHttpRoutes(svc, ctx) {
             mm = /^\/api\/conversations\/([^/]+)\/read$/.exec(p);
             if (mm && m === "POST") {
                 const convId = decodeURIComponent(mm[1]);
+                if (!convFor(device, convId, res)) return true;
                 let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                 const upTo = int(body.up_to_seq, store.latestSeq(db), 0, Number.MAX_SAFE_INTEGER);
                 const r = store.markReadUpTo(db, convId, upTo);
@@ -239,10 +286,13 @@ export function createHttpRoutes(svc, ctx) {
                 return send(res, 200, { ok: true, ...r }), true;
             }
 
-            /* 消息已读 */
+            /* 消息已读：先查消息所属会话，再校验归属 */
             mm = /^\/api\/messages\/([^/]+)\/read$/.exec(p);
             if (mm && m === "POST") {
-                const r = store.markRead(db, decodeURIComponent(mm[1]));
+                const msg = store.getMessage(db, decodeURIComponent(mm[1]));
+                if (!msg) return fail(res, 404, "消息不存在", { code: "not_found" }), true;
+                if (!convFor(device, msg.conversation_id, res)) return true;
+                const r = store.markRead(db, msg.id);
                 if (!r.message) return fail(res, 404, "消息不存在"), true;
                 if (r.changed) {
                     svc.broadcast({
@@ -253,11 +303,11 @@ export function createHttpRoutes(svc, ctx) {
                 return send(res, 200, { ok: true, message: r.message }), true;
             }
 
-            /* 增量同步 */
+            /* 增量同步：只给当前用户名下会话的消息 */
             if (m === "GET" && p === "/api/sync") {
                 const afterSeq = int(url.searchParams.get("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
                 const limit = int(url.searchParams.get("limit"), 200, 1, 500);
-                const messages = store.syncMessages(db, { afterSeq, limit });
+                const messages = store.syncMessages(db, { afterSeq, limit, userId: device.user_id });
                 return send(res, 200, {
                     messages, latest_seq: store.latestSeq(db), has_more: messages.length === limit,
                 }), true;
@@ -267,19 +317,21 @@ export function createHttpRoutes(svc, ctx) {
             if (m === "GET" && p === "/api/tasks") {
                 const status = url.searchParams.get("status");
                 const limit = int(url.searchParams.get("limit"), 50, 1, 200);
-                return send(res, 200, { tasks: store.listTasks(db, { status: status || null, limit }) }), true;
+                return send(res, 200, {
+                    tasks: store.listTasks(db, { status: status || null, limit, userId: device.user_id }),
+                }), true;
             }
             mm = /^\/api\/tasks\/([^/]+)$/.exec(p);
             if (mm && m === "GET") {
                 const task = store.getTask(db, decodeURIComponent(mm[1]));
-                if (!task) return fail(res, 404, "任务不存在"), true;
+                if (!task || task.user_id !== device.user_id) return fail(res, 404, "任务不存在"), true;
                 const afterSeq = int(url.searchParams.get("events_after"), 0, 0, Number.MAX_SAFE_INTEGER);
                 return send(res, 200, { task, events: store.listTaskEvents(db, task.id, { afterSeq }) }), true;
             }
             mm = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(p);
             if (mm && m === "POST") {
                 const task = store.getTask(db, decodeURIComponent(mm[1]));
-                if (!task) return fail(res, 404, "任务不存在"), true;
+                if (!task || task.user_id !== device.user_id) return fail(res, 404, "任务不存在"), true;
                 if (task.status !== "running") return fail(res, 409, `任务已${task.status}，无法取消`, { code: "not_running" }), true;
                 if (svc.active?.taskId !== task.id) return fail(res, 409, "这一轮已经结束", { code: "not_active" }), true;
                 ctx.cancelTurn?.();
@@ -288,6 +340,8 @@ export function createHttpRoutes(svc, ctx) {
             }
             mm = /^\/api\/tasks\/([^/]+)\/resume$/.exec(p);
             if (mm && m === "POST") {
+                const task = store.getTask(db, decodeURIComponent(mm[1]));
+                if (!task || task.user_id !== device.user_id) return fail(res, 404, "任务不存在"), true;
                 // ACP 协议没有「暂停/续跑」原语，硬做只会假装能恢复。
                 return fail(res, 501, "Agent 协议不支持暂停与续跑；请重新发一条消息", { code: "not_supported" }), true;
             }

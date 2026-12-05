@@ -25,21 +25,14 @@ function safeEqual(a, b) {
 }
 
 export function createAuth(db, { sharedToken, log = () => {} }) {
-    const fails = new Map(); // ip -> number[]
-
-    function bumpFail(ip) {
-        const at = Date.now();
-        const list = (fails.get(ip) || []).filter((t) => at - t < FAIL_WINDOW_MS);
-        list.push(at);
-        fails.set(ip, list);
-        return list.length;
-    }
-    function tooManyFails(ip) {
-        const at = Date.now();
-        const list = (fails.get(ip) || []).filter((t) => at - t < FAIL_WINDOW_MS);
-        fails.set(ip, list);
-        return list.length >= FAIL_MAX;
-    }
+    // 登录失败计数落库（login_attempts），进程重启后限流仍然有效；
+    // IP 由调用方按「可信代理」规则解析后传入（见 http.mjs clientIp）。
+    const bumpFail = (ip) => {
+        store.recordLoginFailure(db, ip);
+        return store.countLoginFailures(db, ip, Date.now() - FAIL_WINDOW_MS);
+    };
+    const tooManyFails = (ip) =>
+        store.countLoginFailures(db, ip, Date.now() - FAIL_WINDOW_MS) >= FAIL_MAX;
 
     function issue(deviceId) {
         const access = genToken();
@@ -85,9 +78,17 @@ export function createAuth(db, { sharedToken, log = () => {} }) {
             return { ok: false, status: 401, error: "refresh 令牌无效" };
         }
         if (row.expires_at <= Date.now()) return { ok: false, status: 401, error: "refresh 令牌过期，请重新登录" };
-        // 换新的一对，旧的 refresh 立刻作废（单次使用）
-        store.revokeToken(db, row.token_hash);
-        const { access, refresh: nextRefresh } = issue(row.device_id);
+        // 换新的一对，旧的 refresh 立刻作废（单次使用）。
+        // 撤销与签发在同一事务：任一步失败整体回滚，旧 refresh 还能重试。
+        const access = genToken();
+        const nextRefresh = genToken();
+        const at = Date.now();
+        store.rotateTokens(db, {
+            revokeHash: row.token_hash,
+            deviceId: row.device_id,
+            access: { tokenHash: hashToken(access), expiresAt: at + ACCESS_TTL_MS },
+            refresh: { tokenHash: hashToken(nextRefresh), expiresAt: at + REFRESH_TTL_MS },
+        });
         store.touchDevice(db, row.device_id);
         return {
             ok: true,

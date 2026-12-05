@@ -163,7 +163,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _loginUi = MutableStateFlow(LoginUi())
     val loginUi: StateFlow<LoginUi> = _loginUi.asStateFlow()
 
-    val defaultServer: String get() = container.local.serverUrl ?: "http://192.168.1.5:7317"
+    val defaultServer: String get() = container.local.serverUrl ?: ""
     val deviceHint: String get() = android.os.Build.MODEL ?: "安卓设备"
 
     fun login(server: String, passphrase: String, deviceName: String) {

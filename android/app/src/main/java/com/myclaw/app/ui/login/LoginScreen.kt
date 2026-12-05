@@ -124,7 +124,7 @@ fun LoginScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
                         value = server,
                         onValueChange = { server = it },
                         label = { Text("服务器地址") },
-                        placeholder = { Text("live.konb.dpdns.org 或 http://192.168.x.x:7317") },
+                        placeholder = { Text("https://你的域名 或 http://你的电脑IP:7317") },
                         singleLine = true,
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth(),

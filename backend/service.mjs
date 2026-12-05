@@ -19,10 +19,17 @@ export function createService(ctx) {
     const auth = createAuth(db, { sharedToken, log });
 
     store.ensureConversation(db, { id: DEFAULT_CONVERSATION, agentId: AGENT_ID, title: "阿尔茜娅" });
+    // 上次进程被杀时留下的 running 任务 / pending 消息，启动先收尾，避免永久 busy。
+    const recovered = store.recoverStaleState(db);
+    if (recovered.tasks || recovered.messages) {
+        log(`[myclaw] 启动恢复：${recovered.tasks} 个任务、${recovered.messages} 条消息标记为失败`);
+    }
 
     const clients = new Set();
     /** 当前回合：{ turnId, taskId, conversationId, streamId, buffer, toolCount, cancelling } */
     let active = null;
+    /** 正在抢占 Agent turn 的同步锁：从检查到 startTurn 返回之前都为 true。 */
+    let starting = false;
 
     function broadcast(obj) {
         const s = JSON.stringify(obj);
@@ -48,7 +55,7 @@ export function createService(ctx) {
 
     function onTurnStart({ turnId, text, files = [], source = "web", conversationId = DEFAULT_CONVERSATION, userMessageId = null }) {
         const convId = conversationId || DEFAULT_CONVERSATION;
-        store.ensureConversation(db, {
+        const conv = store.ensureConversation(db, {
             id: convId, agentId: AGENT_ID,
             title: convId === DEFAULT_CONVERSATION ? "阿尔茜娅" : "新会话",
         });
@@ -68,7 +75,9 @@ export function createService(ctx) {
         }
 
         const title = (String(text || "").trim() || "文件处理").slice(0, 40);
-        const task = store.createTask(db, { agentId: AGENT_ID, conversationId: convId, title });
+        const task = store.createTask(db, {
+            agentId: AGENT_ID, conversationId: convId, title, userId: conv.user_id || "owner",
+        });
         store.appendTaskEvent(db, task.id, { kind: "status", payload: { status: "running", source } });
 
         active = {
@@ -168,32 +177,118 @@ export function createService(ctx) {
 
     /* ───────────── 用户发消息（REST 与 WS 共用） ───────────── */
 
-    async function sendUserMessage({ convId, content, files = [], clientMsgId = null, deviceId = null, source = "app" }) {
+    function broadcastStatus(message, status) {
+        broadcast({
+            type: "message.status",
+            message_id: message.id,
+            conversation_id: message.conversation_id,
+            client_msg_id: message.client_msg_id || null,
+            status,
+        });
+    }
+
+    /**
+     * 关键顺序（要求：必须先原子取得 turn 所有权，再确定消息 accepted）：
+     *   幂等查询 → 同步抢占 starting 锁 → 消息置 pending → await startTurn
+     *   → 成功 accepted / 失败 failed（不留下「看起来发成功了」的消息）。
+     * 同 client_msg_id 重试：accepted 直接返回不再起轮；failed 复用同一行重试；
+     * pending 视为另一请求正在发送，返回 in_flight 让客户端稍后查询。
+     */
+    async function sendUserMessage({ convId, content, files = [], clientMsgId = null, deviceId = null, source = "app", userId = null }) {
         const conv = store.getConversation(db, convId);
         if (!conv) return { ok: false, status: 404, error: "会话不存在", code: "not_found" };
+        if (userId && conv.user_id !== userId) {
+            // 不泄露别的用户有没有这个会话
+            return { ok: false, status: 404, error: "会话不存在", code: "not_found" };
+        }
         const said = String(content || "").trim();
         if (!said && !files.length) return { ok: false, status: 400, error: "内容空", code: "bad_request" };
         if (said.length > 8000) return { ok: false, status: 400, error: "内容太长（上限 8000 字）", code: "bad_request" };
-        if (agentStatus().busy) return { ok: false, status: 409, error: "她还在回上一条", code: "busy", retry_after: 3 };
 
-        const ins = store.insertMessage(db, {
-            conversationId: convId, agentId: conv.agent_id, sender: "user", messageType: "text",
-            content: said || `［发来 ${files.length} 个文件］`,
-            clientMsgId,
-            metadata: { source, device_id: deviceId, files },
-        });
-        // App 重试会带同一个 client_msg_id：这条已经送过了，不能再起一轮（会白烧 token）。
-        if (ins.duplicated) return { ok: true, message: ins.message, task: null, duplicated: true };
-        broadcast({ type: "message", message: ins.message });
-        const started = await ctx.startTurn({
-            text: said, files, source, conversationId: convId, userMessageId: ins.message.id,
-        });
-        if (deviceId) store.audit(db, { deviceId, action: "send_message", detail: `${convId} ${said.length}字 files=${files.length}` });
-        if (!started?.ok) {
-            // 竞态：消息已落盘，但这轮没抢到。App 按 accepted=false 处理。
-            return { ok: false, status: 409, error: "她还在回上一条", code: "busy", accepted: false, message: ins.message, retry_after: 3 };
+        const existing = clientMsgId ? store.getMessageByClientId(db, convId, clientMsgId) : null;
+        if (existing?.status === "accepted") {
+            return { ok: true, message: existing, task: null, duplicated: true, client_msg_id: clientMsgId };
         }
-        return { ok: true, message: ins.message, task: started.task ?? null };
+        if (existing?.status === "pending") {
+            return {
+                ok: false, status: 409, error: "这条消息正在发送中", code: "in_flight",
+                accepted: false, message: existing, retry_after: 1, client_msg_id: clientMsgId,
+            };
+        }
+
+        // 抢占必须在任何 await 之前完成：这里到 starting = true 之间没有异步让出。
+        if (starting || agentStatus().busy) {
+            // 带幂等键时把失败也落一条（status=failed），客户端能显示「发送失败/重试」，
+            // 也能在原行上重试；不带幂等键就不制造垃圾消息。
+            let failedMsg = existing;
+            if (!failedMsg && clientMsgId) {
+                const ins = store.insertMessage(db, {
+                    conversationId: convId, agentId: conv.agent_id, sender: "user", messageType: "text",
+                    content: said || `［发来 ${files.length} 个文件］`,
+                    clientMsgId,
+                    status: "failed",
+                    metadata: { source, device_id: deviceId, files },
+                });
+                failedMsg = ins.message;
+                if (!ins.duplicated) broadcast({ type: "message", message: failedMsg });
+            }
+            if (failedMsg) broadcastStatus(failedMsg, failedMsg.status);
+            return {
+                ok: false, status: 409, error: "她还在回上一条", code: "busy",
+                accepted: false, message: failedMsg || null, retry_after: 3, client_msg_id: clientMsgId,
+            };
+        }
+        starting = true;
+        try {
+            let message = existing;
+            if (message) {
+                // 上次 failed 的消息：复用同一行，重试不会产生第二条。
+                message = store.setMessageStatus(db, message.id, "pending") || message;
+            } else {
+                const ins = store.insertMessage(db, {
+                    conversationId: convId, agentId: conv.agent_id, sender: "user", messageType: "text",
+                    content: said || `［发来 ${files.length} 个文件］`,
+                    clientMsgId,
+                    status: "pending",
+                    metadata: { source, device_id: deviceId, files },
+                });
+                if (ins.duplicated) {
+                    message = ins.message;
+                    if (message.status === "accepted") {
+                        return { ok: true, message, task: null, duplicated: true, client_msg_id: clientMsgId };
+                    }
+                    return {
+                        ok: false, status: 409, error: "这条消息正在发送中", code: "in_flight",
+                        accepted: false, message, retry_after: 1, client_msg_id: clientMsgId,
+                    };
+                }
+                message = ins.message;
+            }
+
+            broadcast({ type: "message", message });
+            const started = await ctx.startTurn({
+                text: said, files, source, conversationId: convId, userMessageId: message.id,
+            });
+
+            if (!started?.ok) {
+                const failed = store.setMessageStatus(db, message.id, "failed") || message;
+                broadcastStatus(failed, "failed");
+                if (deviceId) {
+                    store.audit(db, { deviceId, action: "send_message_failed", detail: `${convId} ${said.length}字 ${started?.reason || "busy"}` });
+                }
+                return {
+                    ok: false, status: 409, error: "她还在回上一条", code: "busy",
+                    accepted: false, message: failed, retry_after: 3, client_msg_id: clientMsgId,
+                };
+            }
+
+            const accepted = store.setMessageStatus(db, message.id, "accepted") || message;
+            broadcastStatus(accepted, "accepted");
+            if (deviceId) store.audit(db, { deviceId, action: "send_message", detail: `${convId} ${said.length}字 files=${files.length}` });
+            return { ok: true, message: accepted, task: started.task ?? null, client_msg_id: clientMsgId };
+        } finally {
+            starting = false;
+        }
     }
 
     /* ───────────── Agent 主动消息 ───────────── */

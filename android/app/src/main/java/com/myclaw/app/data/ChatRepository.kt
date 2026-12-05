@@ -8,6 +8,7 @@ import com.myclaw.app.data.db.MessageEntity
 import com.myclaw.app.data.db.TaskEntity
 import com.myclaw.app.data.db.TaskEventEntity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -39,6 +41,7 @@ import retrofit2.HttpException
 import java.io.File
 import java.net.URLEncoder
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class RepoException(message: String) : Exception(message)
 
@@ -83,6 +86,14 @@ class ChatRepository(private val c: AppContainer) {
     val agentMessages: Flow<List<MessageEntity>> = msgDao.observeAgentMessages()
 
     private var realtimeJob: Job? = null
+
+    /** 等服务端 prompt.accepted / message.status 的确认；超时后必须靠 client_msg_id 查或重试。 */
+    private sealed interface SendAck {
+        data class Accepted(val message: MessageDto?) : SendAck
+        data class Failed(val message: String, val retryAfter: Int?) : SendAck
+    }
+    private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<SendAck>>()
+    private val ACK_TIMEOUT_MS = 10_000L
 
     init {
         c.onAuthLost = {
@@ -134,7 +145,7 @@ class ChatRepository(private val c: AppContainer) {
             throw RepoException(httpErrorText(e))
         }
         val dev = res.device
-        c.local.saveSession(
+        val saved = c.local.saveSession(
             base = base,
             access = res.accessToken,
             refresh = res.refreshToken,
@@ -142,6 +153,11 @@ class ChatRepository(private val c: AppContainer) {
             deviceName = dev?.deviceName ?: deviceName,
             deviceModel = deviceModel,
         )
+        if (!saved) {
+            // 加密/落盘失败：这次登录不算成功，别让 UI 以为已经登录。
+            throw RepoException("无法安全保存凭证（系统密钥不可用），请重试或检查设备安全设置")
+        }
+        c.settings.setLastSyncedSeq(0)
         _loggedIn.value = true
         _session.value = SessionState(ws = WsState.CONNECTING)
         syncAll()
@@ -162,6 +178,7 @@ class ChatRepository(private val c: AppContainer) {
         taskDao.deleteAllEvents()
         taskDao.deleteAll()
         convDao.deleteAll()
+        runCatching { c.settings.setLastSyncedSeq(0) }
         _loggedIn.value = false
         _session.value = SessionState(lastError = reason)
         _activeConversation.value = null
@@ -208,13 +225,26 @@ class ChatRepository(private val c: AppContainer) {
 
     suspend fun syncDelta() {
         if (!_loggedIn.value) return
-        var after = msgDao.maxSeq() ?: 0L
+        // 游标单独存 DataStore，不从 MAX(seq) 反推：本地只缓存了部分消息时，
+        // MAX(seq) 会把中间缺口永远跳过。
+        var after = c.settings.flow.first().lastSyncedSeq
+        if (after <= 0) {
+            // 升级/清库后的第一跑：以本地已有最大 seq 为起点，避免把全部历史再拉一遍。
+            val localMax = msgDao.maxSeq() ?: 0L
+            if (localMax > 0) {
+                after = localMax
+                c.settings.setLastSyncedSeq(localMax)
+            }
+        }
         var guard = 0
         while (guard++ < 400) {
             val p = c.api().sync(after)
             if (p.messages.isNotEmpty()) {
+                // 先落库；写库抛错时游标不前进，下次会重拉这一段。
                 p.messages.forEach { applyServerMessage(it, realtime = false) }
-                after = p.messages.last().seq
+                val last = p.messages.last().seq
+                c.settings.setLastSyncedSeq(last)
+                after = last
             }
             if (!p.hasMore) break
         }
@@ -322,10 +352,11 @@ class ChatRepository(private val c: AppContainer) {
                     sender = "user",
                     messageType = "text",
                     content = content.ifBlank { "［发来 ${files.size} 个文件］" },
-                    metadataJson = null,
+                    metadataJson = filesMetadata(files),
                     clientMsgId = cmid,
                     createdAt = now,
                     readAt = null,
+                    sendStatus = "pending",
                     pending = true,
                 )
             )
@@ -337,17 +368,115 @@ class ChatRepository(private val c: AppContainer) {
     fun retryMessage(clientMsgId: String) {
         scope.launch {
             val row = msgDao.findByClientMsgId(clientMsgId) ?: return@launch
-            sendPrompt(row.conversationId, row.content, emptyList(), clientMsgId)
+            if (row.sendStatus == "accepted") return@launch
+            // 重试必须带上原始附件，否则文件消息会变成纯文本。
+            val files = filesOf(row)
+            msgDao.setSendStatus(clientMsgId, "pending", true)
+            sendPrompt(row.conversationId, row.content, files, clientMsgId)
         }
     }
 
+    /** 只有拿到服务端 prompt.accepted / message.status=accepted 才算送达。 */
     private suspend fun sendPrompt(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
         _session.value = _session.value.copy(lastError = null)
-        val sent = c.ws.send(buildJsonObject {
-            put("type", "prompt")
-            put("conversation_id", conversationId)
-            put("text", text)
-            put("client_msg_id", clientMsgId)
+        if (_session.value.ws == WsState.ONLINE) {
+            val ack = CompletableDeferred<SendAck>()
+            pendingAcks[clientMsgId] = ack
+            try {
+                val sent = c.ws.send(buildJsonObject {
+                    put("type", "prompt")
+                    put("conversation_id", conversationId)
+                    put("text", text)
+                    put("client_msg_id", clientMsgId)
+                    put("files", buildJsonArray {
+                        files.forEach { f ->
+                            add(buildJsonObject {
+                                put("id", f.id)
+                                put("name", f.name)
+                                put("mime", f.mime)
+                            })
+                        }
+                    })
+                })
+                if (sent) {
+                    // WS.send()==true 只代表写进本地 socket，不代表服务端收到。
+                    val res = withTimeoutOrNull(ACK_TIMEOUT_MS) { ack.await() }
+                    when (res) {
+                        is SendAck.Accepted -> {
+                            res.message?.let { applyServerMessage(it, realtime = false) }
+                            return
+                        }
+                        is SendAck.Failed -> {
+                            markFailed(clientMsgId)
+                            _session.value = _session.value.copy(lastError = res.message)
+                            return
+                        }
+                        null -> { /* ACK 超时：走 REST 用同一 client_msg_id 查/补发 */ }
+                    }
+                }
+            } finally {
+                pendingAcks.remove(clientMsgId)
+            }
+        }
+        sendViaRest(conversationId, text, files, clientMsgId)
+    }
+
+    private suspend fun sendViaRest(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
+        try {
+            val res = c.api().sendMessage(conversationId, SendRequest(text, files, clientMsgId))
+            res.message?.let { applyServerMessage(it, realtime = false) }
+            pollWhileBusy()
+        } catch (e: HttpException) {
+            val body = e.response()?.errorBody()?.string().orEmpty()
+            val err = runCatching { json.decodeFromString(ErrorBody.serializer(), body) }.getOrNull()
+            when {
+                e.code() == 409 && err?.code == "in_flight" -> {
+                    // 另一个请求正在发送：等一小会儿按 client_msg_id 查结果
+                    if (!awaitClientMessage(conversationId, clientMsgId)) {
+                        _session.value = _session.value.copy(lastError = "消息仍在发送中，稍后自动同步")
+                    }
+                }
+                e.code() == 409 && err?.code == "busy" -> {
+                    err?.message?.let { applyServerMessage(it, realtime = false) }
+                    markFailed(clientMsgId)
+                    _session.value = _session.value.copy(lastError = "她还在回上一条，点气泡可重试")
+                }
+                else -> {
+                    markFailed(clientMsgId)
+                    _session.value = _session.value.copy(lastError = err?.error ?: "发送失败（HTTP ${e.code()}）")
+                }
+            }
+        } catch (e: Exception) {
+            // 网络不确定：保留 pending，等重连后按 client_msg_id 查，不静默丢。
+            _session.value = _session.value.copy(lastError = "网络不稳，重连后会自动确认这条消息")
+        }
+    }
+
+    /** 轮询按 client_msg_id 查服务端是否已有这条（accepted 或 failed）。 */
+    private suspend fun awaitClientMessage(conversationId: String, clientMsgId: String): Boolean {
+        repeat(6) {
+            delay(1000)
+            try {
+                val res = c.api().messageByClientId(conversationId, clientMsgId)
+                val m = res.message ?: return false
+                applyServerMessage(m, realtime = false)
+                return true
+            } catch (e: HttpException) {
+                if (e.code() != 404) return false
+            } catch (_: Exception) {
+                // 网络还没恢复，继续等
+            }
+        }
+        return false
+    }
+
+    private suspend fun markFailed(clientMsgId: String) {
+        msgDao.setSendStatus(clientMsgId, "failed", true)
+    }
+
+    private fun filesMetadata(files: List<FileRefDto>): String? {
+        if (files.isEmpty()) return null
+        return buildJsonObject {
             put("files", buildJsonArray {
                 files.forEach { f ->
                     add(buildJsonObject {
@@ -357,24 +486,47 @@ class ChatRepository(private val c: AppContainer) {
                     })
                 }
             })
-        })
-        if (sent) return
+        }.toString()
+    }
 
-        // WS 不在线：走 REST，并轮询补齐结果
-        try {
-            val res = c.api().sendMessage(conversationId, SendRequest(text, files, clientMsgId))
-            res.message?.let { applyServerMessage(it, realtime = false) }
-            pollWhileBusy()
-        } catch (e: HttpException) {
-            val body = e.response()?.errorBody()?.string().orEmpty()
-            val err = runCatching { json.decodeFromString(ErrorBody.serializer(), body) }.getOrNull()
-            if (e.code() == 409 && err?.code == "busy") {
-                _session.value = _session.value.copy(lastError = "她还在回上一条，等几秒再发")
-            } else {
-                _session.value = _session.value.copy(lastError = err?.error ?: "发送失败（HTTP ${e.code()}）")
+    private fun filesOf(row: MessageEntity): List<FileRefDto> {
+        val raw = row.metadataJson ?: return emptyList()
+        return runCatching {
+            json.parseToJsonElement(raw).jsonObject["files"]?.jsonArray?.mapNotNull { el ->
+                val o = el.jsonObject
+                val id = o["id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                FileRefDto(
+                    id = id,
+                    name = o["name"]?.jsonPrimitive?.contentOrNull ?: "",
+                    mime = o["mime"]?.jsonPrimitive?.contentOrNull ?: "",
+                )
+            } ?: emptyList()
+        }.getOrElse { emptyList() }
+    }
+
+    /**
+     * 重连后处理本地 pending：先按 client_msg_id 查服务端；
+     * 服务端没有（404）才用同一 id 补发，避免已经跑过的回合再跑一遍烧 token。
+     */
+    private suspend fun recoverPendingSends() {
+        for (row in msgDao.pendingOutgoing().take(10)) {
+            val cmid = row.clientMsgId ?: continue
+            try {
+                val res = c.api().messageByClientId(row.conversationId, cmid)
+                val m = res.message
+                if (m != null) {
+                    applyServerMessage(m, realtime = false)
+                } else {
+                    sendPrompt(row.conversationId, row.content, filesOf(row), cmid)
+                }
+            } catch (e: HttpException) {
+                if (e.code() == 404) {
+                    sendPrompt(row.conversationId, row.content, filesOf(row), cmid)
+                }
+                // 其他 HTTP 错误：保留 pending，下次再说
+            } catch (_: Exception) {
+                // 网络不通：保留 pending，等下一次重连
             }
-        } catch (e: Exception) {
-            _session.value = _session.value.copy(lastError = "发送失败：${e.message ?: "网络错误"}")
         }
     }
 
@@ -464,10 +616,17 @@ class ChatRepository(private val c: AppContainer) {
                     _session.value = _session.value.copy(latestSeq = seq)
                 }
                 syncDelta()
+                // 重连/启动时把没等到 ACK 的消息按 client_msg_id 查清楚，别静默丢。
+                recoverPendingSends()
             }
             "message" -> {
                 val dto = frame["message"]?.let { runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull() }
-                if (dto != null) applyServerMessage(dto, realtime = true)
+                if (dto != null) {
+                    if (dto.sender == "user" && dto.clientMsgId != null && dto.status == "accepted") {
+                        pendingAcks[dto.clientMsgId]?.complete(SendAck.Accepted(dto))
+                    }
+                    applyServerMessage(dto, realtime = true)
+                }
             }
             "message.delta" -> {
                 val conv = frame["conversation_id"]?.jsonPrimitive?.contentOrNull ?: return
@@ -530,10 +689,22 @@ class ChatRepository(private val c: AppContainer) {
                 if (!text.isNullOrBlank()) _session.value = _session.value.copy(thought = text)
             }
             "prompt.accepted" -> {
-                frame["message"]?.let { runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull() }
-                    ?.let { applyServerMessage(it, realtime = false) }
+                val dto = frame["message"]?.let { runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull() }
+                dto?.let { applyServerMessage(it, realtime = false) }
                 frame["task"]?.let { runCatching { json.decodeFromJsonElement(TaskDto.serializer(), it) }.getOrNull() }
                     ?.let { taskDao.upsert(it.toEntity()) }
+                val cmid = frame["client_msg_id"]?.jsonPrimitive?.contentOrNull
+                if (cmid != null) pendingAcks[cmid]?.complete(SendAck.Accepted(dto))
+            }
+            "message.status" -> {
+                val cmid = frame["client_msg_id"]?.jsonPrimitive?.contentOrNull
+                val status = frame["status"]?.jsonPrimitive?.contentOrNull
+                if (cmid != null && status != null) {
+                    msgDao.setSendStatus(cmid, status, status != "accepted")
+                    val ack = pendingAcks[cmid]
+                    if (status == "accepted") ack?.complete(SendAck.Accepted(null))
+                    else ack?.complete(SendAck.Failed("发送失败，点气泡可重试", frame["retry_after"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()))
+                }
             }
             "sync" -> {
                 frame["messages"]?.jsonArray?.forEach { el ->
@@ -543,13 +714,24 @@ class ChatRepository(private val c: AppContainer) {
             }
             "error" -> {
                 val text = frame["message"]?.jsonPrimitive?.contentOrNull ?: "出错了"
+                val cmid = frame["client_msg_id"]?.jsonPrimitive?.contentOrNull
+                if (cmid != null) {
+                    markFailed(cmid)
+                    pendingAcks[cmid]?.complete(SendAck.Failed(text, null))
+                }
                 _session.value = _session.value.copy(lastError = text)
             }
         }
     }
 
     private suspend fun applyServerMessage(dto: MessageDto, realtime: Boolean) {
-        if (msgDao.existsByServerId(dto.id) > 0) return
+        if (msgDao.existsByServerId(dto.id) > 0) {
+            // 同一条消息的状态推进（pending → accepted/failed）要更新，不能直接丢掉。
+            if (dto.sender == "user") {
+                msgDao.setServerMessageStatus(dto.id, dto.status, dto.status != "accepted")
+            }
+            return
+        }
         if (dto.clientMsgId != null) msgDao.deleteByClientMsgId(dto.clientMsgId)
 
         val added = msgDao.insertIgnore(dto.toEntity())
@@ -699,7 +881,8 @@ class ChatRepository(private val c: AppContainer) {
             clientMsgId = clientMsgId,
             createdAt = if (createdAt > 0) createdAt else System.currentTimeMillis(),
             readAt = readAt,
-            pending = false,
+            sendStatus = status,
+            pending = status != "accepted",
         )
     }
 

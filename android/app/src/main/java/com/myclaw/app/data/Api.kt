@@ -41,6 +41,13 @@ interface Api {
         @Query("limit") limit: Int = 100,
     ): MessagesPage
 
+    /** 按 client_msg_id 查一条消息：ACK 超时/掉线后确认到底进没进服务端。 */
+    @GET("api/conversations/{id}/messages")
+    suspend fun messageByClientId(
+        @Path("id") id: String,
+        @Query("client_msg_id") clientMsgId: String,
+    ): MessageLookupResponse
+
     @POST("api/conversations/{id}/messages")
     suspend fun sendMessage(@Path("id") id: String, @Body body: SendRequest): SendMessageResponse
 

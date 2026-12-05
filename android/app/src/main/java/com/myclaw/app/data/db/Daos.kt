@@ -71,6 +71,16 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE clientMsgId = :clientMsgId LIMIT 1")
     suspend fun findByClientMsgId(clientMsgId: String): MessageEntity?
 
+    /** 断线/重启后待恢复的本地发送（服务端可能已接受，也可能根本没收到）。 */
+    @Query("SELECT * FROM messages WHERE sender = 'user' AND sendStatus = 'pending' ORDER BY createdAt ASC LIMIT 50")
+    suspend fun pendingOutgoing(): List<MessageEntity>
+
+    @Query("UPDATE messages SET sendStatus = :status, pending = :pending WHERE clientMsgId = :clientMsgId")
+    suspend fun setSendStatus(clientMsgId: String, status: String, pending: Boolean)
+
+    @Query("UPDATE messages SET sendStatus = :status, pending = :pending WHERE serverId = :serverId")
+    suspend fun setServerMessageStatus(serverId: String, status: String, pending: Boolean)
+
     @Query("SELECT MAX(seq) FROM messages")
     suspend fun maxSeq(): Long?
 

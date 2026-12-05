@@ -1,8 +1,8 @@
 # MyClaw 后端 API 规范（协议 v2）
 
-> 对应代码：`D:\Fairy\tools\acp-ws\myclaw\*`（服务层 `service.mjs`、REST `http.mjs`、WebSocket `ws2.mjs`、存储 `store.mjs`）。
+> 对应代码：`backend/*`（服务层 `service.mjs`、REST `http.mjs`、WebSocket `ws2.mjs`、存储 `store.mjs`）。
 > 部署形态：与现有 acp-ws 同进程，默认端口 `7317`；老网页版走 `/ws`，App 走 `/ws/v2`，互不影响。
-> 最后核对时间：2026-12-05（对线上 7317 实测 `/api/health` 返回 `protocol: 2, latest_seq` 正常增长）。
+> 最后核对时间：2026-12-05（隔离环境跑 `test-store.mjs` / `test-e2e.mjs` 全绿）。
 
 ## 0. 总约定
 
@@ -13,7 +13,7 @@
 | 时间 | 一律 epoch **毫秒**（整数），字段名以 `_at` 结尾 |
 | ID | UUID 字符串；另有全局自增 `seq` 作为同步游标 |
 | 鉴权 | 除 `/api/health`、`/api/auth/login`、`/api/auth/refresh`、`/api/agent/push` 外，全部要设备 token |
-| Token 传递 | `Authorization: Bearer <access_token>`；WebSocket 升级也支持 `?access_token=` |
+| Token 传递 | 仅 `Authorization: Bearer <access_token>`（REST 与 WebSocket 升级一致）；不再接受 URL Query，避免代理访问日志泄露凭证 |
 | 分页/同步 | 一律用 `after_seq`（只增游标）+ `limit`，不用页码 |
 | 错误体 | `{ "error": "人话", "code": "机器码" }`，HTTP 状态码承载语义 |
 
@@ -60,7 +60,7 @@ App 首次配置服务器时，用**现有共享口令**（即网页版 `?k=` �
 | 状态 | code | 含义 |
 |---|---|---|
 | 401 | — | 口令不对 |
-| 429 | — | 同一 IP 10 分钟内失败 10 次，冷却 10 分钟 |
+| 429 | — | 同一 IP 10 分钟内失败 10 次，冷却 10 分钟；计数落库（重启不清零）。默认只信任回环地址的 `X-Forwarded-For`，反代部署需设 `ACP_WS_TRUST_PROXY=1` 才按代理头取真实客户端 IP |
 | 503 | — | 服务端没配置口令 |
 
 ### 1.2 刷新 `POST /api/auth/refresh`
@@ -151,6 +151,7 @@ App「设置 → 连接测试」建议判定：HTTP 200 且 `service === "myclaw
     { "seq": 5, "id": "…", "conversation_id": "conv-main", "agent_id": "fairy-a",
       "sender": "user", "message_type": "text", "content": "…",
       "metadata": { "source": "web", "files": [] },
+      "status": "accepted",
       "client_msg_id": null, "created_at": 1796438780752, "read_at": null }
   ],
   "latest_seq": 6,
@@ -176,20 +177,25 @@ App「设置 → 连接测试」建议判定：HTTP 200 且 `service === "myclaw
 成功 `201`：
 
 ```json
-{ "accepted": true, "message": { …刚落的用户消息… }, "task_id": "…" }
+{ "accepted": true, "message": { …status="accepted" 的用户消息… }, "task_id": "…", "client_msg_id": "…" }
 ```
 
 失败：
 
-| 状态 | code | 场景 | App 处理 |
-|---|---|---|---|
-| 409 | `busy` | 她还在回上一条（`retry_after: 3` 秒） | 提示「她还在回上一条」，可 3 秒后重试 |
-| 400 | `bad_request` | 内容空 / 超 8000 字 | 直接提示 |
-| 404 | `not_found` | 会话不存在 | 刷新会话列表 |
+| 状态 | code | 场景 | 响应要点 | App 处理 |
+|---|---|---|---|---|
+| 409 | `busy` | 她还在回上一条（`retry_after: 3` 秒） | `accepted:false`，带一条 `status:"failed"` 的消息占位 | 提示「她还在回上一条」，可 3 秒后重试 |
+| 409 | `in_flight` | 同 `client_msg_id` 的另一请求正在发送 | `accepted:false`，带 `status:"pending"` 的消息 | 不要重发，稍后按 `client_msg_id` 查询 |
+| 400 | `bad_request` | 内容空 / 超 8000 字 | — | 直接提示 |
+| 404 | `not_found` | 会话不存在（或不属于当前设备） | — | 刷新会话列表 |
 
-**幂等重发（关键）**：带同一个 `client_msg_id` 再发，服务端命中唯一索引直接返回已存的消息、**不会**再起一轮（避免重试白烧 token）。此时响应仍是 `201`，但 `task_id` 为 `null`。
+**消息状态**：`pending`（已落库、Agent 尚未确认接手）→ `accepted`（已成功起跑）/ `failed`（抢占失败或起轮异常，可重试）。服务端每次状态变化广播 `message.status`。
 
-流式回复不在这里返回：`POST` 只代表「已收下、已起跑」，正文通过 WebSocket 的 `message.delta` / `message` 事件送达。
+**关键顺序**：服务端先在同步代码里抢占 Agent turn 所有权（`starting` 锁 + busy 判定，中间没有 `await`），抢占成功才把消息置 `pending` 并调 Agent；起轮成功置 `accepted`，失败置 `failed`。**不会留下一条看起来已成功发送的消息**。
+
+**幂等重发（关键）**：带同一个 `client_msg_id` 再发——已 `accepted` 直接返回原消息、**不会**再起一轮（`task_id` 为 `null`）；`failed` 复用同一行重试；`pending` 返回 `409 in_flight`。也可以用 `GET /api/conversations/{id}/messages?client_msg_id=…` 查询单条（返回 `{ message, latest_seq }`，找不到 404）。
+
+流式回复不在这里返回：`POST` 只代表「已收下、已起跑」，正文通过 WebSocket 的 `message.delta` / `message` 事件送达。**WebSocket 发送成功 ≠ 服务端收到**：客户端必须等 `prompt.accepted` ACK，超时/掉线后按同一 `client_msg_id` 查询或重试。
 
 ### 4.3 已读
 
@@ -293,10 +299,9 @@ App「设置 → 连接测试」建议判定：HTTP 200 且 `service === "myclaw
 ```
 wss://<主机>:7317/ws/v2
 Header: Authorization: Bearer <access_token>
-（或 ws://…?access_token=…）
 ```
 
-token 无效 → HTTP 401 后断开。心跳：服务端每 25s `ping`，客户端必须回 `pong`（OkHttp 默认自动回），连续一轮未回 → 服务端 `terminate`。
+**只接受 Authorization Header**，`?access_token=` 已移除（避免 Nginx/隧道访问日志记录凭证）。token 无效 → HTTP 401 后断开。心跳：服务端每 25s `ping`，客户端必须回 `pong`（OkHttp 默认自动回），连续一轮未回 → 服务端 `terminate`。
 
 ### 8.2 服务端首帧 `hello`
 
@@ -321,14 +326,15 @@ token 无效 → HTTP 401 后断开。心跳：服务端每 25s `ping`，客户�
 | `ping` | `t`（可选） | 应用层保活，回 `pong` |
 | `sync` | `after_seq`, `limit≤500` | 走 WS 补齐（与 REST /api/sync 等价） |
 | `read` | `message_id` 或 `conversation_id`+`up_to_seq` | 标已读，广播 `message.read` |
-| `prompt` | `conversation_id`, `text`, `files[]`, `client_msg_id` | 发消息；成功回 `prompt.accepted`，忙/错回 `error` |
+| `prompt` | `conversation_id`, `text`, `files[]`, `client_msg_id` | 发消息；成功回 `prompt.accepted`（带 `client_msg_id`），忙/错回 `error`（同样回带 `client_msg_id`） |
 | `cancel` | — | 等价于取消当前任务 |
 
 ### 8.4 服务端 → 客户端（广播）
 
 | type | 关键字段 | 场景 |
 |---|---|---|
-| `message` | `message` | 新消息落库（用户消息、她的完整回复、notice、图片/文件） |
+| `message` | `message` | 新消息落库（用户消息、她的完整回复、notice、图片/文件）；`message.status` 为 `pending/accepted/failed` |
+| `message.status` | `message_id`, `conversation_id`, `client_msg_id`, `status` | 用户消息状态变化（pending→accepted/failed），发送方据此结束「发送中」 |
 | `message.delta` | `stream_id`, `conversation_id`, `delta` | 正文流式增量；`stream_id` 同一轮不变，拼完以 `message` 为准 |
 | `message.read` | `message_id` 或 `conversation_id`+`up_to_seq`, `read_at` | 已读回执（多端同步） |
 | `task` | `task` | 任务状态/步骤数变化 |
@@ -350,7 +356,7 @@ token 无效 → HTTP 401 后断开。心跳：服务端每 25s `ping`，客户�
 
 ## 9. 看板代理（把 live-view 融进 App）
 
-App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view-token` 并代发，token 不出服务器。
+App 不直接持有 live-view 口令；服务端读 `<Fairy 数据目录>/storage/.live-view-token` 并代发，token 不出服务器。
 
 | 接口 | 上游 | 说明 |
 |---|---|---|
@@ -377,7 +383,7 @@ App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view
 
 ### 10.2 投递箱（她不会写 HTTP 也能发）
 
-写一个 JSON 文件到 `D:\Fairy\storage\myclaw-push\*.json`，服务端每 2 秒扫一次：
+写一个 JSON 文件到 `<Fairy 数据目录>/storage/myclaw-push/*.json`，服务端每 2 秒扫一次：
 
 ```json
 { "text": "早上好，今天有三件事", "priority": "NORMAL", "category": "agent_message",
@@ -394,10 +400,11 @@ App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view
 |---|---|---|
 | `devices` | id, device_name, platform, push_provider, push_token, revoked_at | 设备与推送 token |
 | `auth_tokens` | device_id, kind(access/refresh), token_hash, expires_at, revoked_at | 只存哈希 |
-| `conversations` | id, agent_id, title, updated_at | 多会话分组 |
-| `messages` | **seq**, id, conversation_id, sender, message_type, content, metadata(JSON), client_msg_id, read_at | seq 即同步游标 |
-| `tasks` | id, status, progress, steps, result, error, finished_at | 过程留痕 |
-| `task_events` | task_id, seq, kind, payload(JSON) | 工具时间线 |
+| `conversations` | id, user_id, agent_id, title, updated_at | 多会话分组，按 user_id 隔离 |
+| `messages` | **seq**, id, conversation_id, sender, message_type, content, metadata(JSON), client_msg_id, **status**(pending/accepted/failed), read_at | seq 即同步游标 |
+| `tasks` | id, user_id, status, progress, steps, result, error, finished_at | 过程留痕 |
+| `task_events` | task_id, seq, kind, payload(JSON)；唯一索引 `(task_id, seq)` | 工具时间线，seq 事务内分配 |
+| `login_attempts` | ip, at | 登录失败限流（持久化） |
 | `notification_events` | message_id, priority, category, status, attempts, sent/delivered/clicked_at | 推送生命周期 |
 | `outbox_events` | event_type, payload, status, attempts, next_attempt_at | 事务性发件箱 |
 | `audit_log` | at, device_id, action, detail | 审计 |
@@ -410,8 +417,9 @@ App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view
 ## 12. 数据库与迁移
 
 - 引擎：Node 24 内置 `node:sqlite`（`DatabaseSync`），WAL 模式，零外部依赖。
-- 位置：`D:\Fairy\storage\myclaw.db`（可用 `ACP_WS_MYCLAW_DB` 覆盖）。
-- 建库是**幂等**的：服务启动即 `CREATE TABLE IF NOT EXISTS`，不存在「先手动执行迁移脚本」这一步；`schema_meta.schema_version` 当前为 `1`，将来升级在 `db.mjs` 里按版本号追加。
+- 位置：`<Fairy 数据目录>/storage/myclaw.db`（可用 `ACP_WS_MYCLAW_DB` 覆盖）。
+- 建库是**幂等**的：服务启动即 `CREATE TABLE IF NOT EXISTS`，不存在「先手动执行迁移脚本」这一步；`schema_meta.schema_version` 当前为 `2`，升级在 `db.mjs` 里按版本号追加。
+- v1→v2 自动迁移：补 `messages.status`（默认 `accepted`）与 `tasks.user_id`（默认 `owner`），建 `login_attempts`，去重后建 `task_events(task_id, seq)` 唯一索引；启动时还会把残留的 `running` 任务标为 `failed(server_restart)`、`pending` 消息标为 `failed`。
 - 备份：停机窗口直接拷贝 `myclaw.db` + `myclaw.db-wal`；在线备份先用 `sqlite3 .backup` 或让服务空闲 2 秒后拷贝 `-wal` 一并带走。
 - **不影响旧数据**：`chat-history.md`、`storage\ledger\turns.jsonl`、`phone-media.jsonl` 等照旧写入，v2 库只是旁路增量，她的大脑文件格式未改。
 
@@ -423,7 +431,7 @@ App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view
 |---|---|
 | 网页版 `GET /?k=…` 聊天页 | 不变（e2e 回归：页面 200、`/ws` hello 历史、delta、done、tool、上传全过） |
 | 网页版 `/ws` 协议 | 一个字节未改 |
-| `?k=` 共享口令 | 仍可访问网页与媒体；v2 设备 token 在 `authed()` 里被额外接受 |
+| `?k=` 共享口令 | 仍可访问网页与媒体；v2 设备 token 在 `authed()` 里被额外接受（仅限旧 `/ws` 与网页/媒体，v2 接口只认 Header） |
 | 微信桥 / b、c 实例 | 未触碰 |
 | 重启方式 | 仍走 `restart-when-idle.mjs` / live-view 守护链 |
 
@@ -435,6 +443,7 @@ App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view
 |---|---|---|
 | `unauthorized` | 401 | 设备 token 缺失/过期/被撤销 |
 | `busy` | 409 | 上一轮未结束 |
+| `in_flight` | 409 | 同 `client_msg_id` 的消息正在发送中 |
 | `bad_request` | 400 | 参数不合法 |
 | `not_found` | 404 | 会话/消息/任务不存在 |
 | `not_running` | 409 | 任务已结束，无需取消 |
@@ -452,8 +461,8 @@ App 不直接持有 live-view 口令；服务端读 `D:\Fairy\storage\.live-view
 
 1. **Token 存储**：`EncryptedSharedPreferences`/Keystore 加密；access/refresh 成对原子替换（DataStore `edit {}` 单事务）。刷新并发用单飞（Mutex），避免两个请求同时刷导致旧 refresh 被判失效。
 2. **登录**：`/api/health` 探活 → `/api/auth/login` 换 token → `/api/devices/register` 补推 token → 拉 `/api/conversations` 与首屏消息。
-3. **发消息**：本地先生成 `client_msg_id`（UUID），Room 先插「发送中」；网络失败重试沿用同一个 id；收到 409 busy 显示倒计时而不是无限重试。
+3. **发消息**：本地先生成 `client_msg_id`（UUID），Room 先插「发送中」（`sendStatus=pending`）；**必须等服务端 ACK（`prompt.accepted` 或 REST 201）才算送达**，`WebSocket.send()` 返回 true 只代表写进本地缓冲。ACK 超时/掉线/重连后按同一 id 查询或重试；收到 409 `busy` 显示倒计时，收到 `in_flight` 只查询不重发。
 4. **实时**：OkHttp WebSocket 接 `/ws/v2`；`message.delta` 进内存草稿（按 stream_id），`message` 定稿落 Room；`task.event` 更新任务时间线。
-5. **重连/冷启**：Room 存 `last_seq`，冷启先 REST `/api/sync` 再连 WS；WS 断了 UI 显示「重连中」，不影响已落库内容。
+5. **重连/冷启**：单独持久化 `last_synced_seq`（不要用消息表 `MAX(seq)` 推断，否则本地缺中间段时游标会跳过缺口），冷启先 REST `/api/sync` 再连 WS；WS 断了 UI 显示「重连中」，不影响已落库内容。待发消息在 hello 后按 `client_msg_id` 查询/重试，不静默丢弃。
 6. **推送**（Phase 2）：收到 MiPush 通知点开 → deeplink `myclaw://conversation/conv-main` → 进会话 → 先 `/api/sync` 拉到那条 `message_id` 再定位。推送 payload **只放 message_id/conversation_id/priority**，正文由 App 拉取（不把敏感内容交给厂商通道）。
 7. **镜像/自签证书**：生产走 HTTPS（既有域名 + 隧道）；自签调试可用 `network_security_config` 放行单域名。

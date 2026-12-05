@@ -625,8 +625,7 @@ private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seria
                     if (msg.pending && msg.clientMsgId != null) {
                         Modifier.clickable { vm.retry(msg.clientMsgId) }
                     } else Modifier
-                )
-                .padding(horizontal = 12.dp, vertical = 8.dp)
+                )                .padding(horizontal = 12.dp, vertical = 8.dp)
                 .alpha(if (msg.pending) 0.65f else 1f),
         ) {
             if (msg.messageType == "image") {
@@ -647,9 +646,10 @@ private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seria
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             if (msg.pending) {
                 Text(
-                    "发送中… 点气泡可重发",
+                    if (msg.sendStatus == "failed") "发送失败 · 点气泡重试" else "发送中…",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (msg.sendStatus == "failed") MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             Text(

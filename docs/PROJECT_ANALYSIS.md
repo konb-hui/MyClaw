@@ -27,7 +27,7 @@
 ## 1. 现有拓扑
 
 ```
-手机浏览器 ──HTTPS──> Cloudflare 命名隧道 live.konb.dpdns.org
+手机浏览器 ──HTTPS──> 反向代理 / 隧道 <你的域名>
                          ├─ /chat  → 127.0.0.1:7317  acp-ws（server.mjs，HTTP+WS）
                          └─ 其它   → 127.0.0.1:7077  live-view.mjs（看板，HTTP 轮询）
 
@@ -153,7 +153,7 @@ live-view 7077 ──读文件──> bridge 日志 / turns.jsonl / acp-ws-statu
 
 ```
 Android App (Kotlin/Compose, Room, DataStore, OkHttp/Retrofit, FCM/厂商 Push)
-   │  HTTPS + WSS（live.konb.dpdns.org）
+   │  HTTPS + WSS（<你的域名>）
    ▼
 acp-ws 7317（现有进程内新增模块，不重写）
    ├─ /api/auth/*        设备级 access/refresh token（登录用现有口令换）

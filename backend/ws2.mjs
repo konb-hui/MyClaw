@@ -28,7 +28,7 @@ export function createWs2(svc, ctx) {
             server_time: Date.now(),
             latest_seq: store.latestSeq(db),
             agent: svc.agentStatus(),
-            conversations: store.listConversations(db),
+            conversations: store.listConversations(db, { userId: device.user_id }),
             device: { id: device.id, name: device.device_name },
         });
         ws.on("message", (data) => handle(ws, data).catch((err) => send(ws, { type: "error", message: err.message })));
@@ -56,14 +56,25 @@ export function createWs2(svc, ctx) {
             case "sync": {
                 const afterSeq = Math.max(0, Number(m.after_seq) || 0);
                 const limit = Math.min(500, Math.max(1, Number(m.limit) || 200));
-                const messages = store.syncMessages(db, { afterSeq, limit });
+                const device = store.getDevice(db, ws.deviceId);
+                const messages = store.syncMessages(db, { afterSeq, limit, userId: device?.user_id || null });
                 send(ws, { type: "sync", messages, latest_seq: store.latestSeq(db), has_more: messages.length === limit });
                 return;
             }
 
             case "read": {
+                const device = store.getDevice(db, ws.deviceId);
+                const sameUser = (convId) => {
+                    const c = store.getConversation(db, convId);
+                    return !!c && !!device && c.user_id === device.user_id;
+                };
                 if (m.message_id) {
-                    const r = store.markRead(db, String(m.message_id));
+                    const msg = store.getMessage(db, String(m.message_id));
+                    if (!msg || !sameUser(msg.conversation_id)) {
+                        send(ws, { type: "error", code: "not_found", message: "消息不存在" });
+                        return;
+                    }
+                    const r = store.markRead(db, msg.id);
                     if (r.message && r.changed) {
                         svc.broadcast({
                             type: "message.read", message_id: r.message.id,
@@ -71,10 +82,15 @@ export function createWs2(svc, ctx) {
                         });
                     }
                 } else if (m.conversation_id) {
+                    const convId = String(m.conversation_id);
+                    if (!sameUser(convId)) {
+                        send(ws, { type: "error", code: "not_found", message: "会话不存在" });
+                        return;
+                    }
                     const upTo = Number(m.up_to_seq) || store.latestSeq(db);
-                    const r = store.markReadUpTo(db, String(m.conversation_id), upTo);
+                    const r = store.markReadUpTo(db, convId, upTo);
                     if (r.changed) {
-                        svc.broadcast({ type: "message.read", conversation_id: String(m.conversation_id), up_to_seq: upTo, read_at: r.read_at });
+                        svc.broadcast({ type: "message.read", conversation_id: convId, up_to_seq: upTo, read_at: r.read_at });
                     }
                 }
                 return;
@@ -84,16 +100,31 @@ export function createWs2(svc, ctx) {
                 const files = Array.isArray(m.files)
                     ? m.files.slice(0, 8).map((f) => ({ id: String(f?.id || ""), name: String(f?.name || ""), mime: String(f?.mime || "") })).filter((f) => f.id)
                     : [];
+                const clientMsgId = m.client_msg_id ? String(m.client_msg_id).slice(0, 80) : null;
+                const device = store.getDevice(db, ws.deviceId);
                 const r = await svc.sendUserMessage({
                     convId: String(m.conversation_id || "conv-main"),
                     content: String(m.text ?? m.content ?? ""),
                     files,
-                    clientMsgId: m.client_msg_id ? String(m.client_msg_id).slice(0, 80) : null,
+                    clientMsgId,
                     deviceId: ws.deviceId,
                     source: "app",
+                    userId: device?.user_id || null,
                 });
-                if (!r.ok) send(ws, { type: "error", code: r.code || "bad_request", message: r.error, message_obj: r.message || null });
-                else send(ws, { type: "prompt.accepted", message: r.message, task: r.task });
+                if (!r.ok) {
+                    // 必须带回 client_msg_id，客户端据此判断是哪条待确认消息失败
+                    send(ws, {
+                        type: "error", code: r.code || "bad_request", message: r.error,
+                        client_msg_id: r.client_msg_id ?? clientMsgId,
+                        message_obj: r.message || null,
+                        retry_after: r.retry_after,
+                    });
+                } else {
+                    send(ws, {
+                        type: "prompt.accepted", message: r.message, task: r.task,
+                        client_msg_id: r.client_msg_id ?? clientMsgId,
+                    });
+                }
                 return;
             }
 
@@ -109,8 +140,9 @@ export function createWs2(svc, ctx) {
     return {
         /** 返回 true 表示这条 upgrade 归 v2 处理。 */
         handleUpgrade(req, socket, head, url) {
+            // 凭证只认 Authorization 头：URL Query 会被代理访问日志记下。
             const h = req.headers.authorization || "";
-            const raw = /^Bearer\s+/i.test(h) ? h.replace(/^Bearer\s+/i, "").trim() : (url.searchParams.get("access_token") || "");
+            const raw = /^Bearer\s+/i.test(h) ? h.replace(/^Bearer\s+/i, "").trim() : "";
             const device = auth.verifyAccess(raw);
             if (!device) {
                 socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");

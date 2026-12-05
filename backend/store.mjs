@@ -23,11 +23,13 @@ export function getDevice(db, id) {
     return db.prepare("SELECT * FROM devices WHERE id = ?").get(id) || null;
 }
 
-export function listDevices(db, { includeRevoked = false } = {}) {
-    const sql = includeRevoked
-        ? "SELECT * FROM devices ORDER BY created_at DESC"
-        : "SELECT * FROM devices WHERE revoked_at IS NULL ORDER BY created_at DESC";
-    return db.prepare(sql).all();
+export function listDevices(db, { includeRevoked = false, userId = null } = {}) {
+    const where = [];
+    const args = [];
+    if (!includeRevoked) where.push("revoked_at IS NULL");
+    if (userId) { where.push("user_id = ?"); args.push(userId); }
+    const sql = `SELECT * FROM devices${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC`;
+    return db.prepare(sql).all(...args);
 }
 
 export function touchDevice(db, id) {
@@ -78,6 +80,39 @@ export function revokeToken(db, tokenHash) {
     db.prepare("UPDATE auth_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL").run(now(), tokenHash);
 }
 
+/**
+ * refresh 轮换：作废旧 refresh + 写入新的一对，必须在同一个事务里。
+ * 任一步失败则整体回滚，旧 refresh 仍然有效，客户端可以安全重试。
+ */
+export function rotateTokens(db, { revokeHash, deviceId, access, refresh }) {
+    const at = now();
+    return tx(db, () => {
+        db.prepare("UPDATE auth_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL").run(at, revokeHash);
+        const insert = db.prepare(`INSERT INTO auth_tokens (id, device_id, kind, token_hash, expires_at, created_at)
+                                   VALUES (?, ?, ?, ?, ?, ?)`);
+        insert.run(newId(), deviceId, "access", access.tokenHash, access.expiresAt, at);
+        insert.run(newId(), deviceId, "refresh", refresh.tokenHash, refresh.expiresAt, at);
+        return true;
+    });
+}
+
+/* ───────────── 登录限流（持久化，重启不丢） ───────────── */
+
+export function recordLoginFailure(db, ip, at = now()) {
+    db.prepare("INSERT INTO login_attempts (ip, at) VALUES (?, ?)").run(String(ip), at);
+    // 顺手清掉一天前的记录，表不会无限长
+    db.prepare("DELETE FROM login_attempts WHERE at < ?").run(at - 24 * 60 * 60 * 1000);
+}
+
+export function countLoginFailures(db, ip, since) {
+    const row = db.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE ip = ? AND at >= ?").get(String(ip), since);
+    return row?.n ?? 0;
+}
+
+export function clearLoginFailures(db, ip) {
+    db.prepare("DELETE FROM login_attempts WHERE ip = ?").run(String(ip));
+}
+
 /* ───────────── 会话 ───────────── */
 
 export function ensureConversation(db, { id, agentId = "fairy-a", title = "阿尔茜娅", userId = "owner" }) {
@@ -93,14 +128,16 @@ export function getConversation(db, id) {
     return db.prepare("SELECT * FROM conversations WHERE id = ?").get(id) || null;
 }
 
-export function listConversations(db) {
+export function listConversations(db, { userId = null } = {}) {
     // 附带最后一条消息与未读数，App 列表页一次拿全
+    const where = userId ? "WHERE c.user_id = ?" : "";
     return db.prepare(`
         SELECT c.*,
                (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.read_at IS NULL AND m.sender != 'user') AS unread,
                (SELECT MAX(seq) FROM messages m WHERE m.conversation_id = c.id) AS last_seq
         FROM conversations c
-        ORDER BY c.updated_at DESC`).all();
+        ${where}
+        ORDER BY c.updated_at DESC`).all(...(userId ? [userId] : []));
 }
 
 export function createConversation(db, { agentId = "fairy-a", title, userId = "owner" }) {
@@ -118,7 +155,7 @@ export function renameConversation(db, id, title) {
 
 /* ───────────── 消息 ───────────── */
 
-const MSG_COLS = "seq, id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, created_at, read_at";
+const MSG_COLS = "seq, id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, status, created_at, read_at";
 
 export function rowToMessage(row) {
     if (!row) return null;
@@ -134,6 +171,7 @@ export function rowToMessage(row) {
         content: row.content,
         metadata,
         client_msg_id: row.client_msg_id || null,
+        status: row.status || "accepted",
         created_at: row.created_at,
         read_at: row.read_at ?? null,
     };
@@ -153,10 +191,11 @@ export function insertMessage(db, msg, { notify = null } = {}) {
             if (dup) return { message: rowToMessage(dup), duplicated: true };
         }
         const id = msg.id || newId();
-        db.prepare(`INSERT INTO messages (id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        db.prepare(`INSERT INTO messages (id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(id, msg.conversationId, msg.agentId || "fairy-a", msg.sender, msg.messageType || "text",
-                msg.content ?? "", msg.metadata ? JSON.stringify(msg.metadata) : null, msg.clientMsgId || null, at);
+                msg.content ?? "", msg.metadata ? JSON.stringify(msg.metadata) : null, msg.clientMsgId || null,
+                msg.status || "accepted", at);
         db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(at, msg.conversationId);
         const row = db.prepare(`SELECT ${MSG_COLS} FROM messages WHERE id = ?`).get(id);
         if (notify) enqueueNotification(db, { messageId: id, ...notify });
@@ -168,6 +207,17 @@ export function getMessage(db, id) {
     return rowToMessage(db.prepare(`SELECT ${MSG_COLS} FROM messages WHERE id = ?`).get(id));
 }
 
+export function getMessageByClientId(db, conversationId, clientMsgId) {
+    return rowToMessage(db.prepare(`SELECT ${MSG_COLS} FROM messages
+                                    WHERE conversation_id = ? AND client_msg_id = ?`).get(conversationId, clientMsgId));
+}
+
+/** 消息发送状态：pending（抢占中）→ accepted / failed。返回最新行。 */
+export function setMessageStatus(db, id, status) {
+    db.prepare("UPDATE messages SET status = ? WHERE id = ?").run(String(status), id);
+    return getMessage(db, id);
+}
+
 export function listMessages(db, conversationId, { afterSeq = 0, limit = 100 } = {}) {
     const rows = db.prepare(`SELECT ${MSG_COLS} FROM messages
                              WHERE conversation_id = ? AND seq > ?
@@ -175,7 +225,15 @@ export function listMessages(db, conversationId, { afterSeq = 0, limit = 100 } =
     return rows.map(rowToMessage);
 }
 
-export function syncMessages(db, { afterSeq = 0, limit = 200 } = {}) {
+export function syncMessages(db, { afterSeq = 0, limit = 200, userId = null } = {}) {
+    if (userId) {
+        const rows = db.prepare(`SELECT m.seq, m.id, m.conversation_id, m.agent_id, m.sender, m.message_type, m.content,
+                                        m.metadata, m.client_msg_id, m.status, m.created_at, m.read_at
+                                 FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                                 WHERE m.seq > ? AND c.user_id = ?
+                                 ORDER BY m.seq ASC LIMIT ?`).all(afterSeq, userId, limit);
+        return rows.map(rowToMessage);
+    }
     const rows = db.prepare(`SELECT ${MSG_COLS} FROM messages WHERE seq > ? ORDER BY seq ASC LIMIT ?`).all(afterSeq, limit);
     return rows.map(rowToMessage);
 }
@@ -208,11 +266,11 @@ export function countUnread(db, conversationId) {
 
 /* ───────────── 任务 ───────────── */
 
-export function createTask(db, { agentId = "fairy-a", conversationId = null, title, status = "running" }) {
+export function createTask(db, { agentId = "fairy-a", conversationId = null, title, status = "running", userId = "owner" }) {
     const id = newId();
     const at = now();
-    db.prepare(`INSERT INTO tasks (id, agent_id, conversation_id, title, status, progress, steps, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, NULL, 0, ?, ?)`).run(id, agentId, conversationId, title, status, at, at);
+    db.prepare(`INSERT INTO tasks (id, user_id, agent_id, conversation_id, title, status, progress, steps, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`).run(id, userId, agentId, conversationId, title, status, at, at);
     return getTask(db, id);
 }
 
@@ -226,11 +284,15 @@ function withDuration(row) {
     return { ...row, duration_ms: Math.max(0, end - row.created_at) };
 }
 
-export function listTasks(db, { status = null, limit = 50 } = {}) {
-    const rows = status
-        ? db.prepare("SELECT * FROM tasks WHERE status = ? ORDER BY created_at DESC LIMIT ?").all(status, limit)
-        : db.prepare("SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?").all(limit);
-    return rows.map(withDuration);
+export function listTasks(db, { status = null, limit = 50, userId = null } = {}) {
+    const where = [];
+    const args = [];
+    if (status) { where.push("status = ?"); args.push(status); }
+    if (userId) { where.push("user_id = ?"); args.push(userId); }
+    const sql = `SELECT * FROM tasks${where.length ? ` WHERE ${where.join(" AND ")}` : ""}
+                 ORDER BY created_at DESC LIMIT ?`;
+    args.push(limit);
+    return db.prepare(sql).all(...args).map(withDuration);
 }
 
 export function updateTask(db, id, patch) {
@@ -251,11 +313,34 @@ export function updateTask(db, id, patch) {
 }
 
 export function appendTaskEvent(db, taskId, { kind = "tool", payload = null }) {
-    const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM task_events WHERE task_id = ?").get(taskId);
-    const seq = (row?.s ?? 0) + 1;
-    db.prepare("INSERT INTO task_events (task_id, seq, kind, payload, at) VALUES (?, ?, ?, ?, ?)")
-        .run(taskId, seq, kind, payload ? JSON.stringify(payload) : null, now());
-    return seq;
+    // 事务包裹：MAX(seq)+1 与 INSERT 之间不留给别的写入插队；
+    // (task_id, seq) 另有唯一索引兜底。
+    return tx(db, () => {
+        const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM task_events WHERE task_id = ?").get(taskId);
+        const seq = (row?.s ?? 0) + 1;
+        db.prepare("INSERT INTO task_events (task_id, seq, kind, payload, at) VALUES (?, ?, ?, ?, ?)")
+            .run(taskId, seq, kind, payload ? JSON.stringify(payload) : null, now());
+        return seq;
+    });
+}
+
+/**
+ * 启动恢复：进程被杀时留下的 running/queued 任务和 pending 用户消息，
+ * 一律标记为失败并补一条状态事件，避免 App 永远显示「正在执行」。
+ */
+export function recoverStaleState(db, { message = "服务重启，任务中断" } = {}) {
+    const at = now();
+    const tasks = db.prepare("SELECT id, status FROM tasks WHERE status IN ('running', 'queued')").all();
+    for (const t of tasks) {
+        db.prepare(`UPDATE tasks SET status = 'failed', error = ?, finished_at = ?, updated_at = ?
+                    WHERE id = ? AND status IN ('running', 'queued')`).run(message, at, at, t.id);
+        appendTaskEvent(db, t.id, { kind: "status", payload: { status: "failed", reason: "server_restart" } });
+    }
+    const pending = db.prepare("SELECT id FROM messages WHERE status = 'pending'").all();
+    for (const m of pending) {
+        db.prepare("UPDATE messages SET status = 'failed' WHERE id = ? AND status = 'pending'").run(m.id);
+    }
+    return { tasks: tasks.length, messages: pending.length };
 }
 
 export function listTaskEvents(db, taskId, { afterSeq = 0, limit = 200 } = {}) {

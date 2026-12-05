@@ -5,8 +5,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 
@@ -22,6 +24,7 @@ fs.writeFileSync(tokenFile, TOKEN);
 const pushDir = path.join(tmp, "push");
 const filesDir = path.join(tmp, "files");
 const ledgerDir = path.join(tmp, "ledger");
+const dbFile = path.join(tmp, "myclaw.db");
 for (const d of [pushDir, filesDir, ledgerDir]) fs.mkdirSync(d, { recursive: true });
 
 const env = {
@@ -29,7 +32,7 @@ const env = {
     ACP_WS_PORT: String(PORT),
     ACP_WS_HOST: "127.0.0.1",
     ACP_WS_CWD: tmp,
-    ACP_WS_ADAPTER: path.join(ROOT, "test", "fake-agent.mjs"),
+    ACP_WS_ADAPTER: path.join(HERE, "test", "fake-agent.mjs"),
     ACP_WS_TOKEN_FILE: tokenFile,
     ACP_WS_LOG: path.join(tmp, "acp-ws.log"),
     ACP_WS_HISTORY: path.join(tmp, "chat-history.md"),
@@ -39,7 +42,7 @@ const env = {
     ACP_WS_WECHAT_MEDIA_LOG: path.join(tmp, "wechat-media.jsonl"),
     ACP_WS_STATUS: path.join(tmp, "status.json"),
     ACP_WS_THUMBS: path.join(tmp, "thumbs"),
-    ACP_WS_MYCLAW_DB: path.join(tmp, "myclaw.db"),
+    ACP_WS_MYCLAW_DB: dbFile,
     ACP_WS_MYCLAW_PUSH: pushDir,
     ACP_WS_LIVEVIEW_TOKEN: path.join(tmp, "no-such-live-view-token"),
     // 指向一个没人监听的端口：隔离测试绝不去碰真实的 7077 看板
@@ -75,9 +78,9 @@ async function api(method, p, { token, body, headers = {} } = {}) {
     return { status: res.status, json, text, headers: res.headers };
 }
 
-function wsOpen(url) {
+function wsOpen(url, { token } = {}) {
     return new Promise((resolve, reject) => {
-        const ws = new WebSocket(url);
+        const ws = new WebSocket(url, token ? { headers: { authorization: `Bearer ${token}` } } : undefined);
         const events = [];
         ws.on("message", (d) => { try { events.push(JSON.parse(d.toString())); } catch { /* 忽略 */ } });
         ws.on("open", () => resolve({ ws, events }));
@@ -107,6 +110,17 @@ try {
     console.log("== 认证 ==");
     ok("无凭证访问被拒 401", (await api("GET", "/api/conversations")).status === 401);
     ok("错口令 401", (await api("POST", "/api/auth/login", { body: { passphrase: "nope", device_name: "x" } })).status === 401);
+    // 反向代理场景：本机回环转发时信任 X-Forwarded-For，按真实客户端 IP 限流
+    const proxyIp = "203.0.113.9";
+    for (let i = 0; i < 10; i++) {
+        await api("POST", "/api/auth/login", { body: { passphrase: "nope" }, headers: { "x-forwarded-for": proxyIp } });
+    }
+    const limited = await api("POST", "/api/auth/login", {
+        body: { passphrase: TOKEN }, headers: { "x-forwarded-for": proxyIp },
+    });
+    ok("代理后同一客户端 IP 连错 10 次被限流 429", limited.status === 429);
+    ok("代理后别的客户端 IP 不受影响",
+        (await api("POST", "/api/auth/login", { body: { passphrase: "nope" }, headers: { "x-forwarded-for": "203.0.113.10" } })).status === 401);
     const login = await api("POST", "/api/auth/login", {
         body: { passphrase: TOKEN, device_name: "小米13", device_model: "2211133C", platform: "android" },
     });
@@ -116,13 +130,20 @@ try {
     ok("会话列表含默认会话", (await api("GET", "/api/conversations", { token: A })).json.conversations.some((c) => c.id === "conv-main"));
 
     console.log("== WS v2 ==");
-    const v2 = await wsOpen(`ws://127.0.0.1:${PORT}/ws/v2?access_token=${encodeURIComponent(A)}`);
+    const v2 = await wsOpen(`ws://127.0.0.1:${PORT}/ws/v2`, { token: A });
     const hello = await waitFor(v2.events, (e) => e.type === "hello", 5000, "hello");
     ok("hello 带 protocol/latest_seq/agent", hello.protocol === 2 && typeof hello.latest_seq === "number" && hello.agent?.busy === false);
     v2.ws.send(JSON.stringify({ type: "ping", t: 1 }));
     ok("ping → pong", !!(await waitFor(v2.events, (e) => e.type === "pong", 3000, "pong")));
     ok("错令牌连 /ws/v2 被拒", await new Promise((res) => {
-        const w = new WebSocket(`ws://127.0.0.1:${PORT}/ws/v2?access_token=bad`);
+        const w = new WebSocket(`ws://127.0.0.1:${PORT}/ws/v2`, { headers: { authorization: "Bearer bad" } });
+        w.on("error", () => res(true));
+        w.on("open", () => res(false));
+    }));
+    ok("access_token 走 URL Query 不再被接受（REST）",
+        (await api("GET", `/api/conversations?access_token=${encodeURIComponent(A)}`)).status === 401);
+    ok("access_token 走 URL Query 不再被接受（WS）", await new Promise((res) => {
+        const w = new WebSocket(`ws://127.0.0.1:${PORT}/ws/v2?access_token=${encodeURIComponent(A)}`);
         w.on("error", () => res(true));
         w.on("open", () => res(false));
     }));
@@ -159,6 +180,51 @@ try {
     });
     ok("同 client_msg_id 幂等不重发", dup.status === 201 && dup.json.message.id === userMsg.id);
     ok("幂等没有多起一轮", (await api("GET", "/api/tasks", { token: A })).json.tasks.length === 1);
+
+    console.log("== 消息可靠性（并发 / 失败重试 / 异常释放）==");
+    const [c1, c2] = await Promise.all([
+        api("POST", "/api/conversations/conv-main/messages", { token: A, body: { content: "并发A", client_msg_id: "cc-a" } }),
+        api("POST", "/api/conversations/conv-main/messages", { token: A, body: { content: "并发B", client_msg_id: "cc-b" } }),
+    ]);
+    const acceptedR = [c1, c2].filter((r) => r.status === 201);
+    const failedR = [c1, c2].filter((r) => r.status === 409);
+    ok("并发两条只接受一条", acceptedR.length === 1 && failedR.length === 1, `status=${c1.status}/${c2.status}`);
+    ok("失败那条明确 failed 且 accepted=false",
+        failedR[0]?.json?.message?.status === "failed" && failedR[0]?.json?.accepted === false,
+        JSON.stringify(failedR[0]?.json));
+    const failedCmid = failedR[0].json.client_msg_id;
+    const failedId = failedR[0].json.message.id;
+    const byCmid = await api("GET",
+        `/api/conversations/conv-main/messages?client_msg_id=${encodeURIComponent(failedCmid)}`, { token: A });
+    ok("按 client_msg_id 能查回失败消息（ACK 丢失恢复）",
+        byCmid.status === 200 && byCmid.json.message.id === failedId && byCmid.json.message.status === "failed");
+    await waitFor(v2.events, (e) => e.type === "task" && e.task.status === "done" && e.task.id === acceptedR[0].json.task_id,
+        25000, "并发轮 done");
+    ok("并发只产生一个任务", (await api("GET", "/api/tasks", { token: A })).json.tasks
+        .filter((t) => t.id === acceptedR[0].json.task_id).length === 1);
+
+    const retry = await api("POST", "/api/conversations/conv-main/messages", {
+        token: A, body: { content: "并发B", client_msg_id: failedCmid },
+    });
+    ok("失败消息可重试并复用同一条",
+        retry.status === 201 && retry.json.message.id === failedId && retry.json.message.status === "accepted",
+        JSON.stringify(retry.json));
+    await waitFor(v2.events, (e) => e.type === "task" && e.task.status === "done" && e.task.id === retry.json.task_id,
+        25000, "重试轮 done");
+
+    const acceptedAgain = await api("POST", "/api/conversations/conv-main/messages", {
+        token: A, body: { content: "并发B", client_msg_id: failedCmid },
+    });
+    ok("已接受消息重试不再起轮",
+        acceptedAgain.status === 201 && acceptedAgain.json.task_id === null && acceptedAgain.json.message.id === failedId);
+
+    const boom = await api("POST", "/api/conversations/conv-main/messages", { token: A, body: { content: "触发异常" } });
+    ok("异常回合先被接受", boom.status === 201, JSON.stringify(boom.json));
+    const boomTask = await waitFor(v2.events,
+        (e) => e.type === "task" && e.task.id === boom.json.task_id && e.task.status === "failed", 20000, "boom task failed");
+    ok("回合异常任务标 failed", boomTask.task.status === "failed");
+    const stAfterBoom = await api("GET", "/api/agent/status", { token: A });
+    ok("回合异常后 busy 释放", stAfterBoom.json.busy === false);
 
     console.log("== 任务详情 / 取消 ==");
     const detail = await api("GET", `/api/tasks/${taskId}`, { token: A });
@@ -212,11 +278,48 @@ try {
     ok("被撤销设备令牌失效", (await api("GET", "/api/conversations", { token: other.json.access_token })).status === 401);
     ok("自己这台不受影响", (await api("GET", "/api/conversations", { token: A })).status === 200);
 
+    console.log("== 资源归属（跨用户不可见）==");
+    const otherToken = "other-" + crypto.randomBytes(8).toString("hex");
+    const otherHash = crypto.createHash("sha256").update(otherToken).digest("hex");
+    const otherDevId = "dev-other-" + crypto.randomBytes(4).toString("hex");
+    const odb = new DatabaseSync(dbFile);
+    odb.prepare(`INSERT INTO devices (id, user_id, device_name, platform, created_at) VALUES (?, ?, ?, ?, ?)`)
+        .run(otherDevId, "other", "别人的手机", "android", Date.now());
+    odb.prepare(`INSERT INTO auth_tokens (id, device_id, kind, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run("tok-" + otherDevId, otherDevId, "access", otherHash, Date.now() + 3600_000, Date.now());
+    odb.close();
+    const oConv = await api("GET", "/api/conversations", { token: otherToken });
+    ok("别的用户看不到我的会话", oConv.status === 200 && !oConv.json.conversations.some((c) => c.id === "conv-main"));
+    ok("别的用户读不到我的消息",
+        (await api("GET", "/api/conversations/conv-main/messages", { token: otherToken })).status === 404);
+    ok("别的用户不能往我的会话发消息",
+        (await api("POST", "/api/conversations/conv-main/messages", { token: otherToken, body: { content: "越权" } })).status === 404);
+    ok("别的用户读不到我的任务", (await api("GET", `/api/tasks/${taskId}`, { token: otherToken })).status === 404);
+    ok("别的用户不能标记我的消息已读",
+        (await api("POST", `/api/messages/${agentMsg.message.id}/read`, { token: otherToken })).status === 404);
+    ok("别的用户 sync 没有我的消息",
+        (await api("GET", "/api/sync?after_seq=0", { token: otherToken })).json.messages.length === 0);
+    const oDevices = await api("GET", "/api/devices", { token: otherToken });
+    ok("别的用户设备列表只有自己的", oDevices.json.devices.length === 1 && oDevices.json.devices[0].id === otherDevId);
+    const vOther = await wsOpen(`ws://127.0.0.1:${PORT}/ws/v2`, { token: otherToken });
+    await waitFor(vOther.events, (e) => e.type === "hello", 5000, "other hello");
+    vOther.ws.send(JSON.stringify({ type: "read", conversation_id: "conv-main", up_to_seq: 999999 }));
+    const wsDenied = await waitFor(vOther.events, (e) => e.type === "error", 3000, "跨用户 read 被拒");
+    ok("WS 跨用户 read 被拒", wsDenied.code === "not_found");
+    vOther.ws.close();
+
     console.log("== refresh / logout ==");
     const rf = await api("POST", "/api/auth/refresh", { body: { refresh_token: login.json.refresh_token } });
     ok("refresh 换新令牌", rf.status === 200 && rf.json.access_token !== A);
     ok("旧 refresh 作废", (await api("POST", "/api/auth/refresh", { body: { refresh_token: login.json.refresh_token } })).status === 401);
     ok("新 access 可用", (await api("GET", "/api/conversations", { token: rf.json.access_token })).status === 200);
+    const devR = await api("POST", "/api/auth/login", { body: { passphrase: TOKEN, device_name: "并发刷新机" } });
+    const [rr1, rr2] = await Promise.all([
+        api("POST", "/api/auth/refresh", { body: { refresh_token: devR.json.refresh_token } }),
+        api("POST", "/api/auth/refresh", { body: { refresh_token: devR.json.refresh_token } }),
+    ]);
+    ok("同一 refresh 并发只成功一个",
+        [rr1.status, rr2.status].sort().join(",") === "200,401", `status=${rr1.status}/${rr2.status}`);
     ok("登出 200", (await api("POST", "/api/auth/logout", { token: rf.json.access_token })).status === 200);
     ok("登出后 access 失效", (await api("GET", "/api/conversations", { token: rf.json.access_token })).status === 401);
 

@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS messages (
     content         TEXT NOT NULL,
     metadata        TEXT,                   -- JSON
     client_msg_id   TEXT,                   -- App 端幂等键
+    status          TEXT NOT NULL DEFAULT 'accepted', -- pending | accepted | failed（用户消息）
     created_at      INTEGER NOT NULL,
     read_at         INTEGER
 );
@@ -72,6 +73,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client ON messages(conversation_i
 
 CREATE TABLE IF NOT EXISTS tasks (
     id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL DEFAULT 'owner',
     agent_id        TEXT NOT NULL,
     conversation_id TEXT,
     title           TEXT NOT NULL,
@@ -132,6 +134,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action    TEXT NOT NULL,
     detail    TEXT
 );
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_login_attempts_ip ON login_attempts(ip, at);
 `;
 
 /** 打开库并确保 schema 就位。返回 DatabaseSync。 */
@@ -143,15 +152,41 @@ export function openDb(dbPath, { log = () => {} } = {}) {
     db.exec("PRAGMA foreign_keys = ON;");
     db.exec("PRAGMA busy_timeout = 5000;");
     db.exec(SCHEMA_SQL);
+
     const row = db.prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'").get();
     if (!row) {
         db.prepare("INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION));
         log(`[myclaw] 建库完成 schema=${SCHEMA_VERSION} ${dbPath}`);
+    } else if (Number(row.value) < SCHEMA_VERSION) {
+        migrate(db, Number(row.value), log);
+        db.prepare("UPDATE schema_meta SET value = ? WHERE key = 'schema_version'").run(String(SCHEMA_VERSION));
+        log(`[myclaw] schema ${row.value} → ${SCHEMA_VERSION} 迁移完成`);
     } else if (Number(row.value) !== SCHEMA_VERSION) {
-        // 目前只有 v1；将来加迁移时在这里按版本号顺序补。
-        log(`[myclaw] schema 版本 ${row.value} != ${SCHEMA_VERSION}，按当前代码重建缺失对象`);
+        log(`[myclaw] schema 版本 ${row.value} != ${SCHEMA_VERSION}，按当前代码补齐缺失对象`);
     }
+
+    // 任务事件 (task_id, seq) 唯一：先清掉历史竞态重复，再建唯一索引。
+    // 老库没有这个约束时，并发 append 可能写入同一 seq，保留 id 最大的那条。
+    db.exec(`DELETE FROM task_events WHERE id NOT IN
+             (SELECT MAX(id) FROM task_events GROUP BY task_id, seq)`);
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_task_events_unique ON task_events(task_id, seq)");
     return db;
+}
+
+/** v1 → v2：消息状态、任务归属、登录限流持久化。 */
+function migrate(db, from, log) {
+    if (from < 2) {
+        const msgCols = db.prepare("PRAGMA table_info(messages)").all().map((r) => r.name);
+        if (!msgCols.includes("status")) {
+            db.exec("ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'accepted'");
+        }
+        const taskCols = db.prepare("PRAGMA table_info(tasks)").all().map((r) => r.name);
+        if (!taskCols.includes("user_id")) {
+            db.exec("ALTER TABLE tasks ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'");
+        }
+        // 旧库里 pending 一定是卡在启动过程中的消息，启动恢复会统一标 failed。
+        log(`[myclaw] 迁移 v1→v2：messages.status / tasks.user_id / login_attempts`);
+    }
 }
 
 /** 在一个事务里跑 fn；抛错则整体回滚。 */

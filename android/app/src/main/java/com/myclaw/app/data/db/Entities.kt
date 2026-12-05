@@ -35,6 +35,8 @@ data class MessageEntity(
     val clientMsgId: String?,
     val createdAt: Long,
     val readAt: Long?,
+    /** 本地非空：pending | accepted | failed；服务端消息一律 accepted。 */
+    val sendStatus: String = "accepted",
     val pending: Boolean,
 )
 

@@ -43,28 +43,41 @@ class LocalStore(context: Context) {
 
     val isLoggedIn: Boolean get() = !serverUrl.isNullOrBlank() && accessToken() != null
 
-    fun saveSession(base: String, access: String, refresh: String, deviceId: String?, deviceName: String?, deviceModel: String?) {
-        prefs.edit()
+    /**
+     * 保存登录结果。加密失败或落盘失败时返回 false —— 调用方必须当成登录失败，
+     * 绝不能把 null 写进去还继续认为已登录。
+     */
+    fun saveSession(base: String, access: String, refresh: String, deviceId: String?, deviceName: String?, deviceModel: String?): Boolean {
+        val accessEnc = runCatching { encrypt(access) }.getOrNull() ?: return false
+        val refreshEnc = runCatching { encrypt(refresh) }.getOrNull() ?: return false
+        val ok = prefs.edit()
             .putString("server_url", base)
-            .putString("access_enc", encrypt(access))
-            .putString("refresh_enc", encrypt(refresh))
+            .putString("access_enc", accessEnc)
+            .putString("refresh_enc", refreshEnc)
             .putString("device_id", deviceId)
             .putString("device_name", deviceName)
             .putString("device_model", deviceModel)
-            .apply()
+            .commit()
+        if (!ok) return false
         accessCache = access
         refreshCache = refresh
         loaded = true
+        return true
     }
 
-    fun setTokens(access: String, refresh: String) {
-        prefs.edit()
-            .putString("access_enc", encrypt(access))
-            .putString("refresh_enc", encrypt(refresh))
-            .apply()
+    /** @return true 表示新令牌已安全落盘；false 时内存与磁盘都保持旧值。 */
+    fun setTokens(access: String, refresh: String): Boolean {
+        val accessEnc = runCatching { encrypt(access) }.getOrNull() ?: return false
+        val refreshEnc = runCatching { encrypt(refresh) }.getOrNull() ?: return false
+        val ok = prefs.edit()
+            .putString("access_enc", accessEnc)
+            .putString("refresh_enc", refreshEnc)
+            .commit()
+        if (!ok) return false
         accessCache = access
         refreshCache = refresh
         loaded = true
+        return true
     }
 
     fun clearTokens() {
@@ -106,13 +119,14 @@ class LocalStore(context: Context) {
         return kg.generateKey()
     }
 
-    private fun encrypt(plain: String): String? = runCatching {
+    /** 加密失败直接抛错：上层据此拒绝登录，而不是写入 null 假装成功。 */
+    private fun encrypt(plain: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val iv = cipher.iv
         val data = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
-        Base64.encodeToString(iv + data, Base64.NO_WRAP)
-    }.getOrNull()
+        return Base64.encodeToString(iv + data, Base64.NO_WRAP)
+    }
 
     private fun decrypt(encoded: String): String? = runCatching {
         val all = Base64.decode(encoded, Base64.NO_WRAP)
