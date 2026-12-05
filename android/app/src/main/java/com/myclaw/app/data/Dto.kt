@@ -1,0 +1,216 @@
+package com.myclaw.app.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
+/* ───────────── 认证 / 设备 ───────────── */
+
+@Serializable
+data class LoginRequest(
+    val passphrase: String,
+    @SerialName("device_name") val deviceName: String,
+    @SerialName("device_model") val deviceModel: String? = null,
+    val platform: String = "android",
+    @SerialName("push_provider") val pushProvider: String? = null,
+    @SerialName("push_token") val pushToken: String? = null,
+)
+
+@Serializable
+data class RefreshRequest(@SerialName("refresh_token") val refreshToken: String)
+
+@Serializable
+data class DeviceDto(
+    val id: String,
+    @SerialName("user_id") val userId: String? = null,
+    @SerialName("device_name") val deviceName: String = "",
+    @SerialName("device_model") val deviceModel: String? = null,
+    val platform: String? = null,
+    @SerialName("push_provider") val pushProvider: String? = null,
+    @SerialName("push_token") val pushToken: String? = null,
+    @SerialName("last_active_at") val lastActiveAt: Long? = null,
+    @SerialName("created_at") val createdAt: Long? = null,
+    @SerialName("revoked_at") val revokedAt: Long? = null,
+)
+
+@Serializable
+data class TokenResponse(
+    val ok: Boolean = true,
+    val device: DeviceDto? = null,
+    @SerialName("token_type") val tokenType: String? = null,
+    @SerialName("access_token") val accessToken: String,
+    @SerialName("refresh_token") val refreshToken: String,
+    @SerialName("expires_in") val expiresIn: Long? = null,
+)
+
+@Serializable
+data class RegisterDeviceRequest(
+    @SerialName("device_name") val deviceName: String? = null,
+    @SerialName("device_model") val deviceModel: String? = null,
+    @SerialName("push_provider") val pushProvider: String? = null,
+    @SerialName("push_token") val pushToken: String? = null,
+)
+
+@Serializable
+data class DeviceResponse(val device: DeviceDto? = null)
+
+@Serializable
+data class DeviceListResponse(val devices: List<DeviceDto> = emptyList())
+
+/* ───────────── 健康 / 状态 ───────────── */
+
+@Serializable
+data class HealthResponse(
+    val ok: Boolean = false,
+    val service: String = "",
+    val protocol: Int = 0,
+    @SerialName("server_time") val serverTime: Long = 0,
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+)
+
+@Serializable
+data class AgentStatusResponse(
+    val busy: Boolean = false,
+    @SerialName("started_at") val startedAt: Long? = null,
+    @SerialName("turn_id") val turnId: String? = null,
+    @SerialName("task_id") val taskId: String? = null,
+    val thought: String = "",
+    val tools: List<JsonObject> = emptyList(),
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+)
+
+/* ───────────── 会话 / 消息 ───────────── */
+
+@Serializable
+data class ConversationDto(
+    val id: String,
+    val agentId: String = "fairy-a",
+    val title: String = "新会话",
+    @SerialName("updated_at") val updatedAt: Long = 0,
+    @SerialName("created_at") val createdAt: Long = 0,
+    val unread: Int = 0,
+    @SerialName("last_seq") val lastSeq: Long = 0,
+)
+
+@Serializable
+data class ConversationListResponse(
+    val conversations: List<ConversationDto> = emptyList(),
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+)
+
+@Serializable
+data class CreateConversationRequest(
+    val title: String,
+    @SerialName("agent_id") val agentId: String = "fairy-a",
+)
+
+@Serializable
+data class ConversationResponse(val conversation: ConversationDto)
+
+@Serializable
+data class MessageDto(
+    val seq: Long = 0,
+    val id: String,
+    @SerialName("conversation_id") val conversationId: String,
+    @SerialName("agent_id") val agentId: String = "fairy-a",
+    val sender: String = "agent",
+    @SerialName("message_type") val messageType: String = "text",
+    val content: String = "",
+    val metadata: JsonObject? = null,
+    @SerialName("client_msg_id") val clientMsgId: String? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+    @SerialName("read_at") val readAt: Long? = null,
+)
+
+@Serializable
+data class MessagesPage(
+    val messages: List<MessageDto> = emptyList(),
+    @SerialName("latest_seq") val latestSeq: Long = 0,
+    @SerialName("has_more") val hasMore: Boolean = false,
+)
+
+@Serializable
+data class SendRequest(
+    val content: String,
+    val files: List<FileRefDto> = emptyList(),
+    @SerialName("client_msg_id") val clientMsgId: String? = null,
+)
+
+@Serializable
+data class FileRefDto(val id: String, val name: String = "", val mime: String = "")
+
+@Serializable
+data class SendMessageResponse(
+    val accepted: Boolean = true,
+    val message: MessageDto? = null,
+    @SerialName("task_id") val taskId: String? = null,
+)
+
+@Serializable
+data class ReadRequest(@SerialName("up_to_seq") val upToSeq: Long)
+
+@Serializable
+data class ReadConversationResponse(
+    val ok: Boolean = true,
+    val changed: Boolean = false,
+    @SerialName("read_at") val readAt: Long? = null,
+)
+
+@Serializable
+data class ReadMessageResponse(val ok: Boolean = true, val message: MessageDto? = null)
+
+/* ───────────── 任务 ───────────── */
+
+@Serializable
+data class TaskDto(
+    val id: String,
+    @SerialName("agent_id") val agentId: String? = null,
+    @SerialName("conversation_id") val conversationId: String? = null,
+    val title: String = "",
+    val status: String = "queued",
+    val progress: Int? = null,
+    val steps: Int = 0,
+    val result: String? = null,
+    val error: String? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+    @SerialName("updated_at") val updatedAt: Long? = null,
+    @SerialName("finished_at") val finishedAt: Long? = null,
+    @SerialName("duration_ms") val durationMs: Long? = null,
+)
+
+@Serializable
+data class TaskListResponse(val tasks: List<TaskDto> = emptyList())
+
+@Serializable
+data class TaskEventDto(
+    val seq: Long = 0,
+    val kind: String = "tool",
+    val payload: JsonObject? = null,
+    val at: Long = 0,
+)
+
+@Serializable
+data class TaskDetailResponse(
+    val task: TaskDto,
+    val events: List<TaskEventDto> = emptyList(),
+)
+
+@Serializable
+data class SimpleOk(val ok: Boolean = true)
+
+/* ───────────── 文件 / 看板 ───────────── */
+
+@Serializable
+data class UploadResponse(
+    val id: String,
+    val name: String = "",
+    val mime: String = "",
+    val size: Long = 0,
+    val url: String? = null,
+)
+
+@Serializable
+data class DashboardSendRequest(val bot: String, val text: String)
+
+@Serializable
+data class ErrorBody(val error: String = "", val code: String? = null)

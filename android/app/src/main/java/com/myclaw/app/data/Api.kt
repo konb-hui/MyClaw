@@ -1,0 +1,93 @@
+package com.myclaw.app.data
+
+import kotlinx.serialization.json.JsonObject
+import okhttp3.ResponseBody
+import retrofit2.http.Body
+import retrofit2.http.DELETE
+import retrofit2.http.GET
+import retrofit2.http.PATCH
+import retrofit2.http.POST
+import retrofit2.http.Path
+import retrofit2.http.Query
+import retrofit2.http.Streaming
+
+interface Api {
+
+    @GET("api/health")
+    suspend fun health(): HealthResponse
+
+    @POST("api/auth/login")
+    suspend fun login(@Body body: LoginRequest): TokenResponse
+
+    @POST("api/auth/refresh")
+    suspend fun refresh(@Body body: RefreshRequest): TokenResponse
+
+    @POST("api/auth/logout")
+    suspend fun logout(): SimpleOk
+
+    @GET("api/conversations")
+    suspend fun conversations(): ConversationListResponse
+
+    @POST("api/conversations")
+    suspend fun createConversation(@Body body: CreateConversationRequest): ConversationResponse
+
+    @PATCH("api/conversations/{id}")
+    suspend fun renameConversation(@Path("id") id: String, @Body body: CreateConversationRequest): ConversationResponse
+
+    @GET("api/conversations/{id}/messages")
+    suspend fun messages(
+        @Path("id") id: String,
+        @Query("after_seq") afterSeq: Long = 0,
+        @Query("limit") limit: Int = 100,
+    ): MessagesPage
+
+    @POST("api/conversations/{id}/messages")
+    suspend fun sendMessage(@Path("id") id: String, @Body body: SendRequest): SendMessageResponse
+
+    @POST("api/conversations/{id}/read")
+    suspend fun readConversation(@Path("id") id: String, @Body body: ReadRequest): ReadConversationResponse
+
+    @POST("api/messages/{id}/read")
+    suspend fun readMessage(@Path("id") id: String): ReadMessageResponse
+
+    @GET("api/sync")
+    suspend fun sync(@Query("after_seq") afterSeq: Long, @Query("limit") limit: Int = 200): MessagesPage
+
+    @GET("api/tasks")
+    suspend fun tasks(@Query("status") status: String? = null, @Query("limit") limit: Int = 50): TaskListResponse
+
+    @GET("api/tasks/{id}")
+    suspend fun task(@Path("id") id: String, @Query("events_after") eventsAfter: Long = 0): TaskDetailResponse
+
+    @POST("api/tasks/{id}/cancel")
+    suspend fun cancelTask(@Path("id") id: String): SimpleOk
+
+    @POST("api/tasks/{id}/resume")
+    suspend fun resumeTask(@Path("id") id: String): SimpleOk
+
+    @GET("api/agent/status")
+    suspend fun agentStatus(): AgentStatusResponse
+
+    @GET("api/devices")
+    suspend fun devices(): DeviceListResponse
+
+    @POST("api/devices/register")
+    suspend fun registerDevice(@Body body: RegisterDeviceRequest): DeviceResponse
+
+    @DELETE("api/devices/{id}")
+    suspend fun deleteDevice(@Path("id") id: String): SimpleOk
+
+    @GET("api/dashboard/state")
+    suspend fun dashboardState(@Query("bot") bot: String? = null): JsonObject
+
+    @POST("api/dashboard/send")
+    suspend fun dashboardSend(@Body body: DashboardSendRequest): JsonObject
+
+    @Streaming
+    @GET("api/dashboard/shot")
+    suspend fun dashboardShot(): ResponseBody
+
+    @Streaming
+    @GET("api/files/{id}")
+    suspend fun downloadFile(@Path("id") id: String, @Query("dl") dl: Int? = null): ResponseBody
+}

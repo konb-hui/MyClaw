@@ -1,0 +1,400 @@
+package com.myclaw.app
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.myclaw.app.data.AppSettings
+import com.myclaw.app.data.ChatRepository
+import com.myclaw.app.data.FileRefDto
+import com.myclaw.app.data.RepoException
+import com.myclaw.app.data.SessionState
+import com.myclaw.app.data.TaskDetailResponse
+import com.myclaw.app.data.db.ConversationEntity
+import com.myclaw.app.data.db.MessageEntity
+import com.myclaw.app.data.db.TaskEntity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.util.UUID
+
+data class LoginUi(val loading: Boolean = false, val error: String? = null)
+
+data class DashBot(
+    val id: String = "",
+    val name: String = "",
+    val preset: String = "",
+    val pid: Int? = null,
+    val alive: Boolean? = null,
+    val inFlight: Boolean = false,
+    val turnSec: Int = 0,
+    val via: String = "",
+    val lastAt: String = "",
+    val broken: Boolean = false,
+)
+
+data class DashDetail(
+    val thought: String = "",
+    val tools: List<String> = emptyList(),
+    val events: List<String> = emptyList(),
+    val src: String = "",
+)
+
+data class DashInfo(
+    val nowLocal: String = "",
+    val bots: List<DashBot> = emptyList(),
+    val current: DashDetail? = null,
+)
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val container = (app as MyClawApp).container
+    val repo = ChatRepository(container)
+
+    /* ───────────── 基础状态 ───────────── */
+
+    val settings: StateFlow<AppSettings> = repo.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+
+    val loggedIn: StateFlow<Boolean> = repo.loggedIn
+    val session: StateFlow<SessionState> = repo.session
+    val conversations: StateFlow<List<ConversationEntity>> = repo.conversations
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val tasks: StateFlow<List<TaskEntity>> = repo.tasks
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val agentMessages: StateFlow<List<MessageEntity>> = repo.agentMessages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val unreadTotal: StateFlow<Int> = repo.conversations
+        .map { list -> list.sumOf { it.unread } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
+    /* ───────────── 会话选择 / 消息 ───────────── */
+
+    private val _selectedConversation = MutableStateFlow("conv-main")
+    val selectedConversation: StateFlow<String> = _selectedConversation.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+
+    val messages: StateFlow<List<MessageEntity>> =
+        combine(_selectedConversation, _searchQuery) { id, q -> id to q }
+            .flatMapLatest { (id, q) ->
+                if (q.isBlank()) repo.observeMessages(id) else repo.searchMessages(id, q)
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeTitle: StateFlow<String> = combine(_selectedConversation, repo.conversations) { id, list ->
+        list.firstOrNull { it.id == id }?.title ?: "聊天"
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "聊天")
+
+    fun setSearchQuery(q: String) {
+        _searchQuery.value = q
+    }
+
+    fun selectConversation(id: String) {
+        if (_selectedConversation.value == id) {
+            repo.markRead(id)
+            return
+        }
+        _selectedConversation.value = id
+        repo.selectConversation(id)
+    }
+
+    /* ───────────── 登录 ───────────── */
+
+    private val _loginUi = MutableStateFlow(LoginUi())
+    val loginUi: StateFlow<LoginUi> = _loginUi.asStateFlow()
+
+    val defaultServer: String get() = container.local.serverUrl ?: "http://192.168.1.5:7317"
+    val deviceHint: String get() = android.os.Build.MODEL ?: "安卓设备"
+
+    fun login(server: String, passphrase: String, deviceName: String) {
+        _loginUi.value = LoginUi(loading = true)
+        viewModelScope.launch {
+            try {
+                repo.login(server, passphrase, deviceName, android.os.Build.MODEL)
+                _selectedConversation.value = "conv-main"
+                repo.selectConversation("conv-main")
+                _loginUi.value = LoginUi()
+            } catch (e: Exception) {
+                _loginUi.value = LoginUi(error = e.message ?: "登录失败")
+            }
+        }
+    }
+
+    fun testConnection(server: String) {
+        _loginUi.value = LoginUi(loading = true)
+        viewModelScope.launch {
+            try {
+                val msg = repo.testConnection(server)
+                _loginUi.value = LoginUi(error = null)
+                repo.toast(msg)
+            } catch (e: Exception) {
+                _loginUi.value = LoginUi(error = e.message ?: "连接失败")
+            }
+        }
+    }
+
+    fun logout() {
+        viewModelScope.launch { runCatching { repo.logout() } }
+    }
+
+    fun clearError() = repo.clearError()
+
+    /* ───────────── 发消息 ───────────── */
+
+    private val _attachments = MutableStateFlow<List<FileRefDto>>(emptyList())
+    val attachments: StateFlow<List<FileRefDto>> = _attachments.asStateFlow()
+
+    private val _uploading = MutableStateFlow(false)
+    val uploading: StateFlow<Boolean> = _uploading.asStateFlow()
+
+    fun attachFile(uri: Uri) {
+        viewModelScope.launch {
+            _uploading.value = true
+            try {
+                val resolver = getApplication<Application>().contentResolver
+                var name = "file"
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) name = c.getString(0) ?: name
+                }
+                val mime = resolver.getType(uri) ?: "application/octet-stream"
+                val up = repo.upload(uri, name, mime)
+                _attachments.value = _attachments.value + FileRefDto(
+                    id = up.id,
+                    name = up.name.ifBlank { name },
+                    mime = up.mime.ifBlank { mime },
+                )
+            } catch (e: Exception) {
+                repo.toast(e.message ?: "上传失败")
+            } finally {
+                _uploading.value = false
+            }
+        }
+    }
+
+    fun removeAttachment(id: String) {
+        _attachments.value = _attachments.value.filterNot { it.id == id }
+    }
+
+    fun sendMessage(text: String) {
+        val files = _attachments.value
+        if (text.isBlank() && files.isEmpty()) return
+        repo.sendMessage(_selectedConversation.value, text, files)
+        _attachments.value = emptyList()
+    }
+
+    fun retry(clientMsgId: String) = repo.retryMessage(clientMsgId)
+
+    fun stop() = repo.stop()
+
+    /* ───────────── 会话管理 ───────────── */
+
+    fun newConversation(title: String) {
+        viewModelScope.launch {
+            try {
+                val id = repo.createConversation(title)
+                selectConversation(id)
+            } catch (e: Exception) {
+                repo.toast(e.message ?: "新建会话失败")
+            }
+        }
+    }
+
+    fun renameConversation(id: String, title: String) {
+        viewModelScope.launch {
+            runCatching { repo.renameConversation(id, title) }
+                .onFailure { repo.toast(it.message ?: "改名失败") }
+        }
+    }
+
+    fun markAllRead() = repo.markAllRead()
+
+    fun refresh() {
+        viewModelScope.launch {
+            runCatching { repo.syncAll() }
+            runCatching { repo.refreshTasks() }
+        }
+    }
+
+    /* ───────────── 任务 ───────────── */
+
+    private val _taskDetail = MutableStateFlow<TaskDetailResponse?>(null)
+    val taskDetail: StateFlow<TaskDetailResponse?> = _taskDetail.asStateFlow()
+
+    private val _taskLoading = MutableStateFlow(false)
+    val taskLoading: StateFlow<Boolean> = _taskLoading.asStateFlow()
+
+    fun openTask(taskId: String) {
+        _taskLoading.value = true
+        viewModelScope.launch {
+            try {
+                _taskDetail.value = repo.loadTaskDetail(taskId)
+            } catch (e: Exception) {
+                repo.toast(e.message ?: "任务详情拉取失败")
+            } finally {
+                _taskLoading.value = false
+            }
+        }
+    }
+
+    fun closeTask() { _taskDetail.value = null }
+
+    fun cancelTask(taskId: String) {
+        viewModelScope.launch {
+            runCatching { repo.cancelTask(taskId) }
+                .onFailure { repo.toast(it.message ?: "取消失败") }
+        }
+    }
+
+    fun resumeTask(taskId: String) {
+        viewModelScope.launch {
+            runCatching { repo.resumeTask(taskId) }
+                .onFailure { e -> repo.toast(e.message ?: "续跑失败") }
+        }
+    }
+
+    fun refreshTasks() {
+        viewModelScope.launch { runCatching { repo.refreshTasks() } }
+    }
+
+    /* ───────────── 看板 ───────────── */
+
+    private val _dash = MutableStateFlow<DashInfo?>(null)
+    val dash: StateFlow<DashInfo?> = _dash.asStateFlow()
+
+    private val _dashShot = MutableStateFlow<Bitmap?>(null)
+    val dashShot: StateFlow<Bitmap?> = _dashShot.asStateFlow()
+
+    private val _dashLoading = MutableStateFlow(false)
+    val dashLoading: StateFlow<Boolean> = _dashLoading.asStateFlow()
+
+    private val _dashError = MutableStateFlow<String?>(null)
+    val dashError: StateFlow<String?> = _dashError.asStateFlow()
+
+    fun refreshDashboard(bot: String? = null) {
+        if (_dashLoading.value) return
+        _dashLoading.value = true
+        viewModelScope.launch {
+            try {
+                _dash.value = parseDash(repo.dashboardState(bot))
+                _dashError.value = null
+            } catch (e: Exception) {
+                _dashError.value = e.message ?: "看板连不上"
+            } finally {
+                _dashLoading.value = false
+            }
+        }
+    }
+
+    fun refreshShot() {
+        viewModelScope.launch {
+            val bytes = repo.dashboardShotBytes()
+            _dashShot.value = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+        }
+    }
+
+    fun dashboardSend(bot: String, text: String, onDone: (Boolean) -> Unit) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            try {
+                repo.dashboardSend(bot, text)
+                repo.toast("已投递给 ${bot}")
+                onDone(true)
+                refreshDashboard(bot)
+            } catch (e: Exception) {
+                repo.toast(e.message ?: "投递失败")
+                onDone(false)
+            }
+        }
+    }
+
+    private fun parseDash(o: JsonObject): DashInfo {
+        val bots = o["bots"]?.jsonArray?.mapNotNull { el ->
+            runCatching {
+                val b = el.jsonObject
+                DashBot(
+                    id = b["id"]?.jsonPrimitive?.contentOrNull ?: "",
+                    name = b["name"]?.jsonPrimitive?.contentOrNull ?: "",
+                    preset = b["preset"]?.jsonPrimitive?.contentOrNull ?: "",
+                    pid = b["pid"]?.jsonPrimitive?.contentOrNull?.toIntOrNull(),
+                    alive = b["alive"]?.jsonPrimitive?.booleanOrNull,
+                    inFlight = b["inFlight"]?.jsonPrimitive?.booleanOrNull ?: false,
+                    turnSec = b["turnSec"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0,
+                    via = b["via"]?.jsonPrimitive?.contentOrNull ?: "",
+                    lastAt = b["lastAt"]?.toString()?.removeSurrounding("\"") ?: "",
+                    broken = b["broken"]?.jsonPrimitive?.booleanOrNull ?: false,
+                )
+            }.getOrNull()
+        } ?: emptyList()
+
+        val cur = o["cur"]?.let { runCatching { it.jsonObject }.getOrNull() }
+        val detail = cur?.let {
+            DashDetail(
+                thought = it["thought"]?.jsonPrimitive?.contentOrNull ?: "",
+                tools = it["tools"]?.jsonArray?.mapNotNull { t ->
+                    runCatching {
+                        val tob = t.jsonObject
+                        tob["text"]?.jsonPrimitive?.contentOrNull
+                            ?: tob["title"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()
+                } ?: emptyList(),
+                events = it["events"]?.jsonArray?.mapNotNull { ev ->
+                    runCatching { ev.jsonObject["text"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+                } ?: emptyList(),
+                src = it["src"]?.jsonPrimitive?.contentOrNull ?: "",
+            )
+        }
+        return DashInfo(
+            nowLocal = o["nowLocal"]?.jsonPrimitive?.contentOrNull ?: "",
+            bots = bots,
+            current = detail,
+        )
+    }
+
+    /* ───────────── 设置项 ───────────── */
+
+    fun setPush(enabled: Boolean) {
+        viewModelScope.launch { container.settings.setPushEnabled(enabled) }
+    }
+
+    fun setDnd(enabled: Boolean) {
+        viewModelScope.launch { container.settings.setDndEnabled(enabled) }
+    }
+
+    fun setNotifyAgent(enabled: Boolean) {
+        viewModelScope.launch { container.settings.setNotifyAgent(enabled) }
+    }
+
+    fun setNotifyTaskDone(enabled: Boolean) {
+        viewModelScope.launch { container.settings.setNotifyTaskDone(enabled) }
+    }
+
+    fun setNotifyTaskError(enabled: Boolean) {
+        viewModelScope.launch { container.settings.setNotifyTaskError(enabled) }
+    }
+
+    val deviceInfo: String
+        get() {
+            val name = container.local.deviceName ?: deviceHint
+            val id = container.local.deviceId?.take(8) ?: "—"
+            return "$name · $id"
+        }
+
+    val serverUrl: String get() = container.baseUrl()
+}

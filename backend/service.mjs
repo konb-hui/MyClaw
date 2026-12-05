@@ -1,0 +1,256 @@
+/**
+ * MyClaw 服务层：把「一回合」翻译成消息 / 任务 / 通知事件，并向 v2 客户端广播。
+ *
+ * 现有 server.mjs 只在几个关键点回调这里的 hooks，不重写它的 ACP 逻辑。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { openDb } from "./db.mjs";
+import * as store from "./store.mjs";
+import { createAuth } from "./auth.mjs";
+
+export const DEFAULT_CONVERSATION = "conv-main";
+export const AGENT_ID = "fairy-a";
+export const PROTOCOL = 2;
+
+export function createService(ctx) {
+    const { dbPath, sharedToken, log = () => {} } = ctx;
+    const db = openDb(dbPath, { log });
+    const auth = createAuth(db, { sharedToken, log });
+
+    store.ensureConversation(db, { id: DEFAULT_CONVERSATION, agentId: AGENT_ID, title: "阿尔茜娅" });
+
+    const clients = new Set();
+    /** 当前回合：{ turnId, taskId, conversationId, streamId, buffer, toolCount, cancelling } */
+    let active = null;
+
+    function broadcast(obj) {
+        const s = JSON.stringify(obj);
+        for (const ws of clients) {
+            if (ws.readyState !== 1) continue;
+            try { ws.send(s); } catch { /* 客户端已走，close 事件会清 */ }
+        }
+    }
+
+    function agentStatus() {
+        const st = ctx.agentStatus ? ctx.agentStatus() : {};
+        return {
+            busy: !!st.busy,
+            started_at: st.startedAt ?? null,
+            turn_id: st.turnId ?? null,
+            task_id: active?.taskId ?? null,
+            thought: String(st.thought || "").slice(-1200),
+            tools: Array.isArray(st.tools) ? st.tools.slice(-30) : [],
+        };
+    }
+
+    /* ───────────── 回合钩子 ───────────── */
+
+    function onTurnStart({ turnId, text, files = [], source = "web", conversationId = DEFAULT_CONVERSATION, userMessageId = null }) {
+        const convId = conversationId || DEFAULT_CONVERSATION;
+        store.ensureConversation(db, {
+            id: convId, agentId: AGENT_ID,
+            title: convId === DEFAULT_CONVERSATION ? "阿尔茜娅" : "新会话",
+        });
+
+        let userMessage = null;
+        if (userMessageId) {
+            userMessage = store.getMessage(db, userMessageId);
+        } else {
+            const said = String(text || "").trim();
+            const r = store.insertMessage(db, {
+                conversationId: convId, agentId: AGENT_ID, sender: "user", messageType: "text",
+                content: said || `［发来 ${files.length} 个文件］`,
+                metadata: { source, files: files.map((f) => ({ id: f.id, name: f.name, mime: f.mime })) },
+            });
+            userMessage = r.message;
+            broadcast({ type: "message", message: userMessage });
+        }
+
+        const title = (String(text || "").trim() || "文件处理").slice(0, 40);
+        const task = store.createTask(db, { agentId: AGENT_ID, conversationId: convId, title });
+        store.appendTaskEvent(db, task.id, { kind: "status", payload: { status: "running", source } });
+
+        active = {
+            turnId, taskId: task.id, conversationId: convId,
+            streamId: `stream-${turnId}`, buffer: "", toolCount: 0, cancelling: false,
+        };
+        broadcast({ type: "task", task });
+        broadcast({ type: "agent.status", ...agentStatus() });
+        return { task, userMessage };
+    }
+
+    function onDelta(text) {
+        if (!active) return;
+        const t = String(text || "");
+        if (!t) return;
+        active.buffer += t;
+        broadcast({ type: "message.delta", stream_id: active.streamId, conversation_id: active.conversationId, delta: t });
+    }
+
+    function onThought(text) {
+        if (!active) return;
+        broadcast({ type: "agent.thought", conversation_id: active.conversationId, text: String(text || "").slice(-1200) });
+    }
+
+    function onTool(ev) {
+        if (!active) return;
+        active.toolCount += 1;
+        const seq = store.appendTaskEvent(db, active.taskId, { kind: "tool", payload: ev });
+        const task = store.updateTask(db, active.taskId, { steps: active.toolCount });
+        broadcast({ type: "task.event", task_id: active.taskId, event: { seq, kind: "tool", payload: ev, at: Date.now() } });
+        broadcast({ type: "task", task });
+    }
+
+    function onCancel() {
+        if (!active) return;
+        active.cancelling = true;
+        broadcast({ type: "agent.status", ...agentStatus(), cancelling: true });
+    }
+
+    function onTurnEnd({ text = "", isError = false, stopReason = "", thought = "" } = {}) {
+        if (!active) return null;
+        const a = active;
+        active = null;
+        const cancelled = a.cancelling || /cancel/i.test(String(stopReason || ""));
+        const reply = String(text ?? a.buffer ?? "").trim();
+        const base = { conversationId: a.conversationId, agentId: AGENT_ID, sender: "agent" };
+        const meta = { stream_id: a.streamId, task_id: a.taskId, thought: String(thought || "").slice(-1200) };
+
+        let task;
+        let message = null;
+        if (cancelled) {
+            task = store.updateTask(db, a.taskId, { status: "cancelled", result: reply.slice(0, 500) || null, finishedAt: Date.now() });
+            const r = store.insertMessage(db, {
+                ...base, messageType: "notice",
+                content: reply ? `（已停止这一轮）\n${reply.slice(0, 300)}` : "（已停止这一轮）",
+                metadata: meta,
+            }, { notify: { priority: "NORMAL", category: "agent_message" } });
+            message = r.message;
+        } else if (isError) {
+            task = store.updateTask(db, a.taskId, { status: "failed", error: reply.slice(0, 500), finishedAt: Date.now() });
+            const r = store.insertMessage(db, {
+                ...base, messageType: "notice",
+                content: `（这一轮出错了）${reply.slice(0, 300)}`,
+                metadata: meta,
+            }, { notify: { priority: "HIGH", category: "task_error" } });
+            message = r.message;
+        } else {
+            task = store.updateTask(db, a.taskId, { status: "done", result: reply.slice(0, 2000), finishedAt: Date.now() });
+            if (reply) {
+                const r = store.insertMessage(db, { ...base, messageType: "text", content: reply, metadata: meta },
+                    { notify: { priority: "NORMAL", category: "agent_message" } });
+                message = r.message;
+            }
+            store.enqueueNotification(db, { priority: "HIGH", category: "task_done" });
+        }
+        store.appendTaskEvent(db, a.taskId, { kind: "status", payload: { status: task.status, stopReason: String(stopReason || "") } });
+
+        if (message) broadcast({ type: "message", message });
+        broadcast({ type: "task", task });
+        broadcast({ type: "agent.status", ...agentStatus() });
+        return { task, message };
+    }
+
+    /** 她产出的图/文件（scanImages、桥归档）也要成为消息，否则 App 里看不到。 */
+    function onMedia({ kind = "image", mediaId, name = "", mime = "", who = "her", ts = "" }) {
+        if (!mediaId) return null;
+        const r = store.insertMessage(db, {
+            conversationId: DEFAULT_CONVERSATION, agentId: AGENT_ID,
+            sender: who === "user" ? "user" : "agent",
+            messageType: kind === "image" ? "image" : "file",
+            content: name || mediaId,
+            metadata: { media_id: mediaId, name, mime, ts, source: who === "user" ? "user_upload" : "agent_output" },
+        }, who === "user" ? null : { notify: { priority: "NORMAL", category: "agent_message" } });
+        broadcast({ type: "message", message: r.message });
+        return r.message;
+    }
+
+    /* ───────────── 用户发消息（REST 与 WS 共用） ───────────── */
+
+    async function sendUserMessage({ convId, content, files = [], clientMsgId = null, deviceId = null, source = "app" }) {
+        const conv = store.getConversation(db, convId);
+        if (!conv) return { ok: false, status: 404, error: "会话不存在", code: "not_found" };
+        const said = String(content || "").trim();
+        if (!said && !files.length) return { ok: false, status: 400, error: "内容空", code: "bad_request" };
+        if (said.length > 8000) return { ok: false, status: 400, error: "内容太长（上限 8000 字）", code: "bad_request" };
+        if (agentStatus().busy) return { ok: false, status: 409, error: "她还在回上一条", code: "busy", retry_after: 3 };
+
+        const ins = store.insertMessage(db, {
+            conversationId: convId, agentId: conv.agent_id, sender: "user", messageType: "text",
+            content: said || `［发来 ${files.length} 个文件］`,
+            clientMsgId,
+            metadata: { source, device_id: deviceId, files },
+        });
+        // App 重试会带同一个 client_msg_id：这条已经送过了，不能再起一轮（会白烧 token）。
+        if (ins.duplicated) return { ok: true, message: ins.message, task: null, duplicated: true };
+        broadcast({ type: "message", message: ins.message });
+        const started = await ctx.startTurn({
+            text: said, files, source, conversationId: convId, userMessageId: ins.message.id,
+        });
+        if (deviceId) store.audit(db, { deviceId, action: "send_message", detail: `${convId} ${said.length}字 files=${files.length}` });
+        if (!started?.ok) {
+            // 竞态：消息已落盘，但这轮没抢到。App 按 accepted=false 处理。
+            return { ok: false, status: 409, error: "她还在回上一条", code: "busy", accepted: false, message: ins.message, retry_after: 3 };
+        }
+        return { ok: true, message: ins.message, task: started.task ?? null };
+    }
+
+    /* ───────────── Agent 主动消息 ───────────── */
+
+    function agentPush({ text, conversationId = DEFAULT_CONVERSATION, messageType = "text",
+        priority = "NORMAL", category = "agent_message", metadata = null } = {}) {
+        const content = String(text || "").trim();
+        if (!content) throw new Error("内容空");
+        if (content.length > 8000) throw new Error("内容太长（上限 8000 字）");
+        const convId = conversationId || DEFAULT_CONVERSATION;
+        store.ensureConversation(db, { id: convId, agentId: AGENT_ID, title: convId === DEFAULT_CONVERSATION ? "阿尔茜娅" : "新会话" });
+        const r = store.insertMessage(db, {
+            conversationId: convId, agentId: AGENT_ID, sender: "agent", messageType,
+            content, metadata: { ...(metadata || {}), source: "agent_push" },
+        }, { notify: { priority, category } });
+        broadcast({ type: "message", message: r.message });
+        log(`[myclaw] 主动消息 ${r.message.id.slice(0, 8)} ${content.length} 字 priority=${priority}`);
+        return r.message;
+    }
+
+    /** 投递箱：她只要往目录里写一个 json，手机就能收到，不依赖她会不会调 HTTP。 */
+    function startPushWatcher() {
+        const dir = ctx.pushDir;
+        if (!dir) return () => {};
+        const doneDir = path.join(dir, "done");
+        try { fs.mkdirSync(doneDir, { recursive: true }); } catch { return () => {}; }
+        const moveDone = (p, f, why) => {
+            try { fs.renameSync(p, path.join(doneDir, `${Date.now()}-${why}-${f}`)); } catch { /* 挪不走就留着，下次再试 */ }
+        };
+        const timer = setInterval(() => {
+            let files;
+            try { files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")); } catch { return; }
+            for (const f of files) {
+                const p = path.join(dir, f);
+                let o;
+                try { o = JSON.parse(fs.readFileSync(p, "utf-8")); } catch { moveDone(p, f, "badjson"); continue; }
+                try {
+                    agentPush({
+                        text: o.text, conversationId: o.conversation_id, messageType: o.message_type,
+                        priority: o.priority, category: o.category, metadata: o.metadata,
+                    });
+                    moveDone(p, f, "ok");
+                } catch (err) {
+                    log(`[myclaw] 投递箱失败 ${f}: ${err.message}`);
+                    moveDone(p, f, "err");
+                }
+            }
+        }, 2000);
+        timer.unref?.();
+        return () => clearInterval(timer);
+    }
+
+    return {
+        db, auth, clients, broadcast, agentStatus,
+        hooks: { onTurnStart, onDelta, onThought, onTool, onCancel, onTurnEnd, onMedia },
+        agentPush, startPushWatcher, sendUserMessage,
+        get active() { return active; },
+        store,
+    };
+}

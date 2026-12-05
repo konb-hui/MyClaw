@@ -1,0 +1,682 @@
+package com.myclaw.app.data
+
+import android.net.Uri
+import android.os.SystemClock
+import com.myclaw.app.AppContainer
+import com.myclaw.app.data.db.ConversationEntity
+import com.myclaw.app.data.db.MessageEntity
+import com.myclaw.app.data.db.TaskEntity
+import com.myclaw.app.data.db.TaskEventEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import retrofit2.HttpException
+import java.io.File
+import java.net.URLEncoder
+import java.util.UUID
+
+class RepoException(message: String) : Exception(message)
+
+/** 地址规范化：允许只填域名/IP；局域网走 http，公网默认 https；去掉多余路径。 */
+fun normalizeBaseUrl(raw: String): String {
+    var s = raw.trim()
+    if (s.isEmpty()) throw RepoException("服务器地址不能空")
+    if (!s.startsWith("http://") && !s.startsWith("https://")) {
+        val host = s.substringBefore('/')
+        val isLocal = host == "localhost" ||
+            Regex("^\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?$").matches(host)
+        s = (if (isLocal) "http://" else "https://") + s
+    }
+    val url = runCatching { s.toHttpUrl() }.getOrNull()
+        ?: throw RepoException("地址格式不对：$raw")
+    return "${url.scheme}://${url.host}:${url.port}/"
+}
+
+class ChatRepository(private val c: AppContainer) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val json = c.json
+    private val msgDao = c.db.messages()
+    private val convDao = c.db.conversations()
+    private val taskDao = c.db.tasks()
+
+    private val _loggedIn = MutableStateFlow(c.local.isLoggedIn)
+    val loggedIn: StateFlow<Boolean> = _loggedIn.asStateFlow()
+
+    private val _session = MutableStateFlow(SessionState())
+    val session: StateFlow<SessionState> = _session.asStateFlow()
+
+    private val _activeConversation = MutableStateFlow<String?>(null)
+    val activeConversation: StateFlow<String?> = _activeConversation.asStateFlow()
+
+    private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val toasts: SharedFlow<String> = _toasts.asSharedFlow()
+
+    val settings = c.settings.flow
+    val conversations: Flow<List<ConversationEntity>> = convDao.observeAll()
+    val tasks: Flow<List<TaskEntity>> = taskDao.observeAll()
+    val agentMessages: Flow<List<MessageEntity>> = msgDao.observeAgentMessages()
+
+    private var realtimeJob: Job? = null
+
+    init {
+        c.onAuthLost = {
+            scope.launch { forceLogout("登录已失效，请重新登录") }
+        }
+        if (_loggedIn.value) {
+            startRealtime()
+            scope.launch {
+                runCatching { syncAll() }.onFailure { /* 离线启动不打扰 */ }
+            }
+        }
+    }
+
+    /* ───────────── 流程 ───────────── */
+
+    suspend fun testConnection(rawServer: String): String {
+        val base = normalizeBaseUrl(rawServer)
+        val api = c.tempApi(base)
+        val t0 = SystemClock.elapsedRealtime()
+        val health = runCatching { api.health() }.getOrElse {
+            throw RepoException("连不上这个地址：${it.message ?: "网络错误"}")
+        }
+        val ms = SystemClock.elapsedRealtime() - t0
+        if (!health.ok || health.service != "myclaw") {
+            throw RepoException("这不是 MyClaw 服务（返回 ${health.service.ifBlank { "未知" }}）")
+        }
+        return "连接正常 · 协议 ${health.protocol} · ${ms}ms"
+    }
+
+    suspend fun login(rawServer: String, passphrase: String, deviceName: String, deviceModel: String?) {
+        if (passphrase.isBlank()) throw RepoException("口令不能空")
+        val base = normalizeBaseUrl(rawServer)
+        val probe = c.tempApi(base)
+        val health = runCatching { probe.health() }.getOrElse {
+            throw RepoException("连不上这个地址：${it.message ?: "网络错误"}")
+        }
+        if (!health.ok || health.service != "myclaw") throw RepoException("这个地址不是 MyClaw 服务")
+
+        c.setServer(base)
+        val res = try {
+            c.api().login(
+                LoginRequest(
+                    passphrase = passphrase,
+                    deviceName = deviceName.ifBlank { "安卓设备" },
+                    deviceModel = deviceModel,
+                )
+            )
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+        val dev = res.device
+        c.local.saveSession(
+            base = base,
+            access = res.accessToken,
+            refresh = res.refreshToken,
+            deviceId = dev?.id,
+            deviceName = dev?.deviceName ?: deviceName,
+            deviceModel = deviceModel,
+        )
+        _loggedIn.value = true
+        _session.value = SessionState(ws = WsState.CONNECTING)
+        syncAll()
+        startRealtime()
+    }
+
+    suspend fun logout() {
+        runCatching { c.api().logout() }
+        forceLogout(null)
+    }
+
+    private suspend fun forceLogout(reason: String?) {
+        realtimeJob?.cancel()
+        realtimeJob = null
+        c.ws.close()
+        c.local.clear()
+        msgDao.deleteAll()
+        taskDao.deleteAllEvents()
+        taskDao.deleteAll()
+        convDao.deleteAll()
+        _loggedIn.value = false
+        _session.value = SessionState(lastError = reason)
+        _activeConversation.value = null
+    }
+
+    fun selectConversation(id: String) {
+        if (_activeConversation.value == id) return
+        _activeConversation.value = id
+        markRead(id)
+    }
+
+    fun clearError() {
+        _session.value = _session.value.copy(lastError = null)
+    }
+
+    fun toast(text: String) {
+        _toasts.tryEmit(text)
+    }
+
+    /* ───────────── 消息读取 ───────────── */
+
+    fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
+        msgDao.observe(conversationId)
+
+    fun searchMessages(conversationId: String, q: String): Flow<List<MessageEntity>> =
+        msgDao.search(conversationId, q.trim())
+
+    fun observeTaskEvents(taskId: String): Flow<List<TaskEventEntity>> =
+        taskDao.observeEvents(taskId)
+
+    suspend fun syncAll() {
+        if (!_loggedIn.value) return
+        val page = c.api().conversations()
+        convDao.upsertAll(page.conversations.map { it.toEntity() })
+        syncDelta()
+        _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, page.latestSeq))
+    }
+
+    suspend fun syncDelta() {
+        if (!_loggedIn.value) return
+        var after = msgDao.maxSeq() ?: 0L
+        var guard = 0
+        while (guard++ < 60) {
+            val p = c.api().sync(after)
+            if (p.messages.isNotEmpty()) {
+                p.messages.forEach { applyServerMessage(it, realtime = false) }
+                after = p.messages.last().seq
+            }
+            if (!p.hasMore) break
+        }
+        _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, after))
+    }
+
+    suspend fun refreshTasks() {
+        val res = c.api().tasks()
+        taskDao.upsertAll(res.tasks.map { it.toEntity() })
+    }
+
+    /** 拉任务详情 + 工具事件，供详情弹窗使用。 */
+    suspend fun loadTaskDetail(taskId: String): TaskDetailResponse {
+        val detail = c.api().task(taskId)
+        taskDao.upsert(detail.task.toEntity())
+        taskDao.upsertEvents(detail.events.map { TaskEventEntity(taskId, it.seq, it.kind, it.payload?.toString(), it.at) })
+        return detail
+    }
+
+    suspend fun cancelTask(taskId: String) {
+        try {
+            c.api().cancelTask(taskId)
+            toast("已通知停止")
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    suspend fun resumeTask(taskId: String) {
+        try {
+            c.api().resumeTask(taskId)
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    fun markRead(conversationId: String) {
+        scope.launch {
+            val conv = convDao.get(conversationId) ?: return@launch
+            val at = System.currentTimeMillis()
+            msgDao.markReadByConversation(conversationId, at)
+            convDao.markRead(conversationId)
+            val sent = c.ws.send(buildJsonObject {
+                put("type", "read")
+                put("conversation_id", conversationId)
+                put("up_to_seq", conv.lastSeq)
+            })
+            if (!sent) runCatching { c.api().readConversation(conversationId, ReadRequest(conv.lastSeq)) }
+        }
+    }
+
+    fun markAllRead() {
+        scope.launch {
+            val convs = convDao.observeAll().first()
+            val at = System.currentTimeMillis()
+            for (conv in convs) {
+                msgDao.markReadByConversation(conv.id, at)
+                convDao.markRead(conv.id)
+                val sent = c.ws.send(buildJsonObject {
+                    put("type", "read")
+                    put("conversation_id", conv.id)
+                    put("up_to_seq", conv.lastSeq)
+                })
+                if (!sent) runCatching { c.api().readConversation(conv.id, ReadRequest(conv.lastSeq)) }
+            }
+        }
+    }
+
+    /* ───────────── 会话 ───────────── */
+
+    suspend fun createConversation(title: String): String {
+        try {
+            val res = c.api().createConversation(CreateConversationRequest(title.trim().ifBlank { "新会话" }))
+            convDao.upsert(res.conversation.toEntity())
+            return res.conversation.id
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    suspend fun renameConversation(id: String, title: String) {
+        try {
+            val res = c.api().renameConversation(id, CreateConversationRequest(title.trim()))
+            convDao.upsert(res.conversation.toEntity())
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    /* ───────────── 发消息 / 停止 ───────────── */
+
+    fun sendMessage(conversationId: String, text: String, files: List<FileRefDto> = emptyList()) {
+        val content = text.trim()
+        if (content.isEmpty() && files.isEmpty()) return
+        scope.launch {
+            val cmid = UUID.randomUUID().toString()
+            val now = System.currentTimeMillis()
+            msgDao.insertIgnore(
+                MessageEntity(
+                    uid = "l:$cmid",
+                    serverId = null,
+                    seq = 0,
+                    conversationId = conversationId,
+                    agentId = "fairy-a",
+                    sender = "user",
+                    messageType = "text",
+                    content = content.ifBlank { "［发来 ${files.size} 个文件］" },
+                    metadataJson = null,
+                    clientMsgId = cmid,
+                    createdAt = now,
+                    readAt = null,
+                    pending = true,
+                )
+            )
+            convDao.bump(conversationId, now, 0, 0)
+            sendPrompt(conversationId, content, files, cmid)
+        }
+    }
+
+    fun retryMessage(clientMsgId: String) {
+        scope.launch {
+            val row = msgDao.findByClientMsgId(clientMsgId) ?: return@launch
+            sendPrompt(row.conversationId, row.content, emptyList(), clientMsgId)
+        }
+    }
+
+    private suspend fun sendPrompt(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
+        _session.value = _session.value.copy(lastError = null)
+        val sent = c.ws.send(buildJsonObject {
+            put("type", "prompt")
+            put("conversation_id", conversationId)
+            put("text", text)
+            put("client_msg_id", clientMsgId)
+            put("files", buildJsonArray {
+                files.forEach { f ->
+                    add(buildJsonObject {
+                        put("id", f.id)
+                        put("name", f.name)
+                        put("mime", f.mime)
+                    })
+                }
+            })
+        })
+        if (sent) return
+
+        // WS 不在线：走 REST，并轮询补齐结果
+        try {
+            val res = c.api().sendMessage(conversationId, SendRequest(text, files, clientMsgId))
+            res.message?.let { applyServerMessage(it, realtime = false) }
+            pollWhileBusy()
+        } catch (e: HttpException) {
+            val body = e.response()?.errorBody()?.string().orEmpty()
+            val err = runCatching { json.decodeFromString(ErrorBody.serializer(), body) }.getOrNull()
+            if (e.code() == 409 && err?.code == "busy") {
+                _session.value = _session.value.copy(lastError = "她还在回上一条，等几秒再发")
+            } else {
+                _session.value = _session.value.copy(lastError = err?.error ?: "发送失败（HTTP ${e.code()}）")
+            }
+        } catch (e: Exception) {
+            _session.value = _session.value.copy(lastError = "发送失败：${e.message ?: "网络错误"}")
+        }
+    }
+
+    /** WS 断线时发消息的兜底：每 3 秒拉一次增量与她的状态，直到这一轮结束。 */
+    private fun pollWhileBusy() {
+        scope.launch {
+            repeat(60) {
+                delay(3000)
+                val s = runCatching { c.api().agentStatus() }.getOrNull() ?: return@launch
+                _session.value = _session.value.copy(
+                    busy = s.busy,
+                    thought = s.thought,
+                    tools = s.tools.map { toolOf(it) },
+                )
+                runCatching { syncDelta() }
+                if (!s.busy) return@launch
+            }
+        }
+    }
+
+    fun stop() {
+        val s = _session.value
+        val sent = c.ws.send(buildJsonObject { put("type", "cancel") })
+        if (!sent && s.busy) {
+            scope.launch {
+                // 没有 WS 时靠 REST 取消当前 running 任务
+                runCatching { refreshTasks() }
+                val running = runCatching { c.api().tasks("running").tasks.firstOrNull() }.getOrNull()
+                if (running != null) runCatching { c.api().cancelTask(running.id) }
+                else toast("没有正在跑的任务")
+                runCatching { syncDelta() }
+            }
+        }
+        _session.value = _session.value.copy(cancelling = true)
+    }
+
+    /* ───────────── WebSocket ───────────── */
+
+    fun startRealtime() {
+        realtimeJob?.cancel()
+        realtimeJob = scope.launch {
+            var backoff = 1000L
+            while (_loggedIn.value) {
+                val token = c.local.accessToken() ?: break
+                _session.value = _session.value.copy(ws = WsState.CONNECTING)
+                try {
+                    c.ws.connect(c.baseUrl(), token).collect { frame ->
+                        handleFrame(frame)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 连接失败，走重连
+                }
+                if (!_loggedIn.value) break
+                _session.value = _session.value.copy(ws = WsState.OFFLINE, cancelling = false)
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(30_000L)
+            }
+        }
+    }
+
+    private suspend fun handleFrame(frame: JsonObject) {
+        when (frame["type"]?.jsonPrimitive?.contentOrNull) {
+            "__open" -> {
+                _session.value = _session.value.copy(ws = WsState.ONLINE)
+                _session.value = _session.value.copy(lastError = null)
+            }
+            "__closed", "__failure" -> {
+                _session.value = _session.value.copy(ws = WsState.OFFLINE)
+            }
+            "hello" -> {
+                frame["agent"]?.jsonObject?.let { a ->
+                    _session.value = _session.value.copy(
+                        busy = a["busy"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
+                        thought = a["thought"]?.jsonPrimitive?.contentOrNull ?: "",
+                        tools = a["tools"]?.jsonArray?.mapNotNull { el ->
+                            runCatching { toolOf(el.jsonObject) }.getOrNull()
+                        } ?: emptyList(),
+                    )
+                }
+                frame["conversations"]?.jsonArray?.let { arr ->
+                    val convs = arr.mapNotNull { runCatching { json.decodeFromJsonElement(ConversationDto.serializer(), it) }.getOrNull() }
+                    convDao.upsertAll(convs.map { it.toEntity() })
+                }
+                frame["latest_seq"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.let { seq ->
+                    _session.value = _session.value.copy(latestSeq = seq)
+                }
+                syncDelta()
+            }
+            "message" -> {
+                val dto = frame["message"]?.let { runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull() }
+                if (dto != null) applyServerMessage(dto, realtime = true)
+            }
+            "message.delta" -> {
+                val conv = frame["conversation_id"]?.jsonPrimitive?.contentOrNull ?: return
+                val delta = frame["delta"]?.jsonPrimitive?.contentOrNull ?: return
+                val cur = _session.value
+                val next = if (cur.streamConvId == conv) cur.streamText + delta else delta
+                _session.value = cur.copy(streamConvId = conv, streamText = next)
+            }
+            "message.read" -> {
+                val at = frame["read_at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: System.currentTimeMillis()
+                val msgId = frame["message_id"]?.jsonPrimitive?.contentOrNull
+                val convId = frame["conversation_id"]?.jsonPrimitive?.contentOrNull
+                if (msgId != null) msgDao.markReadByServerId(msgId, at)
+                if (convId != null) {
+                    val upTo = frame["up_to_seq"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                    if (upTo != null) msgDao.markReadUpTo(convId, upTo, at)
+                    convDao.markRead(convId)
+                }
+            }
+            "task" -> {
+                frame["task"]?.let { runCatching { json.decodeFromJsonElement(TaskDto.serializer(), it) }.getOrNull() }
+                    ?.let { taskDao.upsert(it.toEntity()) }
+            }
+            "task.event" -> {
+                val taskId = frame["task_id"]?.jsonPrimitive?.contentOrNull ?: return
+                val ev = frame["event"]?.jsonObject ?: return
+                runCatching {
+                    val seq = ev["seq"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: return@runCatching
+                    val kind = ev["kind"]?.jsonPrimitive?.contentOrNull ?: "tool"
+                    val at = ev["at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: System.currentTimeMillis()
+                    val payload = ev["payload"]
+                    taskDao.upsertEvent(TaskEventEntity(taskId, seq, kind, payload?.toString(), at))
+                }
+            }
+            "agent.status" -> {
+                val busy = frame["busy"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
+                val thought = frame["thought"]?.jsonPrimitive?.contentOrNull ?: ""
+                val tools = frame["tools"]?.jsonArray?.mapNotNull { el ->
+                    runCatching { toolOf(el.jsonObject) }.getOrNull()
+                } ?: emptyList()
+                val cancelling = frame["cancelling"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false
+                _session.value = _session.value.copy(
+                    busy = busy,
+                    thought = thought,
+                    tools = tools,
+                    cancelling = cancelling,
+                )
+                if (!busy) {
+                    // 定稿帧可能先到；若 1.5 秒后草稿还在，说明 message 没来（比如内容为空），清掉
+                    scope.launch {
+                        delay(1500)
+                        if (!_session.value.busy) {
+                            _session.value = _session.value.copy(streamConvId = null, streamText = "", cancelling = false)
+                        }
+                    }
+                }
+            }
+            "agent.thought" -> {
+                val text = frame["text"]?.jsonPrimitive?.contentOrNull
+                if (!text.isNullOrBlank()) _session.value = _session.value.copy(thought = text)
+            }
+            "prompt.accepted" -> {
+                frame["message"]?.let { runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull() }
+                    ?.let { applyServerMessage(it, realtime = false) }
+                frame["task"]?.let { runCatching { json.decodeFromJsonElement(TaskDto.serializer(), it) }.getOrNull() }
+                    ?.let { taskDao.upsert(it.toEntity()) }
+            }
+            "sync" -> {
+                frame["messages"]?.jsonArray?.forEach { el ->
+                    runCatching { json.decodeFromJsonElement(MessageDto.serializer(), el) }.getOrNull()
+                        ?.let { applyServerMessage(it, realtime = false) }
+                }
+            }
+            "error" -> {
+                val text = frame["message"]?.jsonPrimitive?.contentOrNull ?: "出错了"
+                _session.value = _session.value.copy(lastError = text)
+            }
+        }
+    }
+
+    private suspend fun applyServerMessage(dto: MessageDto, realtime: Boolean) {
+        if (msgDao.existsByServerId(dto.id) > 0) return
+        if (dto.clientMsgId != null) msgDao.deleteByClientMsgId(dto.clientMsgId)
+
+        val added = msgDao.insertIgnore(dto.toEntity())
+        if (added == -1L) return
+
+        var conv = convDao.get(dto.conversationId)
+        if (conv == null) {
+            conv = ConversationEntity(dto.conversationId, "fairy-a", "新会话", dto.createdAt, 0, 0)
+            convDao.upsert(conv)
+            scope.launch { runCatching { syncAll() } }
+        }
+
+        val viewing = _activeConversation.value == dto.conversationId
+        val isAgent = dto.sender != "user"
+        val delta = if (realtime && isAgent && !viewing) 1 else 0
+        convDao.bump(dto.conversationId, dto.createdAt, delta, dto.seq)
+
+        if (viewing && isAgent) {
+            msgDao.markReadByConversation(dto.conversationId, System.currentTimeMillis())
+            convDao.markRead(dto.conversationId)
+            runCatching { c.api().readConversation(dto.conversationId, ReadRequest(dto.seq)) }
+        }
+        if (isAgent && _session.value.streamConvId == dto.conversationId) {
+            _session.value = _session.value.copy(streamConvId = null, streamText = "")
+        }
+    }
+
+    /* ───────────── 文件 ───────────── */
+
+    fun tokenForMedia(): String? = c.local.accessToken()
+
+    fun mediaUrl(id: String, thumbWidth: Int? = null): String = c.fileUrl(id, thumbWidth)
+
+    suspend fun upload(uri: Uri, name: String, mime: String): UploadResponse {
+        val bytes = c.appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: throw RepoException("读不到这个文件")
+        if (bytes.size > 40 * 1024 * 1024) throw RepoException("文件太大（上限 40MB）")
+        val req = Request.Builder()
+            .url(c.baseUrl().trimEnd('/') + "/api/files/upload")
+            .header("Authorization", "Bearer ${c.local.accessToken().orEmpty()}")
+            .header("X-File-Name", URLEncoder.encode(name, "UTF-8"))
+            .header("Content-Type", mime)
+            .post(bytes.toRequestBody(mime.toMediaTypeOrNull()))
+            .build()
+        return c.http.newCall(req).execute().use { res ->
+            val text = res.body?.string().orEmpty()
+            if (!res.isSuccessful) {
+                val err = runCatching { json.decodeFromString(ErrorBody.serializer(), text) }.getOrNull()
+                throw RepoException(err?.error ?: "上传失败（HTTP ${res.code}）")
+            }
+            json.decodeFromString(UploadResponse.serializer(), text)
+        }
+    }
+
+    suspend fun downloadFile(id: String, name: String): File {
+        val body = c.api().downloadFile(id, 1)
+        val dir = File(c.appContext.cacheDir, "downloads").apply { mkdirs() }
+        val safe = name.ifBlank { id }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val file = File(dir, safe)
+        body.use { bytes -> file.writeBytes(bytes.bytes()) }
+        return file
+    }
+
+    /* ───────────── 看板 ───────────── */
+
+    suspend fun dashboardState(bot: String? = null): JsonObject = c.api().dashboardState(bot)
+
+    suspend fun dashboardSend(bot: String, text: String): JsonObject =
+        c.api().dashboardSend(DashboardSendRequest(bot, text))
+
+    suspend fun dashboardShotBytes(): ByteArray? = runCatching {
+        c.api().dashboardShot().use { it.bytes() }
+    }.getOrNull()
+
+    /* ───────────── 工具 ───────────── */
+
+    private fun toolOf(o: JsonObject): SessionTool {
+        val title = o["title"]?.jsonPrimitive?.contentOrNull
+            ?: o["t"]?.jsonPrimitive?.contentOrNull
+            ?: "工具"
+        val status = o["status"]?.jsonPrimitive?.contentOrNull
+            ?: o["text"]?.jsonPrimitive?.contentOrNull
+            ?: ""
+        return SessionTool(title = title, status = status)
+    }
+
+    private fun httpErrorText(e: HttpException): String {
+        val body = e.response()?.errorBody()?.string().orEmpty()
+        val err = runCatching { json.decodeFromString(ErrorBody.serializer(), body) }.getOrNull()
+        return err?.error ?: "HTTP ${e.code()}"
+    }
+
+    private fun ConversationDto.toEntity() = ConversationEntity(
+        id = id,
+        agentId = agentId,
+        title = title,
+        updatedAt = if (updatedAt > 0) updatedAt else createdAt,
+        unread = unread,
+        lastSeq = lastSeq,
+    )
+
+    private fun MessageDto.toEntity(): MessageEntity {
+        return MessageEntity(
+            uid = uidOf(),
+            serverId = id,
+            seq = seq,
+            conversationId = conversationId,
+            agentId = agentId,
+            sender = sender,
+            messageType = messageType,
+            content = content,
+            metadataJson = metadata?.toString(),
+            clientMsgId = clientMsgId,
+            createdAt = if (createdAt > 0) createdAt else System.currentTimeMillis(),
+            readAt = readAt,
+            pending = false,
+        )
+    }
+
+    private fun MessageDto.uidOf(): String = "s:$id"
+
+    private fun TaskDto.toEntity() = TaskEntity(
+        id = id,
+        conversationId = conversationId,
+        title = title,
+        status = status,
+        progress = progress,
+        steps = steps,
+        result = result,
+        error = error,
+        createdAt = createdAt,
+        updatedAt = updatedAt ?: createdAt,
+        finishedAt = finishedAt,
+        durationMs = durationMs ?: 0,
+    )
+}

@@ -1,0 +1,335 @@
+/**
+ * MyClaw REST 接口（/api/*）。
+ * 约定：成功 2xx + JSON；失败 {error, code?}。所有写接口都做输入校验。
+ */
+import * as store from "./store.mjs";
+import { PROTOCOL } from "./service.mjs";
+
+const MAX_JSON = 1_000_000;
+
+export function createHttpRoutes(svc, ctx) {
+    const { db, auth } = svc;
+    const log = ctx.log || (() => {});
+
+    const send = (res, code, obj) => {
+        const s = JSON.stringify(obj);
+        res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(s);
+    };
+    const fail = (res, code, error, extra = {}) => send(res, code, { error, ...extra });
+    const ipOf = (req) => req.socket.remoteAddress || "?";
+    const isLoopback = (ip) => ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1";
+
+    function bearer(req, url) {
+        const h = req.headers.authorization || "";
+        if (/^Bearer\s+/i.test(h)) return h.replace(/^Bearer\s+/i, "").trim();
+        return url.searchParams.get("access_token") || "";
+    }
+    function needAuth(req, res, url) {
+        const device = auth.verifyAccess(bearer(req, url));
+        if (!device) { fail(res, 401, "登录已失效，请重新登录", { code: "unauthorized" }); return null; }
+        return device;
+    }
+    function readJson(req) {
+        return new Promise((resolve, reject) => {
+            const chunks = [];
+            let size = 0;
+            req.on("data", (c) => {
+                size += c.length;
+                if (size > MAX_JSON) { reject(new Error("请求体太大")); req.destroy(); return; }
+                chunks.push(c);
+            });
+            req.on("end", () => {
+                const raw = Buffer.concat(chunks).toString("utf-8").trim();
+                if (!raw) { resolve({}); return; }
+                try { resolve(JSON.parse(raw)); } catch { reject(new Error("JSON 解析失败")); }
+            });
+            req.on("error", reject);
+        });
+    }
+    const int = (v, d, min, max) => {
+        // 注意：Number(null) 是 0，不是「没给」——不挡一下，缺省 limit 会变成 1。
+        if (v == null || v === "") return d;
+        const n = Number(v);
+        if (!Number.isFinite(n)) return d;
+        return Math.min(max, Math.max(min, Math.floor(n)));
+    };
+    const str = (v, max) => (v == null ? "" : String(v).trim().slice(0, max));
+
+    /* ───────────── 发消息 ───────────── */
+
+    async function sendMessage(req, res, convId, device) {
+        let body;
+        try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message); }
+        const files = Array.isArray(body.files)
+            ? body.files.slice(0, 8).map((f) => ({ id: str(f?.id, 64), name: str(f?.name, 120), mime: str(f?.mime, 80) })).filter((f) => f.id)
+            : [];
+        const r = await svc.sendUserMessage({
+            convId,
+            content: str(body.content, 8000),
+            files,
+            clientMsgId: body.client_msg_id ? str(body.client_msg_id, 80) : null,
+            deviceId: device.id,
+            source: "app",
+        });
+        if (!r.ok) {
+            return fail(res, r.status || 400, r.error, {
+                code: r.code, accepted: r.accepted, message: r.message, retry_after: r.retry_after,
+            });
+        }
+        return send(res, 201, { accepted: true, message: r.message, task_id: r.task?.id ?? null });
+    }
+
+    /* ───────────── 看板代理 ───────────── */
+
+    async function proxyDashboard(res, pathname, { method = "GET", body = null, query = "" } = {}) {
+        const base = ctx.dashboard?.base;
+        if (!base) return fail(res, 503, "看板未配置", { code: "dashboard_off" });
+        const token = ctx.dashboard?.token || "";
+        const url = `${base}${pathname}${query ? `?${query}` : ""}${token ? `${query ? "&" : "?"}k=${encodeURIComponent(token)}` : ""}`;
+        const headers = {};
+        if (token) headers["x-live-token"] = token;
+        if (body) headers["content-type"] = "application/json";
+        try {
+            const up = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined });
+            if (up.status === 401 || up.status === 403) {
+                // 看板口令没读到或不匹配：别把它的 401 原样透给 App，App 会当成自己登录失效。
+                return fail(res, 503, "看板口令不匹配或未配置", { code: "dashboard_auth" });
+            }
+            const buf = Buffer.from(await up.arrayBuffer());
+            res.writeHead(up.status, {
+                "Content-Type": up.headers.get("content-type") || "application/octet-stream",
+                "Cache-Control": "no-store",
+                "Content-Length": buf.length,
+            });
+            res.end(buf);
+        } catch (err) {
+            log(`[myclaw] 看板代理失败 ${pathname}: ${err.message}`);
+            fail(res, 502, "看板连不上", { code: "dashboard_unreachable" });
+        }
+    }
+
+    /* ───────────── 路由 ───────────── */
+
+    return async function handleHttp(req, res, url) {
+        const p = url.pathname;
+        const m = req.method;
+        if (!p.startsWith("/api/")) return false;
+
+        try {
+            /* 健康检查：不需要凭证，App「连接测试」用 */
+            if (m === "GET" && p === "/api/health") {
+                return send(res, 200, {
+                    ok: true, service: "myclaw", protocol: PROTOCOL,
+                    server_time: Date.now(), latest_seq: store.latestSeq(db),
+                }), true;
+            }
+
+            /* 认证 */
+            if (m === "POST" && p === "/api/auth/login") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const r = auth.login({
+                    passphrase: body.passphrase,
+                    deviceName: str(body.device_name, 40) || "未命名设备",
+                    deviceModel: str(body.device_model, 60) || null,
+                    platform: str(body.platform, 20) || "android",
+                    pushProvider: str(body.push_provider, 20) || null,
+                    pushToken: str(body.push_token, 512) || null,
+                    ip: ipOf(req),
+                });
+                return r.ok ? (send(res, 200, r), true) : (fail(res, r.status, r.error), true);
+            }
+            if (m === "POST" && p === "/api/auth/refresh") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const r = auth.refresh({ refreshToken: body.refresh_token });
+                return r.ok ? (send(res, 200, r), true) : (fail(res, r.status, r.error), true);
+            }
+            if (m === "POST" && p === "/api/auth/logout") {
+                const device = needAuth(req, res, url); if (!device) return true;
+                auth.logout(bearer(req, url));
+                return send(res, 200, { ok: true }), true;
+            }
+
+            /* Agent 主动消息：只接受本机回环或带共享口令的调用 */
+            if (m === "POST" && p === "/api/agent/push") {
+                const okToken = ctx.sharedToken && req.headers["x-agent-token"] === ctx.sharedToken;
+                if (!okToken && !isLoopback(ipOf(req))) return fail(res, 403, "只允许本机调用"), true;
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                try {
+                    const message = svc.agentPush({
+                        text: body.text,
+                        conversationId: str(body.conversation_id, 64) || undefined,
+                        messageType: str(body.message_type, 20) || "text",
+                        priority: ["LOW", "NORMAL", "HIGH", "URGENT"].includes(body.priority) ? body.priority : "NORMAL",
+                        category: str(body.category, 30) || "agent_message",
+                        metadata: body.metadata && typeof body.metadata === "object" ? body.metadata : null,
+                    });
+                    return send(res, 201, { ok: true, message }), true;
+                } catch (e) { return fail(res, 400, e.message), true; }
+            }
+
+            /* 以下都要设备凭证 */
+            const device = needAuth(req, res, url);
+            if (!device) return true;
+
+            /* 设备 */
+            if (m === "GET" && p === "/api/devices") {
+                return send(res, 200, { devices: store.listDevices(db) }), true;
+            }
+            if (m === "POST" && p === "/api/devices/register") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const updated = store.updateDevice(db, device.id, {
+                    deviceName: body.device_name ? str(body.device_name, 40) : undefined,
+                    deviceModel: body.device_model ? str(body.device_model, 60) : undefined,
+                    pushProvider: body.push_provider ? str(body.push_provider, 20) : undefined,
+                    pushToken: body.push_token ? str(body.push_token, 512) : undefined,
+                });
+                store.audit(db, { deviceId: device.id, action: "device_register", detail: `push=${updated.push_provider || "-"}` });
+                return send(res, 200, { device: updated }), true;
+            }
+            let mm = /^\/api\/devices\/([^/]+)$/.exec(p);
+            if (mm && m === "DELETE") {
+                const id = decodeURIComponent(mm[1]);
+                const revoked = store.revokeDevice(db, id);
+                store.audit(db, { deviceId: device.id, action: "device_revoke", detail: id });
+                return revoked ? send(res, 200, { ok: true, id }) : fail(res, 404, "设备不存在或已撤销"), true;
+            }
+
+            /* 会话 */
+            if (m === "GET" && p === "/api/conversations") {
+                return send(res, 200, { conversations: store.listConversations(db), latest_seq: store.latestSeq(db) }), true;
+            }
+            if (m === "POST" && p === "/api/conversations") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const title = str(body.title, 60) || "新会话";
+                const conv = store.createConversation(db, { agentId: str(body.agent_id, 40) || "fairy-a", title });
+                store.audit(db, { deviceId: device.id, action: "conversation_create", detail: title });
+                return send(res, 201, { conversation: conv }), true;
+            }
+            mm = /^\/api\/conversations\/([^/]+)$/.exec(p);
+            if (mm && m === "PATCH") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const title = str(body.title, 60);
+                if (!title) return fail(res, 400, "标题空"), true;
+                const conv = store.renameConversation(db, decodeURIComponent(mm[1]), title);
+                return conv ? send(res, 200, { conversation: conv }) : fail(res, 404, "会话不存在"), true;
+            }
+            mm = /^\/api\/conversations\/([^/]+)\/messages$/.exec(p);
+            if (mm) {
+                const convId = decodeURIComponent(mm[1]);
+                if (m === "GET") {
+                    if (!store.getConversation(db, convId)) return fail(res, 404, "会话不存在"), true;
+                    const afterSeq = int(url.searchParams.get("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
+                    const limit = int(url.searchParams.get("limit"), 100, 1, 500);
+                    const messages = store.listMessages(db, convId, { afterSeq, limit });
+                    return send(res, 200, {
+                        messages, latest_seq: store.latestSeq(db),
+                        has_more: messages.length === limit,
+                    }), true;
+                }
+                if (m === "POST") return await sendMessage(req, res, convId, device), true;
+            }
+            mm = /^\/api\/conversations\/([^/]+)\/read$/.exec(p);
+            if (mm && m === "POST") {
+                const convId = decodeURIComponent(mm[1]);
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const upTo = int(body.up_to_seq, store.latestSeq(db), 0, Number.MAX_SAFE_INTEGER);
+                const r = store.markReadUpTo(db, convId, upTo);
+                if (r.changed) svc.broadcast({ type: "message.read", conversation_id: convId, up_to_seq: upTo, read_at: r.read_at });
+                return send(res, 200, { ok: true, ...r }), true;
+            }
+
+            /* 消息已读 */
+            mm = /^\/api\/messages\/([^/]+)\/read$/.exec(p);
+            if (mm && m === "POST") {
+                const r = store.markRead(db, decodeURIComponent(mm[1]));
+                if (!r.message) return fail(res, 404, "消息不存在"), true;
+                if (r.changed) {
+                    svc.broadcast({
+                        type: "message.read", message_id: r.message.id,
+                        conversation_id: r.message.conversation_id, read_at: r.message.read_at,
+                    });
+                }
+                return send(res, 200, { ok: true, message: r.message }), true;
+            }
+
+            /* 增量同步 */
+            if (m === "GET" && p === "/api/sync") {
+                const afterSeq = int(url.searchParams.get("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
+                const limit = int(url.searchParams.get("limit"), 200, 1, 500);
+                const messages = store.syncMessages(db, { afterSeq, limit });
+                return send(res, 200, {
+                    messages, latest_seq: store.latestSeq(db), has_more: messages.length === limit,
+                }), true;
+            }
+
+            /* 任务 */
+            if (m === "GET" && p === "/api/tasks") {
+                const status = url.searchParams.get("status");
+                const limit = int(url.searchParams.get("limit"), 50, 1, 200);
+                return send(res, 200, { tasks: store.listTasks(db, { status: status || null, limit }) }), true;
+            }
+            mm = /^\/api\/tasks\/([^/]+)$/.exec(p);
+            if (mm && m === "GET") {
+                const task = store.getTask(db, decodeURIComponent(mm[1]));
+                if (!task) return fail(res, 404, "任务不存在"), true;
+                const afterSeq = int(url.searchParams.get("events_after"), 0, 0, Number.MAX_SAFE_INTEGER);
+                return send(res, 200, { task, events: store.listTaskEvents(db, task.id, { afterSeq }) }), true;
+            }
+            mm = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(p);
+            if (mm && m === "POST") {
+                const task = store.getTask(db, decodeURIComponent(mm[1]));
+                if (!task) return fail(res, 404, "任务不存在"), true;
+                if (task.status !== "running") return fail(res, 409, `任务已${task.status}，无法取消`, { code: "not_running" }), true;
+                if (svc.active?.taskId !== task.id) return fail(res, 409, "这一轮已经结束", { code: "not_active" }), true;
+                ctx.cancelTurn?.();
+                store.audit(db, { deviceId: device.id, action: "task_cancel", detail: task.id });
+                return send(res, 202, { ok: true, task_id: task.id, status: "cancelling" }), true;
+            }
+            mm = /^\/api\/tasks\/([^/]+)\/resume$/.exec(p);
+            if (mm && m === "POST") {
+                // ACP 协议没有「暂停/续跑」原语，硬做只会假装能恢复。
+                return fail(res, 501, "Agent 协议不支持暂停与续跑；请重新发一条消息", { code: "not_supported" }), true;
+            }
+
+            /* 文件：复用现有上传/媒体逻辑 */
+            if (m === "POST" && p === "/api/files/upload") {
+                ctx.handleUpload?.(req, res);
+                return true;
+            }
+            mm = /^\/api\/files\/([^/]+)$/.exec(p);
+            if (mm && m === "GET") {
+                if (!ctx.serveMedia) return fail(res, 503, "文件服务未就绪"), true;
+                await ctx.serveMedia(req, res, url, decodeURIComponent(mm[1]));
+                return true;
+            }
+
+            /* Agent 状态 */
+            if (m === "GET" && p === "/api/agent/status") {
+                return send(res, 200, { ...svc.agentStatus(), latest_seq: store.latestSeq(db) }), true;
+            }
+
+            /* 看板（live-view 7077 的 JSON 端点，用设备凭证就能看） */
+            if (m === "GET" && p === "/api/dashboard/state") {
+                const bot = str(url.searchParams.get("bot"), 20);
+                return await proxyDashboard(res, "/api/state", { query: bot ? `bot=${encodeURIComponent(bot)}` : "" }), true;
+            }
+            if (m === "POST" && p === "/api/dashboard/send") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                const text = str(body.text, 2000);
+                if (!text) return fail(res, 400, "内容空"), true;
+                store.audit(db, { deviceId: device.id, action: "dashboard_send", detail: `${str(body.bot, 20)} ${text.length}字` });
+                return await proxyDashboard(res, "/api/send", { method: "POST", body: { bot: str(body.bot, 20), text } }), true;
+            }
+            if (m === "GET" && p === "/api/dashboard/shot") {
+                return await proxyDashboard(res, "/api/shot"), true;
+            }
+
+            return fail(res, 404, "接口不存在", { code: "not_found" }), true;
+        } catch (err) {
+            log(`[myclaw] ${m} ${p} 失败: ${err.stack || err.message}`);
+            if (!res.headersSent) fail(res, 500, "服务端出错", { code: "internal" });
+            return true;
+        }
+    };
+}

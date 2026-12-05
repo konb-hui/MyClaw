@@ -1,0 +1,130 @@
+package com.myclaw.app.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * 本机存储：服务器地址 + 设备信息用普通 SharedPreferences；
+ * access / refresh 令牌用 Android Keystore 的 AES-GCM 加密后落盘，明文不进 APK、不进日志。
+ */
+class LocalStore(context: Context) {
+    private val prefs = context.getSharedPreferences("myclaw", Context.MODE_PRIVATE)
+
+    var serverUrl: String?
+        get() = prefs.getString("server_url", null)
+        set(value) {
+            prefs.edit().putString("server_url", value).apply()
+        }
+
+    val deviceId: String? get() = prefs.getString("device_id", null)
+    val deviceName: String? get() = prefs.getString("device_name", null)
+    val deviceModel: String? get() = prefs.getString("device_model", null)
+
+    @Volatile private var accessCache: String? = null
+    @Volatile private var refreshCache: String? = null
+    @Volatile private var loaded = false
+
+    fun accessToken(): String? {
+        if (!loaded) loadTokens()
+        return accessCache
+    }
+
+    fun refreshToken(): String? {
+        if (!loaded) loadTokens()
+        return refreshCache
+    }
+
+    val isLoggedIn: Boolean get() = !serverUrl.isNullOrBlank() && accessToken() != null
+
+    fun saveSession(base: String, access: String, refresh: String, deviceId: String?, deviceName: String?, deviceModel: String?) {
+        prefs.edit()
+            .putString("server_url", base)
+            .putString("access_enc", encrypt(access))
+            .putString("refresh_enc", encrypt(refresh))
+            .putString("device_id", deviceId)
+            .putString("device_name", deviceName)
+            .putString("device_model", deviceModel)
+            .apply()
+        accessCache = access
+        refreshCache = refresh
+        loaded = true
+    }
+
+    fun setTokens(access: String, refresh: String) {
+        prefs.edit()
+            .putString("access_enc", encrypt(access))
+            .putString("refresh_enc", encrypt(refresh))
+            .apply()
+        accessCache = access
+        refreshCache = refresh
+        loaded = true
+    }
+
+    fun clearTokens() {
+        prefs.edit().remove("access_enc").remove("refresh_enc").apply()
+        accessCache = null
+        refreshCache = null
+        loaded = true
+    }
+
+    fun clear() {
+        // 保留服务器地址：退出后登录页还能直接带出来，换账号也少打一遍。
+        val base = prefs.getString("server_url", null)
+        prefs.edit().clear().apply()
+        if (base != null) prefs.edit().putString("server_url", base).apply()
+        accessCache = null
+        refreshCache = null
+        loaded = true
+    }
+
+    private fun loadTokens() {
+        accessCache = prefs.getString("access_enc", null)?.let { decrypt(it) }
+        refreshCache = prefs.getString("refresh_enc", null)?.let { decrypt(it) }
+        loaded = true
+    }
+
+    /* ───────────── Keystore AES-GCM ───────────── */
+
+    private fun secretKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        kg.init(
+            KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        return kg.generateKey()
+    }
+
+    private fun encrypt(plain: String): String? = runCatching {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val iv = cipher.iv
+        val data = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        Base64.encodeToString(iv + data, Base64.NO_WRAP)
+    }.getOrNull()
+
+    private fun decrypt(encoded: String): String? = runCatching {
+        val all = Base64.decode(encoded, Base64.NO_WRAP)
+        if (all.size <= 12) return@runCatching null
+        val iv = all.copyOfRange(0, 12)
+        val data = all.copyOfRange(12, all.size)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, iv))
+        String(cipher.doFinal(data), Charsets.UTF_8)
+    }.getOrNull()
+
+    private companion object {
+        const val ALIAS = "myclaw_token_key"
+    }
+}

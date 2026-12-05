@@ -1,0 +1,18 @@
+# Android 构建产物
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+*.apk
+
+# 本地产物
+dist/
+
+# IDE
+.idea/
+*.iml
+
+# 系统
+Thumbs.db
+.DS_Store

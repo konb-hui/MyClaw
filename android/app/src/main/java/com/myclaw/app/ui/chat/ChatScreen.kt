@@ -1,0 +1,1000 @@
+package com.myclaw.app.ui.chat
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.myclaw.app.AppViewModel
+import com.myclaw.app.DashBot
+import com.myclaw.app.data.FileRefDto
+import com.myclaw.app.data.SessionState
+import com.myclaw.app.data.db.ConversationEntity
+import com.myclaw.app.data.db.MessageEntity
+import com.myclaw.app.ui.StatusChip
+import com.myclaw.app.ui.formatClock
+import com.myclaw.app.ui.parseMetadata
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+fun ChatScreen(vm: AppViewModel) {
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+
+    val conversations by vm.conversations.collectAsStateWithLifecycle()
+    val selected by vm.selectedConversation.collectAsStateWithLifecycle()
+    val messages by vm.messages.collectAsStateWithLifecycle()
+    val session by vm.session.collectAsStateWithLifecycle()
+    val title by vm.activeTitle.collectAsStateWithLifecycle()
+    val attachments by vm.attachments.collectAsStateWithLifecycle()
+    val uploading by vm.uploading.collectAsStateWithLifecycle()
+
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var searchText by rememberSaveable { mutableStateOf("") }
+    var showDash by rememberSaveable { mutableStateOf(false) }
+    var showNewConv by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<ConversationEntity?>(null) }
+    var draft by rememberSaveable { mutableStateOf("") }
+
+    val pickLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) vm.attachFile(uri)
+    }
+    val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val text = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        if (!text.isNullOrBlank()) draft = (draft + " " + text).trim()
+    }
+    val startVoice = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+        }
+        try {
+            speechLauncher.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            vm.repo.toast("这台手机没有语音识别服务")
+        }
+    }
+
+    LaunchedEffect(selected) { vm.selectConversation(selected) }
+
+    LaunchedEffect(messages.size, session.streamText.length, session.busy) {
+        if (messages.isNotEmpty() || session.streamText.isNotEmpty() || session.busy) {
+            val last = listState.layoutInfo.totalItemsCount - 1
+            if (last >= 0) {
+                val visibleLast = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                if (visibleLast >= last - 3) listState.animateScrollToItem(last)
+            }
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet {
+                SessionDrawer(
+                    conversations = conversations,
+                    selectedId = selected,
+                    onPick = { id ->
+                        vm.selectConversation(id)
+                        scope.launch { drawerState.close() }
+                    },
+                    onNew = { showNewConv = true },
+                    onRename = { renameTarget = it },
+                )
+            }
+        },
+    ) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                    navigationIcon = {
+                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                            Icon(Icons.Filled.Menu, contentDescription = "会话列表")
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            SessionSubtitle(session)
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { showDash = true; vm.refreshDashboard() }) {
+                            Icon(Icons.Filled.Dashboard, contentDescription = "看板")
+                        }
+                        IconButton(onClick = {
+                            searchOpen = !searchOpen
+                            if (!searchOpen) {
+                                searchText = ""
+                                vm.setSearchQuery("")
+                            }
+                        }) {
+                            Icon(Icons.Filled.Search, contentDescription = "搜索")
+                        }
+                        IconButton(onClick = { vm.refresh() }) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                        }
+                    },
+                )
+            },
+            bottomBar = {
+                InputBar(
+                    draft = draft,
+                    onDraft = { draft = it },
+                    attachments = attachments,
+                    uploading = uploading,
+                    busy = session.busy,
+                    cancelling = session.cancelling,
+                    onAttach = { pickLauncher.launch("*/*") },
+                    onVoice = startVoice,
+                    onRemoveAttachment = vm::removeAttachment,
+                    onSend = {
+                        vm.sendMessage(draft)
+                        draft = ""
+                    },
+                    onStop = vm::stop,
+                )
+            },
+        ) { pad ->
+            Column(
+                modifier = Modifier
+                    .padding(pad)
+                    .fillMaxSize()
+            ) {
+                if (searchOpen) {
+                    OutlinedTextField(
+                        value = searchText,
+                        onValueChange = {
+                            searchText = it
+                            vm.setSearchQuery(it)
+                        },
+                        placeholder = { Text("在当前会话里搜…") },
+                        leadingIcon = { Icon(Icons.Filled.Search, null) },
+                        trailingIcon = {
+                            if (searchText.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    searchText = ""
+                                    vm.setSearchQuery("")
+                                }) { Icon(Icons.Filled.Close, null) }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(messages, key = { it.uid }) { msg ->
+                        MessageBubble(vm, msg)
+                    }
+                    if (session.busy && session.streamText.isBlank()) {
+                        item(key = "thinking") { ThinkingCard(session) }
+                    }
+                    if (session.streamText.isNotBlank()) {
+                        item(key = "stream") { StreamingBubble(session) }
+                    }
+                    item(key = "tail") { Spacer(Modifier.height(4.dp)) }
+                }
+            }
+        }
+    }
+
+    if (showDash) {
+        DashboardSheet(vm, onDismiss = { showDash = false })
+    }
+
+    if (showNewConv) {
+        TextInputDialog(
+            title = "新会话",
+            hint = "会话名（只影响分组，她仍共享同一个脑子）",
+            confirm = "创建",
+            onDismiss = { showNewConv = false },
+            onConfirm = { name ->
+                vm.newConversation(name)
+                showNewConv = false
+            },
+        )
+    }
+
+    renameTarget?.let { target ->
+        TextInputDialog(
+            title = "改会话名",
+            hint = "新名字",
+            initial = target.title,
+            confirm = "保存",
+            onDismiss = { renameTarget = null },
+            onConfirm = { name ->
+                vm.renameConversation(target.id, name)
+                renameTarget = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun SessionSubtitle(session: SessionState) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val (text, color) = when {
+            session.busy -> "正在想…" to Color(0xFFFFB74D)
+            session.ws.name == "ONLINE" -> "在线" to Color(0xFF81C784)
+            session.ws.name == "CONNECTING" -> "重连中…" to Color(0xFF90CAF9)
+            else -> "离线" to MaterialTheme.colorScheme.onSurfaceVariant
+        }
+        Box(Modifier.size(6.dp).background(color, CircleShape))
+        Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/* ───────────── 抽屉：会话列表 ───────────── */
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun SessionDrawer(
+    conversations: List<ConversationEntity>,
+    selectedId: String,
+    onPick: (String) -> Unit,
+    onNew: () -> Unit,
+    onRename: (ConversationEntity) -> Unit,
+) {
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("会话", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            IconButton(onClick = onNew) {
+                Icon(Icons.Filled.Add, contentDescription = "新会话")
+            }
+        }
+        HorizontalDivider()
+        LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+            items(conversations, key = { it.id }) { conv ->
+                NavigationDrawerItem(
+                    label = {
+                        Column {
+                            Text(conv.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                formatClock(conv.updatedAt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                    badge = {
+                        if (conv.unread > 0) {
+                            Badge { Text(conv.unread.coerceAtMost(99).toString()) }
+                        }
+                    },
+                    selected = conv.id == selectedId,
+                    onClick = { onPick(conv.id) },
+                    modifier = Modifier
+                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                        .combinedClickable(
+                            onClick = { onPick(conv.id) },
+                            onLongClick = { onRename(conv) },
+                        ),
+                )
+            }
+        }
+        HorizontalDivider()
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "长按会话可改名",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/* ───────────── 消息气泡 ───────────── */
+
+@Composable
+private fun MessageBubble(vm: AppViewModel, msg: MessageEntity) {
+    val isUser = msg.sender == "user"
+    val meta = remember(msg.metadataJson) { parseMetadata(msg.metadataJson) }
+
+    when {
+        msg.messageType == "notice" -> {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                Text(
+                    msg.content,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f), RoundedCornerShape(50))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+        isUser -> UserBubble(vm, msg, meta)
+        else -> AgentBubble(vm, msg, meta)
+    }
+}
+
+@Composable
+private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.serialization.json.JsonObject?) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+    ) {
+        val bubbleColor = MaterialTheme.colorScheme.primaryContainer
+        val textColor = MaterialTheme.colorScheme.onPrimaryContainer
+        Column(
+            modifier = Modifier
+                .widthIn(max = 300.dp)
+                .clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
+                .background(bubbleColor)
+                .then(
+                    if (msg.pending && msg.clientMsgId != null) {
+                        Modifier.clickable { vm.retry(msg.clientMsgId) }
+                    } else Modifier
+                )
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .alpha(if (msg.pending) 0.65f else 1f),
+        ) {
+            if (msg.messageType == "image") {
+                val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
+                if (mediaId != null) MediaImage(vm, mediaId)
+            } else {
+                Text(msg.content, style = MaterialTheme.typography.bodyLarge, color = textColor)
+            }
+            val files = meta?.get("files")?.jsonArray
+            if (files != null && files.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                files.forEach { f ->
+                    val name = f.jsonObjectSafe()?.get("name")?.jsonPrimitive?.contentOrNull ?: "文件"
+                    Text("📎 $name", style = MaterialTheme.typography.labelMedium, color = textColor.copy(alpha = 0.85f))
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (msg.pending) {
+                Text(
+                    "发送中… 点气泡可重发",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                formatClock(msg.createdAt),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.serialization.json.JsonObject?) {
+    Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            }
+            when (msg.messageType) {
+                "image" -> {
+                    val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
+                    if (mediaId != null) MediaImage(vm, mediaId)
+                }
+                "file" -> {
+                    val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
+                    if (mediaId != null) {
+                        FileCard(
+                            vm = vm,
+                            mediaId = mediaId,
+                            name = meta["name"]?.jsonPrimitive?.contentOrNull ?: msg.content,
+                            mime = meta["mime"]?.jsonPrimitive?.contentOrNull ?: "",
+                        )
+                    }
+                }
+                else -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+                        tonalElevation = 1.dp,
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            MarkdownBubble(msg.content)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Row(Modifier.padding(start = 36.dp)) {
+            Text(
+                formatClock(msg.createdAt),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MarkdownBubble(content: String) {
+    val md = remember(content) { com.myclaw.app.ui.parseMarkdown(content) }
+    if (md.size == 1 && md[0] is com.myclaw.app.ui.MdBlock.Para) {
+        com.myclaw.app.ui.MarkdownText(content, modifier = Modifier.widthIn(max = 300.dp))
+    } else {
+        com.myclaw.app.ui.MarkdownText(content, modifier = Modifier.widthIn(max = 320.dp))
+    }
+}
+
+@Composable
+private fun MediaImage(vm: AppViewModel, mediaId: String) {
+    var preview by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val request = remember(mediaId) {
+        ImageRequest.Builder(ctx)
+            .data(vm.repo.mediaUrl(mediaId, 800))
+            .addHeader("Authorization", "Bearer ${vm.repo.tokenForMedia().orEmpty()}")
+            .crossfade(true)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = "图片",
+        contentScale = ContentScale.FillWidth,
+        modifier = Modifier
+            .widthIn(max = 260.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { preview = true },
+    )
+    if (preview) {
+        ImagePreviewDialog(vm, mediaId, onDismiss = { preview = false })
+    }
+}
+
+@Composable
+private fun ImagePreviewDialog(vm: AppViewModel, mediaId: String, onDismiss: () -> Unit) {
+    val ctx = LocalContext.current
+    val request = remember(mediaId) {
+        ImageRequest.Builder(ctx)
+            .data(vm.repo.mediaUrl(mediaId))
+            .addHeader("Authorization", "Bearer ${vm.repo.tokenForMedia().orEmpty()}")
+            .build()
+    }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        AsyncImage(
+            model = request,
+            contentDescription = "查看大图",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable { onDismiss() },
+        )
+    }
+}
+
+@Composable
+private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: String) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .widthIn(max = 280.dp)
+            .clickable {
+                if (busy) return@clickable
+                busy = true
+                scope.launch {
+                    try {
+                        val file = vm.repo.downloadFile(mediaId, name)
+                        openFile(ctx, file, mime)
+                    } catch (e: Exception) {
+                        vm.repo.toast(e.message ?: "下载失败")
+                    } finally {
+                        busy = false
+                    }
+                }
+            },
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.InsertDriveFile, null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (busy) "下载中…" else "点一下下载",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Icon(Icons.Filled.Download, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+private fun openFile(ctx: android.content.Context, file: File, mime: String) {
+    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", file)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime.ifBlank { "*/*" })
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+        ctx.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        android.widget.Toast.makeText(ctx, "没有能打开这个文件的应用", android.widget.Toast.LENGTH_SHORT).show()
+    }
+}
+
+/* ───────────── 流式 / 思考 ───────────── */
+
+@Composable
+private fun ThinkingCard(session: SessionState) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(
+                    if (session.cancelling) "正在停下…" else "她正在想…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (session.thought.isNotBlank()) {
+                Text(
+                    session.thought.takeLast(600),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (session.tools.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    session.tools.takeLast(4).forEach { tool ->
+                        StatusChip(
+                            text = tool.title + if (tool.status.isNotBlank()) " · ${tool.status}" else "",
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingBubble(session: SessionState) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+            tonalElevation = 1.dp,
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 320.dp)) {
+                com.myclaw.app.ui.MarkdownText(session.streamText)
+                Text(
+                    "▍",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+    }
+}
+
+/* ───────────── 输入栏 ───────────── */
+
+@Composable
+private fun InputBar(
+    draft: String,
+    onDraft: (String) -> Unit,
+    attachments: List<FileRefDto>,
+    uploading: Boolean,
+    busy: Boolean,
+    cancelling: Boolean,
+    onAttach: () -> Unit,
+    onVoice: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onSend: () -> Unit,
+    onStop: () -> Unit,
+) {
+    Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 3.dp) {
+        Column(
+            Modifier
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            if (attachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    attachments.forEach { f ->
+                        AssistChip(
+                            onClick = { onRemoveAttachment(f.id) },
+                            label = { Text(f.name, maxLines = 1) },
+                            trailingIcon = { Icon(Icons.Filled.Close, null, modifier = Modifier.size(14.dp)) },
+                        )
+                    }
+                }
+            }
+            if (uploading) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 4.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onAttach, enabled = !uploading) {
+                    Icon(Icons.Filled.AttachFile, contentDescription = "附件", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                TextField(
+                    value = draft,
+                    onValueChange = onDraft,
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("和她说点什么…") },
+                    shape = RoundedCornerShape(22.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                    ),
+                    maxLines = 5,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                )
+                if (draft.isBlank()) {
+                    IconButton(onClick = onVoice) {
+                        Icon(Icons.Filled.Mic, contentDescription = "语音输入", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Spacer(Modifier.width(4.dp))
+                FilledIconButton(
+                    onClick = { if (busy) onStop() else onSend() },
+                    enabled = busy || draft.isNotBlank() || attachments.isNotEmpty(),
+                ) {
+                    if (busy) {
+                        Icon(Icons.Filled.Stop, contentDescription = if (cancelling) "停止中" else "停下")
+                    } else {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ───────────── 看板抽屉 ───────────── */
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardSheet(vm: AppViewModel, onDismiss: () -> Unit) {
+    val dash by vm.dash.collectAsStateWithLifecycle()
+    val shot by vm.dashShot.collectAsStateWithLifecycle()
+    val loading by vm.dashLoading.collectAsStateWithLifecycle()
+    val error by vm.dashError.collectAsStateWithLifecycle()
+    var selectedBot by remember { mutableStateOf<String?>(null) }
+    var sendText by remember { mutableStateOf("") }
+    var showShot by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("看板", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                IconButton(onClick = { vm.refreshDashboard(selectedBot) }) {
+                    Icon(Icons.Filled.Refresh, null)
+                }
+            }
+            error?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            }
+
+            val bots = dash?.bots ?: emptyList()
+            if (bots.isEmpty() && !loading) {
+                Text(
+                    "看板没有数据。确认 live-view 在跑（7077），或这台机器的 /api/dashboard 配置。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            bots.forEach { bot ->
+                DashboardBotCard(
+                    bot = bot,
+                    selected = (selectedBot ?: bots.firstOrNull()?.id) == bot.id,
+                    onClick = {
+                        selectedBot = bot.id
+                        vm.refreshDashboard(bot.id)
+                    },
+                )
+            }
+
+            dash?.current?.let { detail ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("详情 · ${detail.src.ifBlank { "-" }}", style = MaterialTheme.typography.labelMedium)
+                        if (detail.thought.isNotBlank()) {
+                            Text(
+                                detail.thought.take(800),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        detail.tools.take(6).forEach {
+                            Text("· $it", style = MaterialTheme.typography.bodySmall)
+                        }
+                        detail.events.take(8).forEach {
+                            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { vm.refreshShot() }) { Text("截屏看看") }
+                if (shot != null) {
+                    TextButton(onClick = { showShot = true }) { Text("看大图") }
+                }
+            }
+            shot?.let {
+                AsyncImage(
+                    model = it,
+                    contentDescription = "模拟器截屏",
+                    contentScale = ContentScale.FillWidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showShot = true },
+                )
+            }
+
+            HorizontalDivider()
+            Text("给机器人投递一句话", style = MaterialTheme.typography.labelMedium)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = sendText,
+                    onValueChange = { sendText = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("比如：帮我看看微信…") },
+                    maxLines = 3,
+                )
+                Button(
+                    onClick = {
+                        val bot = selectedBot ?: dash?.bots?.firstOrNull()?.id ?: return@Button
+                        vm.dashboardSend(bot, sendText) { ok -> if (ok) sendText = "" }
+                    },
+                    enabled = sendText.isNotBlank(),
+                ) { Text("投递") }
+            }
+            Text(
+                "b / c 实例目前没有网页入口，只能在这里看状态；投递只对跑着的实例有效。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+
+    if (showShot && shot != null) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { showShot = false }) {
+            AsyncImage(
+                model = shot,
+                contentDescription = "截屏大图",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxWidth().clickable { showShot = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun DashboardBotCard(bot: DashBot, selected: Boolean, onClick: () -> Unit) {
+    val color = when {
+        bot.broken -> MaterialTheme.colorScheme.error
+        bot.inFlight -> Color(0xFFFFB74D)
+        bot.alive == true -> Color(0xFF81C784)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) MaterialTheme.colorScheme.surfaceVariant
+            else MaterialTheme.colorScheme.surface
+        ),
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(8.dp).background(color, CircleShape))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("${bot.name.ifBlank { bot.id }} · ${bot.id}", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    when {
+                        bot.inFlight -> "干活中 ${bot.turnSec}s · via ${bot.via}"
+                        bot.alive == true -> "在线 · pid ${bot.pid ?: "?"}"
+                        bot.alive == false -> "进程不在"
+                        else -> bot.preset
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/* ───────────── 小工具 ───────────── */
+
+@Composable
+private fun TextInputDialog(
+    title: String,
+    hint: String,
+    confirm: String,
+    initial: String = "",
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var text by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                placeholder = { Text(hint) },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(text) }, enabled = text.isNotBlank()) { Text(confirm) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
+private fun kotlinx.serialization.json.JsonElement.jsonObjectSafe() =
+    runCatching { this as kotlinx.serialization.json.JsonObject }.getOrNull()
