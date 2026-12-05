@@ -1,6 +1,6 @@
 # PROJECT_ANALYSIS — MyClaw 接入现有 Fairy 系统审查报告
 
-审查日期：2026-12-05　审查范围：`D:\Fairy`（主实例 a=阿尔茜娅）、`D:\Fairy2` / `D:\Fairy3`、`F:\workspace`（工具链与历史工程）
+审查日期：2026-12-05　审查范围：Fairy 主实例（a=阿尔茜娅）及其二、三实例的数据目录，以及工具链与历史工程（下文分别用 `<Fairy 数据目录>`、`<实例数据目录>`、`<工作目录>` 代指）
 审查方式：只读。全部结论附证据（文件 + 行号/函数名）。未修改任何运行中服务。
 
 ---
@@ -17,8 +17,8 @@
 | 实时协议 | WebSocket，无消息 id、无 seq/游标、无心跳，重连只能全量重拉 |
 | 任务 | 网页侧**没有任务表**（工具调用只进内存 + 状态文件尾 8 条）；worker 侧有 `tasks.json` 模型但 2026-11-18 后停更 |
 | 推送 | **全仓无任何 push / notification 代码** |
-| 多实例 | 只有主实例有网页端（`D:\Fairy2\tools`、`D:\Fairy3\tools` 不存在），b/c 目前只能通过微信桥交互 |
-| Android 工具链 | **已就绪**：F 盘 JDK 21 + SDK 36 + Gradle 8.14.3/AGP 8.13.0，`ai-phone` 工程曾成功产出 APK；maven 可达 |
+| 多实例 | 只有主实例有网页端（二、三实例目录下的 `tools/` 不存在），b/c 目前只能通过微信桥交互 |
+| Android 工具链 | **已就绪**：JDK 21 + SDK 36 + Gradle 8.14.3/AGP 8.13.0，`ai-phone` 工程曾成功产出 APK；maven 可达 |
 
 **一句话**：现有系统是「一个口令 + 一条 ACP 会话 + 一堆文件」的极简架构。任务书要求的**消息表、会话表、任务表、设备表、推送、游标同步、主动消息通道全部不存在**，需要新增；但 **Agent 调用链、媒体服务（稳定 id/ETag/缩略图）、微信侧 inject 原子队列模式**可以直接复用。
 
@@ -31,19 +31,19 @@
                          ├─ /chat  → 127.0.0.1:7317  acp-ws（server.mjs，HTTP+WS）
                          └─ 其它   → 127.0.0.1:7077  live-view.mjs（看板，HTTP 轮询）
 
-acp-ws 7317 ──stdio ACP──> acp-cli-adapter.mjs ──> codebuddy.exe（Agent 本体，cwd=D:\Fairy\chat-bot）
+acp-ws 7317 ──stdio ACP──> acp-cli-adapter.mjs ──> codebuddy.exe（Agent 本体，cwd=<Fairy 数据目录>/chat-bot）
 live-view 7077 ──读文件──> bridge 日志 / turns.jsonl / acp-ws-status.json / adb 截图
 微信桥 wechat-acp-bridge ──inject\pending──> Agent（另一条独立回合通道，与网页共用 history/ledger）
 ```
 
-实测运行态（2026-12-05 09:5x）：7317 由 live-view（pid 8996）拉起为 `E:\node\node.exe server.mjs`，**绑定 0.0.0.0**；今天 08:27 自动重启过一次，09:55 有一条成功手机轮（`turn stopReason=end_turn`）。acp-ws 在 12-04 11:47、12-05 08:27 两次被自动重启 —— **任何新增状态都必须落盘，重启不能丢消息**（与任务书 Outbox Pattern 要求一致）。
+实测运行态（2026-12-05 09:5x）：7317 由 live-view 拉起为 `node server.mjs`，**绑定 0.0.0.0**；今天 08:27 自动重启过一次，09:55 有一条成功手机轮（`turn stopReason=end_turn`）。acp-ws 在 12-04 11:47、12-05 08:27 两次被自动重启 —— **任何新增状态都必须落盘，重启不能丢消息**（与任务书 Outbox Pattern 要求一致）。
 
 ---
 
 ## 2. 逐项审查
 
 ### A. 前端技术栈 — 单文件、零依赖
-- `D:\Fairy\tools\acp-ws\public\index.html`（688 行 / 30KB），内联 `<style>` L8-204、`<script>` L247-685，无 `<script src>` / `<link>` / CDN。
+- `acp-ws/public/index.html`（688 行 / 30KB），内联 `<style>` L8-204、`<script>` L247-685，无 `<script src>` / `<link>` / CDN。
 - 状态：模块级散装变量 L260 + `act` 对象 L388（`freshAct()` L391）；持久化只有 `localStorage("fairy-ui")` L274、`sessionStorage("fairy_k")` L250-251。
 - WebSocket `connect()` L573-665，连 `/ws?k=token` L575，断线指数退避重连 L586-587。
 - **不支持 Markdown**（纯 `textContent` L342/L622，只剥 `<deliver-assets>` L262-265）；**无语音输入**；**无会话列表 / 多会话 / 搜索 / 设置页**。
@@ -51,19 +51,19 @@ live-view 7077 ──读文件──> bridge 日志 / turns.jsonl / acp-ws-statu
 - 上传 `fetch("/upload")` L512-521，前端 canvas 压到 1600px JPEG L498-510。
 
 ### B. 后端与部署结构
-- `server.mjs` 772 行，ESM，运行时 `E:\node\node.exe` v24.16.0。`package.json` 只声明 `@rebornix/stdio-to-ws`（代码未使用）；实际唯一第三方依赖是 `node_modules/ws@8.23.0`（L18，未在 package.json 声明）。
+- `server.mjs` 772 行，ESM，运行时 Node.js v24.16.0。`package.json` 只声明 `@rebornix/stdio-to-ws`（代码未使用）；实际唯一第三方依赖是 `node_modules/ws@8.23.0`（L18，未在 package.json 声明）。
 - HTTP：原生 `node:http`（L12、L581），无 express。
 - 存储全是文件：`chat-history.md` L32、`storage\ledger\turns.jsonl` L33、`phone-files` L34、`phone-media.jsonl` L35、`wechat-media.jsonl` L37、`acp-ws-status.json` L39、`media-thumbs` L54、日志 `storage\acp-ws.log` L31。
 - 启动：`start-ws.cmd`（7317）或 `live-view.mjs:572-616 startAcpWs()`。代码默认 `HOST=127.0.0.1`（L24），**实际被 live-view 覆盖为 0.0.0.0**（live-view L598）。
 - 周边脚本：`restart-when-idle.mjs`、`restart-bridge-when-idle.mjs`、`make-thumb.ps1`、`smoke-*.mjs`、`test/`。
 
 ### C. 身份验证
-- 首次启动 `randomBytes(16)` 写 `D:\Fairy\storage\acp-ws-token.txt`（L62-72）。
+- 首次启动 `randomBytes(16)` 写 `<Fairy 数据目录>/storage/acp-ws-token.txt`（L62-72）。
 - 校验 `authed()` L571-574：`?k=` 或 `Authorization: Bearer`。HTTP 统一拦截 L583，WS upgrade 拦截 L691（失败 401 直接断连，**未发 1008**，而前端 L585 按 1008 判定）。
 - 无登录接口、无用户表、无设备概念。看板会把该 token 拼进 `/chat` 链接（live-view L72-75、L917、L991）。
 
 ### D. Agent 调用接口
-- `startAgent` L329-358 spawn `acp-cli-adapter.mjs`（L29）→ 后者 spawn `codebuddy.exe`（`acp-cli-adapter.mjs:31,415`）。今日日志实证参数：`["--acp","--acp-transport","stdio","--model","deepseek-v4.1-flash"]`，cwd=`D:\Fairy\chat-bot`。
+- `startAgent` L329-358 spawn `acp-cli-adapter.mjs`（L29）→ 后者 spawn `codebuddy.exe`（`acp-cli-adapter.mjs:31,415`）。今日日志实证参数：`["--acp","--acp-transport","stdio","--model","deepseek-v4.1-flash"]`，cwd=`<Fairy 数据目录>/chat-bot`。
 - `session/new` L364；`session/prompt` L748；权限请求自动放行 L371-378。
 - prompt = `buildPrelude` L288-301（北京时间 + 禁用 `send_wechat_*` + history 尾 48 行 + ledger pack 4000 字）+ 用户文本 + 附件（≤8MB 图转 base64 `{type:"image",mimeType,data}` L735-738）。
 - 事件映射：`agent_message_chunk`→`{type:"delta",text}` L397；`tool_call(_update)`→`{type:"tool",id,title,status,detail}` L428（detail 取 `rawInput.command|path|file|query|description` 截 140 字 L408-412）；`agent_thought_chunk`→`{type:"thought",text}`（**全量快照**，350ms 限频 L433-451）。
@@ -92,10 +92,10 @@ live-view 7077 ──读文件──> bridge 日志 / turns.jsonl / acp-ws-statu
 ### H. 任务管理机制
 - 网页通道**没有任务概念**：tool 事件只进 `turn.tools`（上限 60 L423）与状态文件尾 8 条（L424/481），进程重启即丢。
 - `acp-ws-status.json` 字段（L82/L88/L479-482）：`busy, startedAt, lastEventAt, turnId, replyChars, updatedAt, thought(尾1200字), tools[{t,id,title,status,detail}](尾8), source:"phone", pid`，1.5s 节流落盘 L96。
-- worker 侧有完整模型但与网页无关联：`D:\Fairy\worker\home\task-ledger.mjs` 头注释 L26-30 → `storage\worker\tasks.json`（状态机 queued/running/blocked/done/failed/cancelled L38-45）+ `events.jsonl`（带 seq）；daemon 轮询 `POLL_MS=2000`（`daemon.mjs:65,2000`）。实测 `tasks.json` 字段 `id,status,lastActivity,elapsedMs,createdAt,updatedAt,budget{deadlineMs,maxRepeat},lastEvent{seq,kind,at},finishedAt,provider,model,result`；**最后更新 2026-11-18（已停更）**。
+- worker 侧有完整模型但与网页无关联：`<Fairy 数据目录>/worker/home/task-ledger.mjs` 头注释 L26-30 → `storage\worker\tasks.json`（状态机 queued/running/blocked/done/failed/cancelled L38-45）+ `events.jsonl`（带 seq）；daemon 轮询 `POLL_MS=2000`（`daemon.mjs:65,2000`）。实测 `tasks.json` 字段 `id,status,lastActivity,elapsedMs,createdAt,updatedAt,budget{deadlineMs,maxRepeat},lastEvent{seq,kind,at},finishedAt,provider,model,result`；**最后更新 2026-11-18（已停更）**。
 
 ### I. 看板 live-view
-- `D:\Fairy\wechat-acp-bridge\live-view.mjs`（1022 行），原生 http + 内联单文件 HTML（`PAGE` L634-850），端口 7077 / 0.0.0.0 L52-53。
+- `<Fairy 数据目录>/wechat-acp-bridge/live-view.mjs`（1022 行），原生 http + 内联单文件 HTML（`PAGE` L634-850），端口 7077 / 0.0.0.0 L52-53。
 - 数据源：三只 bot 的 bridge 日志 L23-48、`ledger\turns.jsonl` 尾 8 条 L309-315、inject pending/processing 计数 L317-325、`acp-ws-status.json` L331-336、`acp-ws.log` 兜底 L345-371、`config.json` 取 preset L162-171、adb screencap L620-631。
 - 刷新：tick 2s L847、截图 5s L820，**无 WS**；日志按 offset 增量读 L267-306。
 - 面板 L699-747：状态胶囊、bot 页签、模拟器屏幕、发消息框、最近动作、思考、工具调用、微信对话。
@@ -136,16 +136,16 @@ live-view 7077 ──读文件──> bridge 日志 / turns.jsonl / acp-ws-statu
 7. **双通道写同一份 history**：网页与微信桥都 appendHistory / ledger，且 prompt 明令禁用 `send_wechat_*`（L291）—— 统一消息服务要处理写入竞争与「同一条回复两处落账」。
 8. **无心跳**：隧道 / NAT 下易半开连接，App 侧必须自带 ping 与重连。
 9. **端口实际 0.0.0.0**（代码默认 127.0.0.1），且由 live-view 反复拉起 —— 新服务若独立进程，需考虑被 live-view 覆盖或抢端口。
-10. **b/c 实例无网页端**：`D:\Fairy2\tools`、`D:\Fairy3\tools` 不存在，多 Agent 需要先给它们各起一个 acp-ws（或让 App 走主实例 + 微信桥数据）。
+10. **b/c 实例无网页端**：二、三实例目录下的 `tools/` 不存在，多 Agent 需要先给它们各起一个 acp-ws（或让 App 走主实例 + 微信桥数据）。
 
 ---
 
 ## 4. Android 侧可行性（本机已具备）
 
-- 工具链：`F:\workspace\.android-toolchain`（1.3G）—— Temurin JDK **21.0.12.1**、SDK `platforms/android-36`、`build-tools/35.0.0 + 36.0.0`、`cmdline-tools/latest`、Gradle wrapper 缓存；`F:\workspace\.gradle-home` 有依赖缓存。
-- 参考工程：`F:\workspace\ai-phone\android`（Capacitor 混合应用，**AGP 8.13.0 / Gradle 8.14.3 / compileSdk 36 / minSdk 24**，已产出 `app/build/outputs/apk/debug/app-debug.apk`）——版本组合已被验证可用；本项目按任务书要求写**原生 Kotlin + Compose**，不复用其 WebView 壳。
+- 工具链：`<工作目录>/.android-toolchain`（1.3G）—— Temurin JDK **21.0.12.1**、SDK `platforms/android-36`、`build-tools/35.0.0 + 36.0.0`、`cmdline-tools/latest`、Gradle wrapper 缓存；`<工作目录>/.gradle-home` 有依赖缓存。
+- 参考工程：`<工作目录>/ai-phone/android`（Capacitor 混合应用，**AGP 8.13.0 / Gradle 8.14.3 / compileSdk 36 / minSdk 24**，已产出 `app/build/outputs/apk/debug/app-debug.apk`）——版本组合已被验证可用；本项目按任务书要求写**原生 Kotlin + Compose**，不复用其 WebView 壳。
 - 网络：`dl.google.com` 200（0.31s）、`repo1.maven.org` 200（0.69s）、`services.gradle.org` 307 → Compose / Kotlin 依赖可拉。
-- 磁盘：C 8.4G / D 61G / F 191G 可用 —— 工具链与工程都放 F 盘，不落 C 盘。
+- 磁盘：工具链与工程都不放系统盘，给构建和依赖缓存预留足够空间。
 
 ---
 
@@ -172,7 +172,7 @@ acp-ws 7317（现有进程内新增模块，不重写）
 看板：App 直接调 live-view 7077 的 /api/state、/api/send、/api/shot（无需新后端）
 ```
 
-存储选型建议：**Node 24 内置 `node:sqlite`**（已实测可用，零依赖、无需原生编译），库文件 `D:\Fairy\storage\myclaw.db`；`chat-history.md` / `turns.jsonl` 继续照旧生成，保证她的大脑与微信桥不受影响。
+存储选型建议：**Node 24 内置 `node:sqlite`**（已实测可用，零依赖、无需原生编译），库文件 `<Fairy 数据目录>/storage/myclaw.db`；`chat-history.md` / `turns.jsonl` 继续照旧生成，保证她的大脑与微信桥不受影响。
 
 ---
 
@@ -180,7 +180,7 @@ acp-ws 7317（现有进程内新增模块，不重写）
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| Android 工具链 | ✅ 已具备 | F 盘 JDK21 + SDK36 + AGP 8.13 |
+| Android 工具链 | ✅ 已具备 | JDK 21 + SDK 36 + AGP 8.13 |
 | 依赖网络 | ✅ 可达 | google maven / maven central 200 |
 | 推送通道账号 | ❌ 缺 | 厂商开放平台或个推账号需**用户本人注册**（实名 + 应用签名 + 包名） |
 | 真实设备 | ⚠️ 待确认 | 推送必须真机实测；需确认手机品牌以决定第一版接哪条通道 |
