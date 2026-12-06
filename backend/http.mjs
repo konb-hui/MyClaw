@@ -391,6 +391,12 @@ export function createHttpRoutes(svc, ctx) {
                     return send(res, 200, state), true;
                 } catch (e) { return fail(res, 400, e.message), true; }
             }
+            if (m === "POST" && p === "/api/brain/apply") {
+                // 手动让 adapter 立刻按当前选择重启（空闲时），忙时会在这一轮结束后执行
+                const state = svc.brain.applyNow();
+                store.audit(db, { deviceId: device.id, action: "brain_apply", detail: `${state.active.type} ${state.active.cli_id || state.active.provider_id || ""}` });
+                return send(res, 200, state), true;
+            }
             if (m === "POST" && p === "/api/brain/clis") {
                 let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                 try {

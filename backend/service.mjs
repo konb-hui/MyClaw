@@ -20,7 +20,9 @@ export function createService(ctx) {
     const auth = createAuth(db, { sharedToken, log });
     const brain = createBrain(db, {
         log,
-        // CLI 切换后由 live server 在空闲时重启 adapter；没有这个回调（纯模块测试）就只持久化
+        // live server 暴露当前 adapter 的真实 spawn env；没有（纯模块测试）时状态退回静态判断
+        adapterInfo: () => ctx.adapterInfo?.(),
+        // CLI 切换后由 live server 在空闲时重启 adapter；没有这个回调就只持久化
         onSwitch: () => ctx.onBrainSwitch?.(),
     });
 

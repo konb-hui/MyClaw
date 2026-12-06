@@ -33,11 +33,13 @@ Android 客户端不需要这些变量：服务器地址在 App 登录页填写�
    node backend/patch-server.mjs --apply
    ```
 
-5. 大脑切换补丁（让设置里换 CLI / 模型能真正重启 adapter；可重复执行，已打过会跳过）：
+5. 大脑切换补丁（让设置里换 CLI / 模型能真正重启 adapter，并回报适配器真实状态；可重复执行，已打过会跳过）：
 
    ```bash
    node backend/patch-brain-cli.mjs
    node backend/patch-brain-cli.mjs --apply
+   node backend/patch-brain-status.mjs
+   node backend/patch-brain-status.mjs --apply
    ```
 
 6. 重启 acp-ws，确认 `GET /api/health` 正常。

@@ -481,6 +481,7 @@ App 的「设置 → 大脑」就是这一组接口。数据存在同一个 sqli
 |---|---|
 | `GET /api/brain` | 当前选择、内置 CLI、CLI 档案、API 供应商（Key 只回尾号）、`apply.hint` |
 | `POST /api/brain/active` | 切换通道。`{ "type":"cli", "cli_id":"…", "model":"…" }` 或 `{ "type":"api", "provider_id":"…", "api_model":"…" }` |
+| `POST /api/brain/apply` | 手动让适配器立刻按当前选择重启（空闲时立即；忙时这轮结束后），返回最新状态 |
 | `POST /api/brain/clis` | 新增/修改 CLI 档案。`{ id?, name, command, args, model }`，`args` 可用空格分隔的字符串 |
 | `DELETE /api/brain/clis/{id}` | 删除 CLI 档案（内置的 `runtime` 不可删） |
 | `POST /api/brain/providers` | 新增/修改 API 供应商。`{ id?, name, base_url, api_key?, model? }`；`api_key` 留空表示沿用旧 Key |
@@ -491,5 +492,6 @@ App 的「设置 → 大脑」就是这一组接口。数据存在同一个 sqli
 
 - **API 通道即时生效**：`sendUserMessage` 发现当前是 API，就在 MyClaw 进程内直接 POST `/chat/completions`（`stream:true`），不再经过 live server 的 ACP 会话。思考字段 `delta.reasoning_content` 会转发成 WS 的 thought。
 - **CLI 通道换进程**：CLI 只决定「adapter 怎么起」（`ADAPTER_CLI` / `ADAPTER_ARGS`）。运行过 `backend/patch-brain-cli.mjs --apply` 的 server 会在切换后、adapter 空闲时自动重启一次；没打这个补丁时，档案只保存不生效，需要手动重启后端。
+- **状态可信**：打过 `backend/patch-brain-status.mjs --apply` 后，`runtime.adapter_running / adapter_cli / adapter_model` 是适配器真实状态；`apply.pending=true` 表示适配器还没启动（下次对话自动用新配置），`apply.needs_restart=true` 表示旧进程还在跑新配置、空闲时会自动重启。
 - **Key 不回明文**：接口只回 `has_key` 与 `key_hint`（如 `sk-…abcd`）；`api_key` 只在写入时出现。
 - **内置 CLI**：`runtime` 代表当前进程实际使用的 CLI/模型，不能编辑或删除，但可以把它作为一个可选档案直接切换。

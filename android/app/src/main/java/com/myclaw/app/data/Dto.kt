@@ -224,12 +224,17 @@ data class BrainRuntime(
     @SerialName("cli_name") val cliName: String = "",
     val command: String = "",
     val model: String = "",
+    @SerialName("adapter_running") val adapterRunning: Boolean? = null,
+    @SerialName("adapter_cli") val adapterCli: String? = null,
+    @SerialName("adapter_model") val adapterModel: String? = null,
 )
 
 @Serializable
 data class BrainApply(
     @SerialName("needs_restart") val needsRestart: Boolean = false,
+    val pending: Boolean = false,
     val hint: String = "",
+    @SerialName("can_apply") val canApply: Boolean = false,
 )
 
 @Serializable

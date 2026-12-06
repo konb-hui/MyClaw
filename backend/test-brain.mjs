@@ -57,6 +57,24 @@ st = brain.setActive({ type: "cli", cliId: "runtime", model: "runtime-other" });
 ok("运行时换模型才覆盖 env", brain.cliEnv().ADAPTER_ARGS.includes("runtime-other"));
 brain.setActive({ type: "cli", cliId: "runtime" });
 
+console.log("== adapter 真实状态 ==");
+let live = { running: false, env: {} };
+let applies = 0;
+const brain2 = createBrain(db, { log: () => {}, adapterInfo: () => live, onSwitch: () => { applies++; } });
+let st2 = brain2.setActive({ type: "cli", cliId: cli.id, model: "foo" });
+ok("未启动时提示下次对话生效", st2.apply.pending === true && st2.apply.needs_restart === false);
+ok("未启动时也能看到 adapter 状态", st2.runtime.adapter_running === false);
+live = { running: true, env: {} };
+st2 = brain2.state();
+ok("跑着旧配置时提示待重启", st2.apply.needs_restart === true);
+live = { running: true, env: brain2.cliEnv() };
+st2 = brain2.state();
+ok("env 一致时显示已生效", st2.apply.needs_restart === false && /已生效/.test(st2.apply.hint));
+ok("runtime 回报真实 CLI/模型", st2.runtime.adapter_cli === "other" && st2.runtime.adapter_model === "foo");
+brain2.applyNow();
+ok("重启适配器会通知 live server", applies === 2);
+brain2.setActive({ type: "cli", cliId: "runtime" });
+
 ok("选不存在的供应商会报错", (() => { try { brain.setActive({ type: "api", providerId: "nope" }); return false; } catch { return true; } })());
 
 console.log("== 假 OpenAI 服务 ==");

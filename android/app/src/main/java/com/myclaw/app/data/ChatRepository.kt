@@ -614,6 +614,13 @@ class ChatRepository(private val c: AppContainer) {
 
     /* ───────────── WebSocket ───────────── */
 
+    /** 手动重连：断流后刷新按钮用，先掐掉旧连接再从头连。 */
+    fun reconnectRealtime() {
+        if (!_loggedIn.value) return
+        c.ws.close()
+        startRealtime()
+    }
+
     fun startRealtime() {
         realtimeJob?.cancel()
         realtimeJob = scope.launch {
@@ -946,6 +953,7 @@ class ChatRepository(private val c: AppContainer) {
 
     suspend fun loadBrain(): BrainState = c.api().brain()
     suspend fun setBrainActive(body: BrainActiveRequest): BrainState = c.api().setBrainActive(body)
+    suspend fun applyBrain(): BrainState = c.api().applyBrain()
     suspend fun saveBrainCli(body: CliSaveRequest): BrainState = c.api().saveBrainCli(body)
     suspend fun deleteBrainCli(id: String): BrainState = c.api().deleteBrainCli(id)
     suspend fun saveBrainProvider(body: ProviderSaveRequest): BrainState = c.api().saveBrainProvider(body)

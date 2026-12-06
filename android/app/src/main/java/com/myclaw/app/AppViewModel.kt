@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -328,6 +329,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 runCatching { repo.syncAll() }
                 runCatching { repo.refreshTasks() }
+                // 「离线（点刷新重连）」靠这里真的把 WebSocket 掐掉重来
+                runCatching { repo.reconnectRealtime() }
             } finally {
                 _refreshing.value = false
             }
@@ -455,12 +458,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 _brain.value = _brain.value.copy(saving = false, state = block())
+                // 切换 CLI 后服务端可能在空闲时自动重启适配器：稍后再拉两次真实状态
+                scheduleBrainVerify()
             } catch (e: Exception) {
                 val msg = e.message ?: "保存失败"
                 _brain.value = _brain.value.copy(saving = false, error = msg)
                 repo.toast(msg)
             }
         }
+    }
+
+    private fun scheduleBrainVerify() {
+        viewModelScope.launch {
+            for (wait in listOf(2000L, 5000L)) {
+                delay(wait)
+                if (_brain.value.saving) continue
+                runCatching { repo.loadBrain() }.onSuccess { st ->
+                    if (!_brain.value.saving) _brain.value = _brain.value.copy(state = st)
+                }
+            }
+        }
+    }
+
+    /** 让适配器立刻按当前选择重启（空闲时即时；忙时这轮结束后）。 */
+    fun applyBrainNow() {
+        brainMutation { repo.applyBrain() }
     }
 
     fun selectBrainType(type: String) {

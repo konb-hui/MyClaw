@@ -82,6 +82,9 @@ interface Api {
     @POST("api/brain/active")
     suspend fun setBrainActive(@Body body: BrainActiveRequest): BrainState
 
+    @POST("api/brain/apply")
+    suspend fun applyBrain(): BrainState
+
     @POST("api/brain/clis")
     suspend fun saveBrainCli(@Body body: CliSaveRequest): BrainState
 

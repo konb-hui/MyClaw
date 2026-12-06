@@ -1,6 +1,6 @@
 # MyClaw Android 构建说明
 
-当前版本：versionCode 10 / versionName 0.1.9。
+当前版本：versionCode 11 / versionName 0.1.10。
 
 - 包名 `com.myclaw.app`
 - minSdk 29（Android 10）、targetSdk / compileSdk 36

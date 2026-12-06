@@ -260,13 +260,20 @@ fun SettingsScreen(vm: AppViewModel) {
 }
 
 @Composable
-private fun SettingsCard(title: String, content: @Composable () -> Unit) {
+private fun SettingsCard(
+    title: String,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                trailing?.invoke()
+            }
             content()
         }
     }
@@ -321,7 +328,21 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
     var modelProvider by remember { mutableStateOf<ApiProvider?>(null) }
     var removeProvider by remember { mutableStateOf<ApiProvider?>(null) }
 
-    SettingsCard(title = "她的大脑") {
+    SettingsCard(
+        title = "她的大脑",
+        trailing = {
+            if (ui.loading) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+                IconButton(onClick = { vm.loadBrain(true) }, enabled = !ui.saving) {
+                    Icon(
+                        Icons.Filled.Refresh, contentDescription = "刷新大脑状态",
+                        tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        },
+    ) {
         when {
             ui.loading && st == null -> Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -350,11 +371,34 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
                     "${c?.name ?: st.runtime.cliName} · ${active.model ?: st.runtime.model}"
                 }
                 InfoRow("当前", current)
-                Text(
-                    st.apply.hint,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (st.apply.needsRestart) Color(0xFFFFB74D) else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                st.runtime.adapterRunning?.let { running ->
+                    InfoRow(
+                        "适配器",
+                        if (running) {
+                            "运行中 · ${st.runtime.adapterCli ?: "?"} · ${st.runtime.adapterModel ?: "?"}"
+                        } else {
+                            "未启动（下次对话自动拉起）"
+                        },
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        st.apply.hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when {
+                            st.apply.needsRestart -> Color(0xFFFFB74D)
+                            st.apply.pending -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (st.apply.needsRestart && st.apply.canApply) {
+                        TextButton(
+                            onClick = { vm.applyBrainNow() },
+                            enabled = !ui.saving && !ui.loading,
+                        ) { Text(if (ui.saving) "重启中…" else "重启适配器", style = MaterialTheme.typography.labelSmall) }
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = active.type == "cli",
@@ -376,9 +420,16 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
                     CliRow(
                         cli = cli,
                         selected = active.type == "cli" && active.cliId == cli.id,
+                        displayModel = if (active.type == "cli" && active.cliId == cli.id) active.model else null,
                         saving = ui.saving,
                         onSelect = { vm.selectBrainCli(cli) },
-                        onModel = { modelCli = cli },
+                        onModel = {
+                            modelCli = if (cli.builtin && active.type == "cli" && active.cliId == cli.id) {
+                                cli.copy(model = active.model ?: cli.model)
+                            } else {
+                                cli
+                            }
+                        },
                         onEdit = { editCli = cli },
                         onDelete = { removeCli = cli },
                     )
@@ -497,6 +548,7 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
 private fun CliRow(
     cli: CliProfile,
     selected: Boolean,
+    displayModel: String? = null,
     saving: Boolean,
     onSelect: () -> Unit,
     onModel: () -> Unit,
@@ -525,10 +577,11 @@ private fun CliRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            val shownModel = displayModel ?: cli.model
             Text(
-                "模型：${cli.model.ifBlank { "未设置" }}",
+                "模型：${shownModel.ifBlank { "未设置" }}",
                 style = MaterialTheme.typography.labelSmall,
-                color = if (cli.model.isBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (shownModel.isBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         TextButton(onClick = onModel, enabled = !saving) { Text("模型", style = MaterialTheme.typography.labelSmall) }

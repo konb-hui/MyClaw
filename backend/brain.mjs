@@ -61,7 +61,7 @@ const maskKey = (key) => {
     return `${k.slice(0, 3)}…${k.slice(-4)}`;
 };
 
-export function createBrain(db, { log = () => {}, onSwitch = () => {} } = {}) {
+export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterInfo = null } = {}) {
     const read = (key, fallback) => store.getSetting(db, key, fallback);
     const write = (key, value) => store.setSetting(db, key, value);
 
@@ -105,12 +105,68 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {} } = {}) {
         return (a.model || runtime.model) !== runtime.model;
     }
 
+    /** spawn 参数里选的模型（--model / -m），没有就沿用进程默认。 */
+    function modelInArgs(raw) {
+        let args = [];
+        try { args = JSON.parse(raw || "[]"); } catch { return ""; }
+        for (let i = 0; i < args.length - 1; i++) {
+            if (/^(-m|--model)$/i.test(String(args[i]))) return String(args[i + 1]);
+        }
+        return "";
+    }
+
+    /** live server 现在真在跑的 adapter（没启动 / 没配回调时为 null）。 */
+    function adapterSnapshot() {
+        if (typeof adapterInfo !== "function") return null;
+        let info;
+        try { info = adapterInfo() || {}; } catch { return null; }
+        const env = info.env && typeof info.env === "object" ? info.env : {};
+        const runtime = runtimeCli();
+        return {
+            running: !!info.running,
+            env,
+            cli: env.ADAPTER_CLI
+                ? path.basename(String(env.ADAPTER_CLI)).replace(/\.(exe|cmd|bat)$/i, "")
+                : runtime.name,
+            model: env.ADAPTER_SAFE_MODEL || modelInArgs(env.ADAPTER_ARGS) || runtime.model,
+        };
+    }
+
+    /** 只比较会改变启动方式的键，避免 process.env 噪音。 */
+    const envKey = (env) => JSON.stringify(
+        ["ADAPTER_CLI", "ADAPTER_ARGS", "ADAPTER_SAFE_MODEL"]
+            .filter((k) => env?.[k] != null && env[k] !== "")
+            .sort()
+            .map((k) => [k, String(env[k])]),
+    );
+
     function state() {
         const runtime = runtimeCli();
         const a = active();
         const providers = providerList();
         const clis = cliList();
         const apiProvider = a.type === "api" ? providers.find((p) => p.id === a.providerId) : null;
+        const snap = adapterSnapshot();
+        const want = cliEnv();
+        let needs = false;
+        let pending = false;
+        let hint;
+        if (a.type === "api") {
+            hint = apiProvider ? "API 通道即时生效" : "请选择一个可用的 API";
+        } else if (snap) {
+            if (!snap.running) {
+                pending = true;
+                hint = "适配器未启动，下次对话会自动使用新配置";
+            } else if (envKey(snap.env) === envKey(want)) {
+                hint = `已生效：${snap.cli} · ${snap.model}`;
+            } else {
+                needs = true;
+                hint = "已切换，适配器空闲时自动重启；也可点「重启适配器」立即应用";
+            }
+        } else {
+            needs = needsRestart(a);
+            hint = needs ? "CLI 已切换，适配器空闲时自动重启生效" : "正在使用当前进程里的 CLI";
+        }
         return {
             active: {
                 type: a.type,
@@ -124,17 +180,17 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {} } = {}) {
                 cli_name: runtime.name,
                 command: runtime.command,
                 model: runtime.model,
+                adapter_running: snap ? snap.running : null,
+                adapter_cli: snap && snap.running ? snap.cli : null,
+                adapter_model: snap && snap.running ? snap.model : null,
             },
             clis,
             providers: providers.map(pubProvider),
             apply: {
-                needs_restart: needsRestart(a),
-                // 给前端一句人话；API 通道即时生效，CLI 通道由 live server 空闲时自动换 adapter
-                hint: needsRestart(a)
-                    ? "CLI 已切换，适配器空闲时自动重启生效"
-                    : a.type === "api"
-                        ? (apiProvider ? "API 通道即时生效" : "请选择一个可用的 API")
-                        : "正在使用当前进程里的 CLI",
+                needs_restart: needs,
+                pending,
+                hint,
+                can_apply: !!snap,
             },
         };
     }
@@ -311,9 +367,15 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {} } = {}) {
         return { ...state(), models };
     }
 
+    /** 手动「重启适配器」：adapter 空闲时立刻换进程；忙时交给回调自己等。 */
+    function applyNow() {
+        try { onSwitch(state()); } catch (e) { log(`[myclaw] 应用切换失败：${e.message}`); }
+        return state();
+    }
+
     return {
         state, setActive, upsertCli, removeCli, upsertProvider, removeProvider,
-        refreshModels, runtimeForTurn, cliEnv,
+        refreshModels, runtimeForTurn, cliEnv, applyNow,
     };
 }
 
