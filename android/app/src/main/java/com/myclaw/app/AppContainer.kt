@@ -2,6 +2,7 @@ package com.myclaw.app
 
 import android.content.Context
 import com.myclaw.app.data.Api
+import com.myclaw.app.data.ChatRepository
 import com.myclaw.app.data.LocalStore
 import com.myclaw.app.data.SettingsStore
 import com.myclaw.app.data.TokenAuthenticator
@@ -98,4 +99,10 @@ class AppContainer(context: Context) {
     }
 
     val ws = WsClient(http, json)
+
+    /**
+     * 全局唯一仓库：界面和后台服务共用同一条 WebSocket。
+     * 放在容器里而不是 ViewModel 里，进程被系统拉起时前台服务也能自己把连接接上。
+     */
+    val repo: ChatRepository by lazy { ChatRepository(this) }
 }

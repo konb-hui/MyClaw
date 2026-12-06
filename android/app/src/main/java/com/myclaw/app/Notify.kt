@@ -1,6 +1,7 @@
 package com.myclaw.app
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -9,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -22,6 +24,11 @@ import java.util.concurrent.atomic.AtomicInteger
 object Notify {
     private const val CH_AGENT = "agent"
     private const val CH_TASK = "task"
+    private const val CH_SERVICE = "service"
+
+    /** 前台服务常驻通知的固定 id：只更新，不叠加。 */
+    const val SERVICE_ID = 9000
+
     private val ids = AtomicInteger(1000)
 
     fun ensureChannels(ctx: Context) {
@@ -37,6 +44,79 @@ object Notify {
                 description = "任务完成或出错"
             }
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_SERVICE, "后台常驻", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "保持与服务器的实时连接，以便她在后台也能提醒你"
+                setShowBadge(false)
+            }
+        )
+    }
+
+    /** 常驻通知：低优先级、无声、不可滑掉；它的存在让进程不被系统冻结。 */
+    fun serviceNotification(ctx: Context): Notification {
+        val open = PendingIntent.getActivity(
+            ctx,
+            0,
+            Intent(ctx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(ctx, CH_SERVICE)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle("MyClaw 正在守着")
+            .setContentText("她的消息和任务进展会实时提醒你")
+            .setOngoing(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(open)
+            .build()
+    }
+
+    /** 通知权限是否可用（系统总开关 + Android 13 运行时权限）。 */
+    fun canNotify(ctx: Context): Boolean = allowed(ctx)
+
+    /** 从设置里发一条测试通知；返回 false 时调用方负责提示去开权限。 */
+    fun test(ctx: Context): Boolean {
+        ensureChannels(ctx)
+        if (!allowed(ctx)) return false
+        post(
+            ctx = ctx,
+            channel = CH_AGENT,
+            title = "测试通知",
+            text = "看到这条，说明她在后台也能叫醒你了。",
+            target = PendingIntent.getActivity(
+                ctx,
+                ids.incrementAndGet(),
+                Intent(ctx, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ),
+            highPriority = true,
+        )
+        return true
+    }
+
+    /** 打开本 App 的通知设置（渠道开关、免打扰都在里面）。 */
+    fun openNotificationSettings(ctx: Context) {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:${ctx.packageName}"))
+        }
+        runCatching { ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
+    /** 打开系统里的 App 详情页：小米/澎湃在这里关省电限制、开自启动。 */
+    fun openBatterySettings(ctx: Context) {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+            .setData(Uri.parse("package:${ctx.packageName}"))
+        runCatching { ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
     fun agentMessage(ctx: Context, conversationId: String, conversationTitle: String, message: String) {

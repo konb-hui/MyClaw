@@ -51,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,6 +60,8 @@ import com.myclaw.app.AppViewModel
 import com.myclaw.app.BrainUi
 import com.myclaw.app.BuildConfig
 import com.myclaw.app.DashBot
+import com.myclaw.app.Notify
+import com.myclaw.app.RealtimeService
 import com.myclaw.app.data.ApiProvider
 import com.myclaw.app.data.BrainState
 import com.myclaw.app.data.CliProfile
@@ -141,9 +144,35 @@ fun SettingsScreen(vm: AppViewModel) {
             /* 通知 */
             item {
                 SettingsCard(title = "通知") {
+                    val ctx = LocalContext.current
+                    var canNotify by remember { mutableStateOf(Notify.canNotify(ctx)) }
+                    var serviceOn by remember { mutableStateOf(RealtimeService.running) }
+                    LaunchedEffect(Unit) {
+                        canNotify = Notify.canNotify(ctx)
+                        serviceOn = RealtimeService.running
+                    }
+                    InfoRow("后台常驻", if (serviceOn) "运行中 · 实时连接保活" else "未运行（登录后自动开启）")
+                    InfoRow(
+                        "通知权限",
+                        if (canNotify) "已允许" else "已关闭",
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            vm.testNotification()
+                            canNotify = Notify.canNotify(ctx)
+                        }) { Text("测试通知") }
+                        OutlinedButton(onClick = { Notify.openNotificationSettings(ctx) }) { Text("通知设置") }
+                        OutlinedButton(onClick = { Notify.openBatterySettings(ctx) }) { Text("省电设置") }
+                    }
+                    Text(
+                        "小米 / 澎湃：系统设置里把本应用设为「自启动」、省电策略选「无限制」，后台才不会被杀。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    HorizontalDivider()
                     SwitchRow(
                         title = "推送总开关",
-                        subtitle = "小米推送在 Phase 2 接入；关掉后不会收到离线通知",
+                        subtitle = "关掉后不会收到后台提醒；离线推送要等 Phase 2 接厂商通道",
                         checked = settings.pushEnabled,
                         onChange = vm::setPush,
                     )

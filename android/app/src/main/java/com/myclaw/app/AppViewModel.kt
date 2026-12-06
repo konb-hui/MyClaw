@@ -11,7 +11,6 @@ import com.myclaw.app.data.AppSettings
 import com.myclaw.app.data.ApiProvider
 import com.myclaw.app.data.BrainActiveRequest
 import com.myclaw.app.data.BrainState
-import com.myclaw.app.data.ChatRepository
 import com.myclaw.app.data.CliProfile
 import com.myclaw.app.data.CliSaveRequest
 import com.myclaw.app.data.FileRefDto
@@ -90,7 +89,7 @@ data class DashInfo(
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val container = (app as MyClawApp).container
-    val repo = ChatRepository(container)
+    val repo = container.repo
 
     /* ───────────── 基础状态 ───────────── */
 
@@ -646,6 +645,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setNotifyTaskError(enabled: Boolean) {
         viewModelScope.launch { container.settings.setNotifyTaskError(enabled) }
+    }
+
+    /** 设置页「测试通知」：权限关了就直接说清楚，别让人以为功能坏了。 */
+    fun testNotification() {
+        val ok = Notify.test(getApplication())
+        if (!ok) repo.toast("通知被系统关掉了：点「通知设置」打开权限，小米还要允许自启动")
     }
 
     val deviceInfo: String

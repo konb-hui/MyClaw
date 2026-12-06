@@ -46,6 +46,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.myclaw.app.AppViewModel
+import com.myclaw.app.MyClawApp
+import com.myclaw.app.RealtimeService
 import com.myclaw.app.ui.chat.ChatScreen
 import com.myclaw.app.ui.login.LoginScreen
 import com.myclaw.app.ui.messages.MessagesScreen
@@ -74,6 +76,12 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleDeepLink(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 从后台/通知回来：先补齐离线期间积压的消息与任务，再保证实时连接是通的
+        (application as? MyClawApp)?.container?.repo?.catchUp()
     }
 
     private fun handleDeepLink(intent: Intent?) {
@@ -124,6 +132,10 @@ private fun Root(vm: AppViewModel = viewModel()) {
         ) {
             permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+    // 登录后开前台服务保活，退出登录就停掉，避免空跑一条常驻通知
+    LaunchedEffect(loggedIn) {
+        if (loggedIn) RealtimeService.start(ctx) else RealtimeService.stop(ctx)
     }
 
     Box(Modifier.fillMaxSize()) {

@@ -92,6 +92,10 @@ class ChatRepository(private val c: AppContainer) {
 
     private var realtimeJob: Job? = null
 
+    /** 已在后台提醒过的服务端消息 id：WS 实时帧和补同步可能碰到同一条，别响两次。 */
+    private val notifiedIds: MutableSet<String> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap())
+
     /** 等服务端 prompt.accepted / message.status 的确认；超时后必须靠 client_msg_id 查或重试。 */
     private sealed interface SendAck {
         data class Accepted(val message: MessageDto?) : SendAck
@@ -264,6 +268,8 @@ class ChatRepository(private val c: AppContainer) {
                 if (p.messages.isNotEmpty()) {
                     // 整页批量写库（单事务）；写库抛错时游标不前进，下次会重拉这一段。
                     applyServerPage(p.messages)
+                    // 进程被冻结/杀掉期间收不到 WS 帧，这里按游标补一次提醒
+                    notifyCatchUp(p.messages, after)
                     val last = p.messages.last().seq
                     c.settings.setLastSyncedSeq(last)
                     after = last
@@ -302,7 +308,14 @@ class ChatRepository(private val c: AppContainer) {
 
     suspend fun refreshTasks() {
         val res = c.api().tasks()
-        taskDao.upsertAll(res.tasks.map { it.toEntity() })
+        val now = System.currentTimeMillis()
+        res.tasks.forEach { dto ->
+            val prev = runCatching { taskDao.get(dto.id)?.status }.getOrNull()
+            taskDao.upsert(dto.toEntity())
+            // 只补发最近半小时内结束的，避免首次同步把旧任务全弹一遍
+            val finishedAt = dto.finishedAt ?: dto.updatedAt ?: 0L
+            if (finishedAt > 0 && now - finishedAt <= 30 * 60_000) maybeNotifyTask(dto, prev)
+        }
     }
 
     /** 拉任务详情 + 工具事件，供详情弹窗使用。 */
@@ -621,6 +634,22 @@ class ChatRepository(private val c: AppContainer) {
         startRealtime()
     }
 
+    /** 后台服务/界面恢复用：连接死了才重连，活着就不动。 */
+    fun ensureRealtime() {
+        if (!_loggedIn.value) return
+        if (realtimeJob?.isActive != true) startRealtime()
+    }
+
+    /** 回到前台或进程刚被拉起：先补齐离线期间积压的消息与任务，再看连接。 */
+    fun catchUp() {
+        if (!_loggedIn.value) return
+        scope.launch {
+            runCatching { syncAll() }
+            runCatching { refreshTasks() }
+            ensureRealtime()
+        }
+    }
+
     fun startRealtime() {
         realtimeJob?.cancel()
         realtimeJob = scope.launch {
@@ -827,13 +856,43 @@ class ChatRepository(private val c: AppContainer) {
         if (app.foreground) return
         val s = runCatching { settings.first() }.getOrNull() ?: return
         if (!s.pushEnabled || !s.notifyAgent || s.dndEnabled) return
+        if (!claimNotify(dto.id)) return
         val convTitle = convDao.get(dto.conversationId)?.title ?: ""
-        val text = when (dto.messageType) {
-            "image" -> "[图片]"
-            "file" -> "[文件]"
-            else -> dto.content
+        Notify.agentMessage(c.appContext, dto.conversationId, convTitle, snippetOf(dto))
+    }
+
+    /**
+     * 进程被系统冻结/杀掉后，WS 帧收不到；重新同步到新消息时补一次后台提醒。
+     * 只处理游标之后 30 分钟内、她的消息，每个会话合并成一条，重启不会把历史全弹一遍。
+     */
+    private suspend fun notifyCatchUp(msgs: List<MessageDto>, afterSeq: Long) {
+        if (afterSeq <= 0) return
+        val app = c.appContext as? MyClawApp ?: return
+        if (app.foreground) return
+        val s = runCatching { settings.first() }.getOrNull() ?: return
+        if (!s.pushEnabled || !s.notifyAgent || s.dndEnabled) return
+        val now = System.currentTimeMillis()
+        val fresh = msgs.filter {
+            it.sender != "user" && it.seq > afterSeq && it.createdAt > 0 && now - it.createdAt <= 30 * 60_000
         }
-        Notify.agentMessage(c.appContext, dto.conversationId, convTitle, text)
+        fresh.groupBy { it.conversationId }.forEach { (convId, list) ->
+            val last = list.maxByOrNull { it.seq } ?: return@forEach
+            if (!claimNotify(last.id)) return@forEach
+            val convTitle = convDao.get(convId)?.title ?: ""
+            val text = if (list.size > 1) "${snippetOf(last)}（共 ${list.size} 条）" else snippetOf(last)
+            Notify.agentMessage(c.appContext, convId, convTitle, text)
+        }
+    }
+
+    private fun claimNotify(serverId: String): Boolean {
+        if (notifiedIds.size > 800) notifiedIds.clear()
+        return notifiedIds.add(serverId)
+    }
+
+    private fun snippetOf(dto: MessageDto): String = when (dto.messageType) {
+        "image" -> "[图片]"
+        "file" -> "[文件]"
+        else -> dto.content
     }
 
     /** 任务刚进入 done/failed 时提醒一次，避免同一状态反复刷通知。 */
