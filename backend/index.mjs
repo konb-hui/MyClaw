@@ -10,9 +10,18 @@
 import { createService } from "./service.mjs";
 import { createHttpRoutes } from "./http.mjs";
 import { createWs2 } from "./ws2.mjs";
+import { createAgentApi } from "./agentapi.mjs";
+import { readCliPresets } from "./presets.mjs";
 
 export function createMyClaw(ctx) {
+    ctx.agentApi = ctx.agentApi || createAgentApi({ log: ctx.log });
     const svc = createService(ctx);
+    // 把机器上已经装好的 CLI 补进大脑列表，手机上点一下就换，不用手填命令
+    try {
+        svc.brain.seedPresets(readCliPresets());
+    } catch (e) {
+        (ctx.log || (() => {}))(`[myclaw] CLI 预设读取失败：${e.message}`);
+    }
     const http = createHttpRoutes(svc, ctx);
     const ws2 = createWs2(svc, ctx);
     const stopPush = svc.startPushWatcher();

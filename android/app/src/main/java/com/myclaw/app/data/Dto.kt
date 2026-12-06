@@ -79,6 +79,55 @@ data class AgentStatusResponse(
     @SerialName("latest_seq") val latestSeq: Long = 0,
 )
 
+/* ───────────── 她的设定 / 技能工具 ───────────── */
+
+@Serializable
+data class RelatedFile(
+    val name: String = "",
+    val bytes: Long = 0,
+    @SerialName("updated_at") val updatedAt: Long = 0,
+)
+
+@Serializable
+data class PersonaResponse(
+    val path: String = "",
+    val exists: Boolean = false,
+    val content: String = "",
+    val bytes: Long = 0,
+    /** 运行时只喂前这么多字节 */
+    val limit: Int = 32768,
+    @SerialName("max_edit") val maxEdit: Int = 200000,
+    @SerialName("updated_at") val updatedAt: Long = 0,
+    val backups: List<String> = emptyList(),
+    val related: List<RelatedFile> = emptyList(),
+)
+
+@Serializable
+data class PersonaSaveRequest(val content: String)
+
+@Serializable
+data class SkillItem(
+    val name: String = "",
+    val description: String = "",
+    val source: String = "",
+    @SerialName("updated_at") val updatedAt: Long = 0,
+)
+
+@Serializable
+data class McpTool(
+    val name: String = "",
+    val transport: String = "",
+    val target: String = "",
+)
+
+@Serializable
+data class InventoryResponse(
+    val home: String = "",
+    val skills: List<SkillItem> = emptyList(),
+    val mcp: List<McpTool> = emptyList(),
+    @SerialName("updated_at") val updatedAt: Long = 0,
+)
+
 /* ───────────── 会话 / 消息 ───────────── */
 
 @Serializable

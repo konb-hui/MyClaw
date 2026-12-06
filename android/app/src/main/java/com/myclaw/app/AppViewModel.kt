@@ -50,6 +50,19 @@ data class BrainUi(
     val state: BrainState? = null,
 )
 
+data class PersonaUi(
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+    val error: String? = null,
+    val info: com.myclaw.app.data.PersonaResponse? = null,
+)
+
+data class InventoryUi(
+    val loading: Boolean = false,
+    val error: String? = null,
+    val info: com.myclaw.app.data.InventoryResponse? = null,
+)
+
 enum class DownloadStatus { IDLE, RUNNING, DONE, FAILED }
 
 data class DownloadState(
@@ -567,8 +580,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun dashboardSend(bot: String, text: String, onDone: (Boolean) -> Unit) {
-        if (text.isBlank()) return
+    /* ───────────── 她的设定 / 技能工具 ───────────── */
+
+    private val _persona = MutableStateFlow(PersonaUi())
+    val persona: StateFlow<PersonaUi> = _persona.asStateFlow()
+
+    fun loadPersona(force: Boolean = false) {
+        val cur = _persona.value
+        if (cur.loading || (cur.info != null && !force)) return
+        _persona.value = cur.copy(loading = true, error = null)
+        viewModelScope.launch {
+            try {
+                _persona.value = _persona.value.copy(loading = false, info = repo.loadPersona(), error = null)
+            } catch (e: Exception) {
+                _persona.value = _persona.value.copy(loading = false, error = e.message ?: "读取设定失败")
+            }
+        }
+    }
+
+    fun savePersona(content: String, onDone: (Boolean) -> Unit = {}) {
+        if (_persona.value.saving) return
+        _persona.value = _persona.value.copy(saving = true, error = null)
+        viewModelScope.launch {
+            try {
+                val info = repo.savePersona(content)
+                _persona.value = PersonaUi(info = info)
+                repo.toast("设定已保存（旧版有备份）")
+                onDone(true)
+            } catch (e: Exception) {
+                val msg = e.message ?: "保存失败"
+                _persona.value = _persona.value.copy(saving = false, error = msg)
+                repo.toast(msg)
+                onDone(false)
+            }
+        }
+    }
+
+    private val _inventory = MutableStateFlow(InventoryUi())
+    val inventory: StateFlow<InventoryUi> = _inventory.asStateFlow()
+
+    fun loadInventory(force: Boolean = false) {
+        val cur = _inventory.value
+        if (cur.loading || (cur.info != null && !force)) return
+        _inventory.value = cur.copy(loading = true, error = null)
+        viewModelScope.launch {
+            try {
+                _inventory.value = _inventory.value.copy(loading = false, info = repo.loadInventory(), error = null)
+            } catch (e: Exception) {
+                _inventory.value = _inventory.value.copy(loading = false, error = e.message ?: "读取清单失败")
+            }
+        }
+    }
+
+    fun dashboardSend(bot: String, text: String, onDone: (Boolean) -> Unit) {        if (text.isBlank()) return
         viewModelScope.launch {
             try {
                 repo.dashboardSend(bot, text)
@@ -647,9 +711,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { container.settings.setNotifyTaskError(enabled) }
     }
 
+    fun setVibrate(enabled: Boolean) {
+        viewModelScope.launch { container.settings.setVibrate(enabled) }
+    }
+
+    fun setTheme(id: String) {
+        viewModelScope.launch { container.settings.setTheme(id) }
+    }
+
     /** 设置页「测试通知」：权限关了就直接说清楚，别让人以为功能坏了。 */
     fun testNotification() {
-        val ok = Notify.test(getApplication())
+        val ok = Notify.test(getApplication(), vibrate = settings.value.vibrate)
         if (!ok) repo.toast("通知被系统关掉了：点「通知设置」打开权限，小米还要允许自启动")
     }
 

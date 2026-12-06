@@ -1,7 +1,9 @@
 package com.myclaw.app.ui.settings
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -52,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,12 +63,20 @@ import com.myclaw.app.AppViewModel
 import com.myclaw.app.BrainUi
 import com.myclaw.app.BuildConfig
 import com.myclaw.app.DashBot
+import com.myclaw.app.InventoryUi
 import com.myclaw.app.Notify
+import com.myclaw.app.PersonaUi
 import com.myclaw.app.RealtimeService
 import com.myclaw.app.data.ApiProvider
 import com.myclaw.app.data.BrainState
 import com.myclaw.app.data.CliProfile
+import com.myclaw.app.data.McpTool
+import com.myclaw.app.data.PersonaResponse
+import com.myclaw.app.data.SkillItem
 import com.myclaw.app.data.WsState
+import com.myclaw.app.ui.theme.ThemeOption
+import com.myclaw.app.ui.theme.themeOptions
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,11 +88,16 @@ fun SettingsScreen(vm: AppViewModel) {
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val dashLoading by vm.dashLoading.collectAsStateWithLifecycle()
     val brain by vm.brain.collectAsStateWithLifecycle()
+    val persona by vm.persona.collectAsStateWithLifecycle()
+    val inventory by vm.inventory.collectAsStateWithLifecycle()
     var confirmLogout by remember { mutableStateOf(false) }
+    var showPersona by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         vm.refreshDashboard()
         vm.loadBrain()
+        vm.loadPersona()
+        vm.loadInventory()
     }
 
     Scaffold(
@@ -136,9 +152,166 @@ fun SettingsScreen(vm: AppViewModel) {
                 }
             }
 
+            /* 主题 */
+            item {
+                SettingsCard(title = "主题") {
+                    Text(
+                        "换一套配色，点一下立刻生效。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        themeOptions.forEach { opt ->
+                            ThemeSwatch(opt, selected = settings.theme == opt.id) { vm.setTheme(opt.id) }
+                        }
+                    }
+                }
+            }
+
             /* 大脑 */
             item {
                 BrainCard(vm, brain)
+            }
+
+            /* 她的设定 */
+            item {
+                SettingsCard(
+                    title = "她的设定",
+                    trailing = {
+                        if (persona.loading) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            IconButton(onClick = { vm.loadPersona(true) }) {
+                                Icon(
+                                    Icons.Filled.Refresh, contentDescription = "重新读取设定",
+                                    tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    val info = persona.info
+                    when {
+                        persona.loading && info == null -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("读取中…", style = MaterialTheme.typography.bodySmall)
+                        }
+
+                        info == null -> {
+                            Text(
+                                persona.error ?: "还没拿到她的设定，后端更新后可用。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            TextButton(onClick = { vm.loadPersona(true) }, enabled = !persona.loading) { Text("重试") }
+                        }
+
+                        else -> {
+                            InfoRow("文件", info.path)
+                            InfoRow("大小", "${info.bytes} 字节 · 运行时只读前 ${info.limit}")
+                            InfoRow(
+                                "备份",
+                                when {
+                                    !info.exists -> "还没有设定文件"
+                                    info.backups.isEmpty() -> "没有历史备份"
+                                    else -> "${info.backups.size} 份 · 最近 ${info.backups.first()}"
+                                },
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { showPersona = true }, enabled = !persona.saving) {
+                                    Text("查看 / 编辑")
+                                }
+                                OutlinedButton(onClick = { vm.loadPersona(true) }, enabled = !persona.loading) {
+                                    Text(if (persona.loading) "读取中…" else "重新读取")
+                                }
+                            }
+                            persona.error?.let {
+                                Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                            }
+                            Text(
+                                "保存会先备份旧版（AGENTS.md.bak-时间戳），她的下一轮对话就按新设定走。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            /* 技能与工具 */
+            item {
+                SettingsCard(
+                    title = "技能与工具",
+                    trailing = {
+                        if (inventory.loading) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            IconButton(onClick = { vm.loadInventory(true) }) {
+                                Icon(
+                                    Icons.Filled.Refresh, contentDescription = "重新扫描",
+                                    tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    },
+                ) {
+                    val inv = inventory.info
+                    when {
+                        inventory.loading && inv == null -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("扫描中…", style = MaterialTheme.typography.bodySmall)
+                        }
+
+                        inv == null -> {
+                            Text(
+                                inventory.error ?: "还没拿到技能清单，后端更新后可用。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                            TextButton(onClick = { vm.loadInventory(true) }, enabled = !inventory.loading) { Text("重试") }
+                        }
+
+                        else -> {
+                            Text("技能 · ${inv.skills.size} 个", style = MaterialTheme.typography.titleSmall)
+                            if (inv.skills.isEmpty()) {
+                                Text(
+                                    "没扫到 skill：她的目录下没有 skills 文件夹。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                inv.skills.forEach { s -> SkillRow(s) }
+                            }
+                            HorizontalDivider()
+                            Text("MCP 工具 · ${inv.mcp.size} 个", style = MaterialTheme.typography.titleSmall)
+                            if (inv.mcp.isEmpty()) {
+                                Text(
+                                    "没扫到 MCP 服务器。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                inv.mcp.forEach { m -> McpRow(m) }
+                            }
+                            Text(
+                                "扫描目录：${inv.home}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
 
             /* 通知 */
@@ -147,14 +320,25 @@ fun SettingsScreen(vm: AppViewModel) {
                     val ctx = LocalContext.current
                     var canNotify by remember { mutableStateOf(Notify.canNotify(ctx)) }
                     var serviceOn by remember { mutableStateOf(RealtimeService.running) }
+                    var exempt by remember { mutableStateOf(Notify.ignoringBatteryOptimizations(ctx)) }
                     LaunchedEffect(Unit) {
                         canNotify = Notify.canNotify(ctx)
                         serviceOn = RealtimeService.running
+                        exempt = Notify.ignoringBatteryOptimizations(ctx)
                     }
                     InfoRow("后台常驻", if (serviceOn) "运行中 · 实时连接保活" else "未运行（登录后自动开启）")
                     InfoRow(
                         "通知权限",
                         if (canNotify) "已允许" else "已关闭",
+                    )
+                    InfoRow("电池白名单", if (exempt) "已加入" else "未加入（小米容易杀后台）")
+                    InfoRow(
+                        "最近提醒",
+                        if (settings.lastNotifyAt > 0) {
+                            android.text.format.DateUtils.getRelativeTimeSpanString(settings.lastNotifyAt).toString()
+                        } else {
+                            "还没有（App 在后台收到新消息才会响）"
+                        },
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {
@@ -164,15 +348,23 @@ fun SettingsScreen(vm: AppViewModel) {
                         OutlinedButton(onClick = { Notify.openNotificationSettings(ctx) }) { Text("通知设置") }
                         OutlinedButton(onClick = { Notify.openBatterySettings(ctx) }) { Text("省电设置") }
                     }
+                    if (!exempt) {
+                        OutlinedButton(
+                            onClick = {
+                                Notify.requestIgnoreBatteryOptimizations(ctx)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("把本应用加入电池白名单") }
+                    }
                     Text(
-                        "小米 / 澎湃：系统设置里把本应用设为「自启动」、省电策略选「无限制」，后台才不会被杀。",
+                        "小米 / 澎湃：还要在系统设置里允许「自启动」、省电策略选「无限制」、最近任务里锁定本应用。进程被系统杀掉后，本地提醒要等 App 被重新拉起；要做到微信那种离线必达，得等接厂商推送通道。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     HorizontalDivider()
                     SwitchRow(
                         title = "推送总开关",
-                        subtitle = "关掉后不会收到后台提醒；离线推送要等 Phase 2 接厂商通道",
+                        subtitle = "关掉后不会收到后台提醒",
                         checked = settings.pushEnabled,
                         onChange = vm::setPush,
                     )
@@ -181,6 +373,12 @@ fun SettingsScreen(vm: AppViewModel) {
                         subtitle = "只收 HIGH / URGENT 级别的消息",
                         checked = settings.dndEnabled,
                         onChange = vm::setDnd,
+                    )
+                    SwitchRow(
+                        title = "震动",
+                        subtitle = "后台提醒时手机震动（和微信一样）",
+                        checked = settings.vibrate,
+                        onChange = vm::setVibrate,
                     )
                     HorizontalDivider()
                     SwitchRow("智能体消息", "她主动发来的话", settings.notifyAgent, vm::setNotifyAgent)
@@ -272,6 +470,17 @@ fun SettingsScreen(vm: AppViewModel) {
         }
     }
 
+    if (showPersona) {
+        persona.info?.let { info ->
+            PersonaDialog(
+                info = info,
+                saving = persona.saving,
+                onSave = { text -> vm.savePersona(text) { ok -> if (ok) showPersona = false } },
+                onDismiss = { if (!persona.saving) showPersona = false },
+            )
+        }
+    }
+
     if (confirmLogout) {
         AlertDialog(
             onDismissRequest = { confirmLogout = false },
@@ -341,6 +550,208 @@ private fun SwitchRow(title: String, subtitle: String, checked: Boolean, onChang
         }
         Switch(checked = checked, onCheckedChange = onChange)
     }
+}
+
+/* ───────────── 主题 ───────────── */
+
+@Composable
+private fun ThemeSwatch(opt: ThemeOption, selected: Boolean, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .clickable { onClick() }
+            .padding(vertical = 2.dp, horizontal = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        androidx.compose.foundation.layout.Box(
+            modifier = Modifier
+                .size(46.dp)
+                .background(opt.background, CircleShape)
+                .then(
+                    if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                    else Modifier.border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            androidx.compose.foundation.layout.Box(
+                Modifier
+                    .size(20.dp)
+                    .background(opt.primary, CircleShape)
+            )
+        }
+        Text(
+            opt.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/* ───────────── 技能 / MCP ───────────── */
+
+@Composable
+private fun SkillRow(s: SkillItem) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(
+            s.name,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (s.description.isNotBlank()) {
+            Text(
+                s.description,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (s.source.isNotBlank()) {
+            Text(
+                "来源 · ${s.source}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun McpRow(m: McpTool) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(m.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (m.transport.isNotBlank()) {
+            Text(
+                m.transport,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (m.target.isNotBlank()) {
+            Text(
+                m.target,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+/* ───────────── 她的设定 ───────────── */
+
+@Composable
+private fun PersonaDialog(
+    info: PersonaResponse,
+    saving: Boolean,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by remember(info.updatedAt, info.content) { mutableStateOf(info.content) }
+    var confirmOverwrite by remember { mutableStateOf(false) }
+    val changed = text != info.content
+    val bytes = remember(text) { text.toByteArray().size }
+    val tooBig = bytes > info.maxEdit
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("她的设定") },
+        text = {
+            Column(
+                modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    info.path,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!info.exists) {
+                    Text(
+                        "还没有设定文件，保存后会新建一份。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = {
+                        text = it
+                        confirmOverwrite = false
+                    },
+                    label = { Text("设定内容（Markdown）") },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 220.dp, max = 320.dp),
+                )
+                Text(
+                    "$bytes 字节 · 上限 ${info.maxEdit}；运行时只喂前 ${info.limit} 字节",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (tooBig) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (info.related.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text("同目录的设定文件", style = MaterialTheme.typography.titleSmall)
+                    info.related.forEach { f ->
+                        Text(
+                            "· ${f.name} · ${f.bytes} 字节",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (info.backups.isNotEmpty()) {
+                    Text(
+                        "旧版备份：${info.backups.size} 份，最近 ${info.backups.first()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (tooBig) {
+                    Text(
+                        "超过 ${info.maxEdit} 字节，保存会被拒绝，先精简。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (confirmOverwrite) {
+                    Text(
+                        "改动会直接写进她的设定文件，旧版自动备份。再点一次「确认覆盖」才会保存。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    if (confirmOverwrite) onSave(text) else confirmOverwrite = true
+                },
+                enabled = !saving && changed && !tooBig,
+            ) {
+                Text(
+                    when {
+                        saving -> "保存中…"
+                        confirmOverwrite -> "确认覆盖"
+                        else -> "保存"
+                    }
+                )
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !saving) { Text("取消") } },
+    )
 }
 
 /* ───────────── 大脑配置 ───────────── */
@@ -441,6 +852,34 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
                         onClick = { vm.selectBrainType("api") },
                         label = { Text("OpenAI 协议") },
                     )
+                }
+
+                // 一键切换：已经装好的 CLI 直接点名字，不用看命令和参数
+                val presets = st.clis.filter { !it.builtin }
+                if (presets.isNotEmpty()) {
+                    Text(
+                        "一键切换（已装的 CLI）",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        presets.forEach { cli ->
+                            val isOn = active.type == "cli" && active.cliId == cli.id
+                            FilterChip(
+                                selected = isOn,
+                                enabled = !ui.saving,
+                                onClick = { vm.selectBrainCli(cli) },
+                                label = {
+                                    Text(
+                                        cli.name + if (isOn) "" else if (cli.model.isNotBlank()) " · ${cli.model}" else "",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                },
+                            )
+                        }
+                    }
                 }
 
                 HorizontalDivider()
@@ -741,21 +1180,44 @@ private fun CliModelDialog(
     onDismiss: () -> Unit,
 ) {
     var model by remember(cli) { mutableStateOf(cli.model) }
-    val presets = listOf("deepseek-v4.1-flash", "hy4free", "qwen3.8-flash", "GLM-5.3-Flash", "Auto")
+    // CodeBuddy 的模型 id 固定，给几个常用的；别的 CLI 它自己认什么就填什么。
+    val presets = if (cli.command.contains("codebuddy", ignoreCase = true)) {
+        listOf(
+            "hy4flash-free",
+            "deepseek-v4.1-flash",
+            "glm-5.4",
+            "glm-5.3-flash",
+            "minimax-m4",
+            "kimi-k3.1-pro",
+            "step-5",
+            "deepseek-v4-pro",
+        )
+    } else {
+        emptyList()
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("${cli.name} 的模型") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    presets.take(3).forEach {
-                        FilterChip(selected = model == it, onClick = { model = it }, label = { Text(it, style = MaterialTheme.typography.labelSmall) })
+                if (presets.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        presets.forEach {
+                            FilterChip(
+                                selected = model == it,
+                                onClick = { model = it },
+                                label = { Text(it, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
                     }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    presets.drop(3).forEach {
-                        FilterChip(selected = model == it, onClick = { model = it }, label = { Text(it, style = MaterialTheme.typography.labelSmall) })
-                    }
+                    Text(
+                        "hy4flash-free 是免费额度；hy4 / hy4free 这种简写不认，填了会报错。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
                 OutlinedTextField(
                     model, { model = it }, label = { Text("模型名") }, singleLine = true,

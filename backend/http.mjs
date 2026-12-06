@@ -363,6 +363,39 @@ export function createHttpRoutes(svc, ctx) {
                 return send(res, 200, { ...svc.agentStatus(), latest_seq: store.latestSeq(db) }), true;
             }
 
+            /* 她的设定（AGENTS.md）：看 / 改 */
+            if (m === "GET" && p === "/api/agent/persona") {
+                if (!ctx.agentApi) return fail(res, 503, "设定接口未就绪"), true;
+                try {
+                    return send(res, 200, ctx.agentApi.persona()), true;
+                } catch (e) {
+                    return fail(res, 500, `读设定失败：${e.message}`), true;
+                }
+            }
+            if ((m === "POST" || m === "PUT") && p === "/api/agent/persona") {
+                if (!ctx.agentApi) return fail(res, 503, "设定接口未就绪"), true;
+                if (svc.active) return fail(res, 409, "她正在干活，等这一轮结束再保存设定", { code: "busy" }), true;
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                if (typeof body.content !== "string") return fail(res, 400, "缺少 content"), true;
+                try {
+                    const saved = ctx.agentApi.savePersona(body.content);
+                    store.audit(db, { deviceId: device.id, action: "persona_save", detail: `${saved.bytes} 字节` });
+                    return send(res, 200, saved), true;
+                } catch (e) {
+                    return fail(res, 400, e.message), true;
+                }
+            }
+
+            /* 已装技能 + MCP 工具清单 */
+            if (m === "GET" && p === "/api/agent/inventory") {
+                if (!ctx.agentApi) return fail(res, 503, "清单接口未就绪"), true;
+                try {
+                    return send(res, 200, ctx.agentApi.inventory()), true;
+                } catch (e) {
+                    return fail(res, 500, `读清单失败：${e.message}`), true;
+                }
+            }
+
             /* 看板（live-view 7077 的 JSON 端点，用设备凭证就能看） */
             if (m === "GET" && p === "/api/dashboard/state") {
                 const bot = str(url.searchParams.get("bot"), 20);

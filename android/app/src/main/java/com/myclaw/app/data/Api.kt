@@ -75,6 +75,16 @@ interface Api {
     @GET("api/agent/status")
     suspend fun agentStatus(): AgentStatusResponse
 
+    /* 她的设定 / 技能工具 */
+    @GET("api/agent/persona")
+    suspend fun persona(): PersonaResponse
+
+    @POST("api/agent/persona")
+    suspend fun savePersona(@Body body: PersonaSaveRequest): PersonaResponse
+
+    @GET("api/agent/inventory")
+    suspend fun inventory(): InventoryResponse
+
     /* 大脑配置 */
     @GET("api/brain")
     suspend fun brain(): BrainState

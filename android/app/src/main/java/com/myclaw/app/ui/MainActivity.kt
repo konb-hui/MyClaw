@@ -66,8 +66,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         handleDeepLink(intent)
         setContent {
-            MyClawTheme {
-                Root()
+            val vm: AppViewModel = viewModel()
+            val settings by vm.settings.collectAsStateWithLifecycle()
+            MyClawTheme(theme = settings.theme) {
+                Root(vm)
             }
         }
     }
@@ -97,7 +99,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Root(vm: AppViewModel = viewModel()) {
+private fun Root(vm: AppViewModel) {
     val loggedIn by vm.loggedIn.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }

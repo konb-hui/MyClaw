@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -19,6 +20,12 @@ data class AppSettings(
     val notifyAgent: Boolean = true,
     val notifyTaskDone: Boolean = true,
     val notifyTaskError: Boolean = true,
+    /** 后台提醒时手机是否震动（微信式提醒默认开）。 */
+    val vibrate: Boolean = true,
+    /** 主题 id：ember / ocean / violet / forest / light */
+    val theme: String = "ember",
+    /** 最近一次真的弹出后台通知的时间，用来在设置页自检。 */
+    val lastNotifyAt: Long = 0,
     /** 已确认写入本地的同步游标：只有消息落库成功后才推进。 */
     val lastSyncedSeq: Long = 0,
 )
@@ -34,6 +41,9 @@ class SettingsStore(private val context: Context) {
                 notifyAgent = p[AGENT] ?: true,
                 notifyTaskDone = p[TASK_DONE] ?: true,
                 notifyTaskError = p[TASK_ERROR] ?: true,
+                vibrate = p[VIBRATE] ?: true,
+                theme = p[THEME] ?: "ember",
+                lastNotifyAt = p[LAST_NOTIFY_AT] ?: 0L,
                 lastSyncedSeq = p[LAST_SYNCED_SEQ] ?: 0L,
             )
         }
@@ -43,6 +53,15 @@ class SettingsStore(private val context: Context) {
     suspend fun setNotifyAgent(v: Boolean) = put(AGENT, v)
     suspend fun setNotifyTaskDone(v: Boolean) = put(TASK_DONE, v)
     suspend fun setNotifyTaskError(v: Boolean) = put(TASK_ERROR, v)
+    suspend fun setVibrate(v: Boolean) = put(VIBRATE, v)
+
+    suspend fun setTheme(id: String) {
+        context.dataStore.edit { it[THEME] = id.take(20) }
+    }
+
+    suspend fun setLastNotifyAt(at: Long) {
+        context.dataStore.edit { it[LAST_NOTIFY_AT] = at }
+    }
 
     suspend fun setLastSyncedSeq(seq: Long) {
         context.dataStore.edit { it[LAST_SYNCED_SEQ] = seq }
@@ -58,6 +77,9 @@ class SettingsStore(private val context: Context) {
         val AGENT = booleanPreferencesKey("notify_agent")
         val TASK_DONE = booleanPreferencesKey("notify_task_done")
         val TASK_ERROR = booleanPreferencesKey("notify_task_error")
+        val VIBRATE = booleanPreferencesKey("vibrate")
+        val THEME = stringPreferencesKey("theme")
+        val LAST_NOTIFY_AT = longPreferencesKey("last_notify_at")
         val LAST_SYNCED_SEQ = longPreferencesKey("last_synced_seq")
     }
 }

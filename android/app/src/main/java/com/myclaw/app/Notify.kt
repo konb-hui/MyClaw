@@ -22,9 +22,17 @@ import java.util.concurrent.atomic.AtomicInteger
  * 只负责 App 进程还活着、WebSocket 收到新消息/任务结束时在通知栏提醒。
  */
 object Notify {
-    private const val CH_AGENT = "agent"
-    private const val CH_TASK = "task"
+    /*
+     * 渠道拆成「震动 / 静音」两套：Android 8 以后震动是渠道属性，运行时改不了，
+     * 所以设置里开关一换，就换一条渠道发。
+     */
+    private const val CH_AGENT_VIB = "agent_v2"
+    private const val CH_AGENT_QUIET = "agent_v2_silent"
+    private const val CH_TASK_VIB = "task_v2"
+    private const val CH_TASK_QUIET = "task_v2_silent"
     private const val CH_SERVICE = "service"
+
+    private val VIBRATION = longArrayOf(0, 180, 120, 180)
 
     /** 前台服务常驻通知的固定 id：只更新，不叠加。 */
     const val SERVICE_ID = 9000
@@ -34,16 +42,20 @@ object Notify {
     fun ensureChannels(ctx: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
-        nm.createNotificationChannel(
-            NotificationChannel(CH_AGENT, "她的消息", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "智能体主动发来的消息"
-            }
-        )
-        nm.createNotificationChannel(
-            NotificationChannel(CH_TASK, "任务进展", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "任务完成或出错"
-            }
-        )
+        fun channel(id: String, name: String, desc: String, vibrate: Boolean) {
+            nm.createNotificationChannel(
+                NotificationChannel(id, name, NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = desc
+                    enableVibration(vibrate)
+                    if (vibrate) vibrationPattern = VIBRATION
+                    setSound(null, null) // 提示音交给用户自己决定；这里至少保证弹窗+震动
+                }
+            )
+        }
+        channel(CH_AGENT_VIB, "她的消息（震动）", "她主动发来的消息，弹出并震动", vibrate = true)
+        channel(CH_AGENT_QUIET, "她的消息（静音）", "她主动发来的消息，只弹出不震动", vibrate = false)
+        channel(CH_TASK_VIB, "任务进展（震动）", "任务完成或出错，弹出并震动", vibrate = true)
+        channel(CH_TASK_QUIET, "任务进展（静音）", "任务完成或出错，只弹出不震动", vibrate = false)
         nm.createNotificationChannel(
             NotificationChannel(CH_SERVICE, "后台常驻", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "保持与服务器的实时连接，以便她在后台也能提醒你"
@@ -79,12 +91,12 @@ object Notify {
     fun canNotify(ctx: Context): Boolean = allowed(ctx)
 
     /** 从设置里发一条测试通知；返回 false 时调用方负责提示去开权限。 */
-    fun test(ctx: Context): Boolean {
+    fun test(ctx: Context, vibrate: Boolean = true): Boolean {
         ensureChannels(ctx)
         if (!allowed(ctx)) return false
         post(
             ctx = ctx,
-            channel = CH_AGENT,
+            channel = if (vibrate) CH_AGENT_VIB else CH_AGENT_QUIET,
             title = "测试通知",
             text = "看到这条，说明她在后台也能叫醒你了。",
             target = PendingIntent.getActivity(
@@ -119,12 +131,35 @@ object Notify {
         runCatching { ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }
 
-    fun agentMessage(ctx: Context, conversationId: String, conversationTitle: String, message: String) {
+    /** 是否已被系统列入电池优化白名单（小米上不够，但能少挨一刀）。 */
+    fun ignoringBatteryOptimizations(ctx: Context): Boolean = runCatching {
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        pm.isIgnoringBatteryOptimizations(ctx.packageName)
+    }.getOrDefault(false)
+
+    /** 直接弹系统「忽略电池优化」确认框。 */
+    fun requestIgnoreBatteryOptimizations(ctx: Context) {
+        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+            .setData(Uri.parse("package:${ctx.packageName}"))
+        val ok = runCatching {
+            ctx.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+        if (!ok) openBatterySettings(ctx)
+    }
+
+    fun agentMessage(
+        ctx: Context,
+        conversationId: String,
+        conversationTitle: String,
+        message: String,
+        vibrate: Boolean = true,
+    ) {
         if (!allowed(ctx)) return
         val title = conversationTitle.ifBlank { "她" }
         post(
             ctx = ctx,
-            channel = CH_AGENT,
+            channel = if (vibrate) CH_AGENT_VIB else CH_AGENT_QUIET,
             title = title,
             text = snippet(message, "发来一条消息"),
             target = conversationIntent(ctx, conversationId),
@@ -132,11 +167,18 @@ object Notify {
         )
     }
 
-    fun taskFinished(ctx: Context, conversationId: String?, title: String, ok: Boolean, detail: String) {
+    fun taskFinished(
+        ctx: Context,
+        conversationId: String?,
+        title: String,
+        ok: Boolean,
+        detail: String,
+        vibrate: Boolean = true,
+    ) {
         if (!allowed(ctx)) return
         post(
             ctx = ctx,
-            channel = CH_TASK,
+            channel = if (vibrate) CH_TASK_VIB else CH_TASK_QUIET,
             title = if (ok) "任务完成" else "任务出错",
             text = snippet(listOf(title, detail).filter { it.isNotBlank() }.joinToString(" · "), "她这一轮结束了"),
             target = if (conversationId.isNullOrBlank()) {

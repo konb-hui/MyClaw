@@ -858,7 +858,8 @@ class ChatRepository(private val c: AppContainer) {
         if (!s.pushEnabled || !s.notifyAgent || s.dndEnabled) return
         if (!claimNotify(dto.id)) return
         val convTitle = convDao.get(dto.conversationId)?.title ?: ""
-        Notify.agentMessage(c.appContext, dto.conversationId, convTitle, snippetOf(dto))
+        Notify.agentMessage(c.appContext, dto.conversationId, convTitle, snippetOf(dto), vibrate = s.vibrate)
+        c.settings.setLastNotifyAt(System.currentTimeMillis())
     }
 
     /**
@@ -880,7 +881,8 @@ class ChatRepository(private val c: AppContainer) {
             if (!claimNotify(last.id)) return@forEach
             val convTitle = convDao.get(convId)?.title ?: ""
             val text = if (list.size > 1) "${snippetOf(last)}（共 ${list.size} 条）" else snippetOf(last)
-            Notify.agentMessage(c.appContext, convId, convTitle, text)
+            Notify.agentMessage(c.appContext, convId, convTitle, text, vibrate = s.vibrate)
+            c.settings.setLastNotifyAt(System.currentTimeMillis())
         }
     }
 
@@ -912,7 +914,9 @@ class ChatRepository(private val c: AppContainer) {
             title = task.title,
             ok = ok,
             detail = (task.error ?: task.result).orEmpty(),
+            vibrate = s.vibrate,
         )
+        c.settings.setLastNotifyAt(System.currentTimeMillis())
     }
 
     /* ───────────── 文件 ───────────── */
@@ -1018,6 +1022,16 @@ class ChatRepository(private val c: AppContainer) {
     suspend fun saveBrainProvider(body: ProviderSaveRequest): BrainState = c.api().saveBrainProvider(body)
     suspend fun refreshBrainModels(id: String): BrainState = c.api().refreshBrainModels(id)
     suspend fun deleteBrainProvider(id: String): BrainState = c.api().deleteBrainProvider(id)
+
+    /* ───────────── 她的设定 / 清单 ───────────── */
+
+    suspend fun loadPersona(): PersonaResponse = c.api().persona()
+    suspend fun savePersona(content: String): PersonaResponse = try {
+        c.api().savePersona(PersonaSaveRequest(content))
+    } catch (e: HttpException) {
+        throw RepoException(httpErrorText(e))
+    }
+    suspend fun loadInventory(): InventoryResponse = c.api().inventory()
 
     /* ───────────── 工具 ───────────── */
 

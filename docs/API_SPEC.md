@@ -105,6 +105,53 @@ App「设置 → 连接测试」建议判定：HTTP 200 且 `service === "myclaw
 
 注意：**全服务同一时刻只允许一轮**（沿用现有 ACP 单会话约束）。`busy=true` 时再发消息会 409。
 
+### 2.3 `GET /api/agent/persona`
+
+读取她的设定文件（默认 `D:\Fairy\chat-bot\AGENTS.md`，可用 `MYCLAW_PERSONA_FILE` / `MYCLAW_AGENT_HOME` 覆盖）。
+
+```json
+{
+  "path": "D:\\Fairy\\chat-bot\\AGENTS.md",
+  "exists": true,
+  "content": "# …",
+  "bytes": 23816,
+  "limit": 32768,
+  "max_edit": 200000,
+  "updated_at": 1796438892502,
+  "backups": ["AGENTS.md.bak-20261206120000"],
+  "related": [
+    { "name": "memory.md", "bytes": 4021, "updated_at": 1796438892502 }
+  ]
+}
+```
+
+`limit` 是运行时真正喂给她的字节数上限，超出部分她看不到；`max_edit` 是允许保存的最大体积。
+
+### 2.4 `POST /api/agent/persona`
+
+```json
+{ "content": "# 新设定 …" }
+```
+
+- 服务在忙（`svc.active`）时返回 `409 { code: "busy" }`，避免改到一半她还在读。
+- 成功时先把旧文件备份为 `AGENTS.md.bak-<YYYYMMDDHHmmss>`，再原子写回；返回结构同 2.3。
+- 超过 `max_edit` 返回 400。
+
+### 2.5 `GET /api/agent/inventory`
+
+已安装的 skill 与 MCP 服务器清单（只返回名称/传输方式/目标，**不含任何 header、token**）。
+
+```json
+{
+  "home": "D:\\Fairy\\chat-bot",
+  "skills": [ { "name": "ste80-humanizer", "description": "…", "source": ".mcode-home/skills", "updated_at": 1796438892502 } ],
+  "mcp": [ { "name": "claw-memory", "transport": "stdio", "target": "…/memory-mcp/server.mjs" } ],
+  "updated_at": 1796438892502
+}
+```
+
+skill 目录按 `.codebuddy/skills` → `.qoder/skills` → `.mcode-home/skills` 的优先级取第一个存在的；MCP 从 `.mcp.json` 与 `.qoder/mcp.json` 合并。
+
 ---
 
 ## 3. 会话

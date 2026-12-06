@@ -223,6 +223,33 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
         return state();
     }
 
+    /**
+     * 把「已经装好的 CLI」作为预设补进列表：只补不覆盖，用户改过/删过的都尊重。
+     * 每次启动调用一次，保证新增支持（比如 OpenCode）能自己出现。
+     */
+    function seedPresets(list = []) {
+        if (!Array.isArray(list) || !list.length) return state();
+        const saved = Array.isArray(read(K_CLIS, [])) ? read(K_CLIS, []) : [];
+        let changed = 0;
+        for (const p of list) {
+            if (!p || !p.id || !p.command) continue;
+            if (saved.some((c) => c && (c.id === p.id || c.name === p.name))) continue;
+            saved.push({
+                id: String(p.id).slice(0, 64),
+                name: String(p.name || p.id).slice(0, 60),
+                command: String(p.command).slice(0, 400),
+                args: Array.isArray(p.args) ? p.args.slice(0, 30).map(String) : [],
+                model: String(p.model || "").slice(0, 120),
+            });
+            changed++;
+        }
+        if (changed) {
+            write(K_CLIS, saved);
+            log(`[myclaw] 已补入 ${changed} 个 CLI 预设`);
+        }
+        return state();
+    }
+
     function removeCli(id) {
         const saved = (read(K_CLIS, []) || []).filter((c) => c && c.id && c.id !== id);
         write(K_CLIS, saved);
@@ -275,7 +302,9 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
             const id = clip(input.cliId ?? input.cli_id, 64) || RUNTIME_ID;
             const cli = id === RUNTIME_ID ? runtime : findCli(id);
             if (!cli) throw new Error("CLI 档案不存在");
-            const model = clip(input.model, 120) || cli.model || runtime.model;
+            // 注意：别的 CLI 没填模型时不能继承当前进程的模型（CodeBuddy 的模型名
+            // 塞给 OpenCode 会被当成非法参数或不认的值）。只有内置通道才用 runtime 模型。
+            const model = clip(input.model, 120) || cli.model || (cli.id === RUNTIME_ID ? runtime.model : "");
             write(K_ACTIVE, { type: "cli", cliId: cli.id, model });
             // 通知 live server：如果 adapter 空闲就重启，用新的 CLI/模型
             try { onSwitch(state()); } catch (e) { log(`[myclaw] 切换回调失败：${e.message}`); }
@@ -375,7 +404,7 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
 
     return {
         state, setActive, upsertCli, removeCli, upsertProvider, removeProvider,
-        refreshModels, runtimeForTurn, cliEnv, applyNow,
+        seedPresets, refreshModels, runtimeForTurn, cliEnv, applyNow,
     };
 }
 
