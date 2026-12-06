@@ -3,6 +3,8 @@ package com.myclaw.app.data
 import android.net.Uri
 import android.os.SystemClock
 import com.myclaw.app.AppContainer
+import com.myclaw.app.MyClawApp
+import com.myclaw.app.Notify
 import com.myclaw.app.data.db.ConversationEntity
 import com.myclaw.app.data.db.MessageEntity
 import com.myclaw.app.data.db.TaskEntity
@@ -694,8 +696,12 @@ class ChatRepository(private val c: AppContainer) {
                 }
             }
             "task" -> {
-                frame["task"]?.let { runCatching { json.decodeFromJsonElement(TaskDto.serializer(), it) }.getOrNull() }
-                    ?.let { taskDao.upsert(it.toEntity()) }
+                val dto = frame["task"]?.let { runCatching { json.decodeFromJsonElement(TaskDto.serializer(), it) }.getOrNull() }
+                if (dto != null) {
+                    val prev = runCatching { taskDao.get(dto.id)?.status }.getOrNull()
+                    taskDao.upsert(dto.toEntity())
+                    maybeNotifyTask(dto, prev)
+                }
             }
             "task.event" -> {
                 val taskId = frame["task_id"]?.jsonPrimitive?.contentOrNull ?: return
@@ -791,7 +797,8 @@ class ChatRepository(private val c: AppContainer) {
             scope.launch { runCatching { syncAll() } }
         }
 
-        val viewing = _activeConversation.value == dto.conversationId
+        val appVisible = (c.appContext as? MyClawApp)?.foreground == true
+        val viewing = appVisible && _activeConversation.value == dto.conversationId
         val isAgent = dto.sender != "user"
         val delta = if (realtime && isAgent && !viewing) 1 else 0
         convDao.bump(dto.conversationId, dto.createdAt, delta, dto.seq)
@@ -804,6 +811,42 @@ class ChatRepository(private val c: AppContainer) {
         if (isAgent && _session.value.streamConvId == dto.conversationId) {
             _session.value = _session.value.copy(streamConvId = null, streamText = "")
         }
+        if (realtime && isAgent) maybeNotifyAgent(dto)
+    }
+
+    /** App 在后台时来消息才提醒；前台/免打扰/开关关掉都不打扰。 */
+    private suspend fun maybeNotifyAgent(dto: MessageDto) {
+        val app = c.appContext as? MyClawApp ?: return
+        if (app.foreground) return
+        val s = runCatching { settings.first() }.getOrNull() ?: return
+        if (!s.pushEnabled || !s.notifyAgent || s.dndEnabled) return
+        val convTitle = convDao.get(dto.conversationId)?.title ?: ""
+        val text = when (dto.messageType) {
+            "image" -> "[图片]"
+            "file" -> "[文件]"
+            else -> dto.content
+        }
+        Notify.agentMessage(c.appContext, dto.conversationId, convTitle, text)
+    }
+
+    /** 任务刚进入 done/failed 时提醒一次，避免同一状态反复刷通知。 */
+    private suspend fun maybeNotifyTask(task: TaskDto, prevStatus: String?) {
+        val app = c.appContext as? MyClawApp ?: return
+        if (app.foreground) return
+        if (task.status != "done" && task.status != "failed") return
+        if (prevStatus == task.status) return
+        val s = runCatching { settings.first() }.getOrNull() ?: return
+        if (!s.pushEnabled) return
+        val ok = task.status == "done"
+        if (ok && (!s.notifyTaskDone || s.dndEnabled)) return
+        if (!ok && !s.notifyTaskError) return
+        Notify.taskFinished(
+            ctx = c.appContext,
+            conversationId = task.conversationId,
+            title = task.title,
+            ok = ok,
+            detail = (task.error ?: task.result).orEmpty(),
+        )
     }
 
     /* ───────────── 文件 ───────────── */
@@ -892,13 +935,22 @@ class ChatRepository(private val c: AppContainer) {
     /* ───────────── 看板 ───────────── */
 
     suspend fun dashboardState(bot: String? = null): JsonObject = c.api().dashboardState(bot)
-
     suspend fun dashboardSend(bot: String, text: String): JsonObject =
         c.api().dashboardSend(DashboardSendRequest(bot, text))
 
     suspend fun dashboardShotBytes(): ByteArray? = runCatching {
         c.api().dashboardShot().use { it.bytes() }
     }.getOrNull()
+
+    /* ───────────── 大脑配置 ───────────── */
+
+    suspend fun loadBrain(): BrainState = c.api().brain()
+    suspend fun setBrainActive(body: BrainActiveRequest): BrainState = c.api().setBrainActive(body)
+    suspend fun saveBrainCli(body: CliSaveRequest): BrainState = c.api().saveBrainCli(body)
+    suspend fun deleteBrainCli(id: String): BrainState = c.api().deleteBrainCli(id)
+    suspend fun saveBrainProvider(body: ProviderSaveRequest): BrainState = c.api().saveBrainProvider(body)
+    suspend fun refreshBrainModels(id: String): BrainState = c.api().refreshBrainModels(id)
+    suspend fun deleteBrainProvider(id: String): BrainState = c.api().deleteBrainProvider(id)
 
     /* ───────────── 工具 ───────────── */
 

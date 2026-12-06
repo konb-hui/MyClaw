@@ -75,6 +75,28 @@ interface Api {
     @GET("api/agent/status")
     suspend fun agentStatus(): AgentStatusResponse
 
+    /* 大脑配置 */
+    @GET("api/brain")
+    suspend fun brain(): BrainState
+
+    @POST("api/brain/active")
+    suspend fun setBrainActive(@Body body: BrainActiveRequest): BrainState
+
+    @POST("api/brain/clis")
+    suspend fun saveBrainCli(@Body body: CliSaveRequest): BrainState
+
+    @DELETE("api/brain/clis/{id}")
+    suspend fun deleteBrainCli(@Path("id") id: String): BrainState
+
+    @POST("api/brain/providers")
+    suspend fun saveBrainProvider(@Body body: ProviderSaveRequest): BrainState
+
+    @POST("api/brain/providers/{id}/models")
+    suspend fun refreshBrainModels(@Path("id") id: String): BrainState
+
+    @DELETE("api/brain/providers/{id}")
+    suspend fun deleteBrainProvider(@Path("id") id: String): BrainState
+
     @GET("api/devices")
     suspend fun devices(): DeviceListResponse
 

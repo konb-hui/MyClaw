@@ -141,6 +141,14 @@ CREATE TABLE IF NOT EXISTS login_attempts (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_login_attempts_ip ON login_attempts(ip, at);
+
+-- 大脑配置：CLI 档案 / OpenAI 兼容供应商 / 当前选择。
+-- value 一律存 JSON；API Key 不加密（本机单用户库），接口只回尾号与 has_key。
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 `;
 
 /** 打开库并确保 schema 就位。返回 DatabaseSync。 */

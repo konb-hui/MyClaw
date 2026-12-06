@@ -225,8 +225,7 @@ export function listMessages(db, conversationId, { afterSeq = 0, limit = 100 } =
     return rows.map(rowToMessage);
 }
 
-export function syncMessages(db, { afterSeq = 0, limit = 200, userId = null } = {}) {
-    if (userId) {
+export function syncMessages(db, { afterSeq = 0, limit = 200, userId = null } = {}) {    if (userId) {
         const rows = db.prepare(`SELECT m.seq, m.id, m.conversation_id, m.agent_id, m.sender, m.message_type, m.content,
                                         m.metadata, m.client_msg_id, m.status, m.created_at, m.read_at
                                  FROM messages m JOIN conversations c ON c.id = m.conversation_id
@@ -241,6 +240,32 @@ export function syncMessages(db, { afterSeq = 0, limit = 200, userId = null } = 
 export function latestSeq(db) {
     const row = db.prepare("SELECT MAX(seq) AS s FROM messages").get();
     return row?.s ?? 0;
+}
+
+/** 最近一窗对话，给 OpenAI 协议通道拼上下文（只取成功落库的文本消息）。 */
+export function recentMessages(db, conversationId, limit = 24) {
+    const rows = db.prepare(`SELECT seq, id, conversation_id, agent_id, sender, message_type, content,
+                                    metadata, client_msg_id, status, created_at, read_at
+                             FROM messages
+                             WHERE conversation_id = ? AND status = 'accepted'
+                               AND message_type = 'text'
+                             ORDER BY seq DESC LIMIT ?`).all(conversationId, Math.max(1, limit));
+    return rows.reverse().map(rowToMessage);
+}
+
+/* ───────────── 设置（大脑配置等） ───────────── */
+
+export function getSetting(db, key, fallback = null) {
+    const row = db.prepare("SELECT value FROM settings WHERE key = ?").get(key);
+    if (!row) return fallback;
+    try { return JSON.parse(row.value); } catch { return fallback; }
+}
+
+export function setSetting(db, key, value) {
+    db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+        .run(key, JSON.stringify(value), now());
+    return value;
 }
 
 export function markRead(db, messageId) {

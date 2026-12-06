@@ -58,6 +58,7 @@ fun TasksScreen(vm: AppViewModel) {
     val tasks by vm.tasks.collectAsStateWithLifecycle()
     val detail by vm.taskDetail.collectAsStateWithLifecycle()
     val loading by vm.taskLoading.collectAsStateWithLifecycle()
+    val refreshing by vm.tasksRefreshing.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) { vm.refreshTasks() }
 
@@ -68,8 +69,12 @@ fun TasksScreen(vm: AppViewModel) {
                 title = { Text("任务") },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
                 actions = {
-                    IconButton(onClick = { vm.refreshTasks() }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                    IconButton(onClick = { vm.refreshTasks() }, enabled = !refreshing) {
+                        if (refreshing) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                        }
                     }
                 },
             )

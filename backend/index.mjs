@@ -21,6 +21,7 @@ export function createMyClaw(ctx) {
         svc,
         db: svc.db,
         auth: svc.auth,
+        brain: svc.brain,
         hooks: svc.hooks,
         handleHttp: http,
         handleUpgrade(req, socket, head, url) {

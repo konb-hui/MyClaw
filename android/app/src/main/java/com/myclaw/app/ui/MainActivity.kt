@@ -1,6 +1,7 @@
 package com.myclaw.app.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -51,15 +52,38 @@ import com.myclaw.app.ui.messages.MessagesScreen
 import com.myclaw.app.ui.settings.SettingsScreen
 import com.myclaw.app.ui.tasks.TasksScreen
 import com.myclaw.app.ui.theme.MyClawTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    /** 通知点击带过来的会话 / 页签，交给 Compose 处理完即清空。 */
+    val pendingConversation = MutableStateFlow<String?>(null)
+    val pendingTab = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleDeepLink(intent)
         setContent {
             MyClawTheme {
                 Root()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme != "myclaw") return
+        when (uri.host) {
+            "conversation" -> uri.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }?.let {
+                pendingConversation.value = it
+            }
+            "tasks" -> pendingTab.value = "tasks"
         }
     }
 }
@@ -83,6 +107,16 @@ private fun Root(vm: AppViewModel = viewModel()) {
     }
 
     val ctx = LocalContext.current
+    // 点通知进来：切到对应会话（未登录时先忽略，登录后默认会话即可）。
+    LaunchedEffect(Unit) {
+        val activity = ctx as? MainActivity ?: return@LaunchedEffect
+        activity.pendingConversation.collect { id ->
+            if (id != null) {
+                if (loggedIn) vm.selectConversation(id)
+                activity.pendingConversation.value = null
+            }
+        }
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -125,6 +159,22 @@ private fun MainTabs(vm: AppViewModel) {
     LaunchedEffect(conversations) {
         if (conversations.isNotEmpty() && conversations.none { it.id == selected }) {
             vm.selectConversation(conversations.first().id)
+        }
+    }
+
+    // 任务通知点进来时直接切到「任务」页。
+    val ctx = LocalContext.current
+    LaunchedEffect(Unit) {
+        val activity = ctx as? MainActivity ?: return@LaunchedEffect
+        activity.pendingTab.collect { tab ->
+            if (tab != null) {
+                nav.navigate(tab) {
+                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                    launchSingleTop = true
+                    restoreState = true
+                }
+                activity.pendingTab.value = null
+            }
         }
     }
 

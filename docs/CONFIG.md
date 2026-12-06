@@ -19,15 +19,29 @@ Android 客户端不需要这些变量：服务器地址在 App 登录页填写�
    # 编辑 .env，把 FAIRY_HOME 改成实际目录
    ```
 
-3. 先预览补丁，再应用（会自动备份 `server.mjs`）：
+3. 把后端模块放进 acp-ws 的 `myclaw/` 子目录（`server.mjs` 里 import 的就是它）：
+
+   ```bash
+   mkdir -p "$FAIRY_HOME/tools/acp-ws/myclaw"
+   cp backend/*.mjs "$FAIRY_HOME/tools/acp-ws/myclaw/"
+   ```
+
+4. 先预览补丁，再应用（会自动备份 `server.mjs`）：
 
    ```bash
    node backend/patch-server.mjs
    node backend/patch-server.mjs --apply
    ```
 
-4. 重启 acp-ws，确认 `GET /api/health` 正常。
-5. 按 [BUILD.md](BUILD.md) 构建 Android App，在登录页填服务器地址和共享口令。
+5. 大脑切换补丁（让设置里换 CLI / 模型能真正重启 adapter；可重复执行，已打过会跳过）：
+
+   ```bash
+   node backend/patch-brain-cli.mjs
+   node backend/patch-brain-cli.mjs --apply
+   ```
+
+6. 重启 acp-ws，确认 `GET /api/health` 正常。
+7. 按 [BUILD.md](BUILD.md) 构建 Android App，在登录页填服务器地址和共享口令。
 
 如果 `server.mjs` 与补丁适配的版本不一致，第 3 步会提示锚点找不到并退出，不会改动文件。
 
@@ -54,6 +68,7 @@ Android 客户端不需要这些变量：服务器地址在 App 登录页填写�
 | `ACP_WS_MYCLAW_PUSH` | 否 | 推送 Outbox 目录，默认 `$FAIRY_HOME/storage/myclaw-push`。 |
 | `ACP_WS_LIVEVIEW` | 否 | 看板地址，默认 `http://127.0.0.1:7077`。 |
 | `ACP_WS_LIVEVIEW_TOKEN` | 否 | 看板口令文件路径，默认 `$FAIRY_HOME/storage/.live-view-token`。 |
+| `ADAPTER_CLI` / `ADAPTER_ARGS` | 否 | live server 启动 adapter 的 CLI/参数。App 设置里选的 CLI 档案会覆盖这两个值，无需手填。 |
 
 后四个变量由补丁写进 `server.mjs`，服务端运行时也可以覆盖。
 
@@ -82,12 +97,14 @@ node backend/patch-server.mjs
 ```bash
 # 1. 预览补丁会改哪些地方（不写盘）
 node backend/patch-server.mjs
+node backend/patch-brain-cli.mjs
 
 # 2. 确认后应用补丁（会先备份 server.mjs）
 node backend/patch-server.mjs --apply
+node backend/patch-brain-cli.mjs --apply
 
 # 3. 把 APK 投递到手机聊天框（需要看板的 phone-media.jsonl 链路）
-node tools/announce-apk.mjs dist/MyClaw-0.1.8.apk MyClaw-0.1.8.apk
+node tools/announce-apk.mjs dist/MyClaw-0.1.9.apk MyClaw-0.1.9.apk
 
 # 4. 只读检查消息库
 node tools/check-import.mjs

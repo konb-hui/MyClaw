@@ -207,6 +207,88 @@ data class TaskDetailResponse(
 @Serializable
 data class SimpleOk(val ok: Boolean = true)
 
+/* ───────────── 大脑配置 ───────────── */
+
+@Serializable
+data class BrainActive(
+    val type: String = "cli",
+    @SerialName("cli_id") val cliId: String? = null,
+    val model: String? = null,
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("api_model") val apiModel: String? = null,
+)
+
+@Serializable
+data class BrainRuntime(
+    @SerialName("cli_id") val cliId: String = "runtime",
+    @SerialName("cli_name") val cliName: String = "",
+    val command: String = "",
+    val model: String = "",
+)
+
+@Serializable
+data class BrainApply(
+    @SerialName("needs_restart") val needsRestart: Boolean = false,
+    val hint: String = "",
+)
+
+@Serializable
+data class CliProfile(
+    val id: String,
+    val name: String = "",
+    val command: String = "",
+    val args: List<String> = emptyList(),
+    val model: String = "",
+    val builtin: Boolean = false,
+)
+
+@Serializable
+data class ApiProvider(
+    val id: String,
+    val name: String = "",
+    @SerialName("base_url") val baseUrl: String = "",
+    @SerialName("has_key") val hasKey: Boolean = false,
+    @SerialName("key_hint") val keyHint: String = "",
+    val models: List<String> = emptyList(),
+    val model: String = "",
+)
+
+@Serializable
+data class BrainState(
+    val active: BrainActive = BrainActive(),
+    val runtime: BrainRuntime = BrainRuntime(),
+    val clis: List<CliProfile> = emptyList(),
+    val providers: List<ApiProvider> = emptyList(),
+    val apply: BrainApply = BrainApply(),
+)
+
+@Serializable
+data class BrainActiveRequest(
+    val type: String,
+    @SerialName("cli_id") val cliId: String? = null,
+    val model: String? = null,
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("api_model") val apiModel: String? = null,
+)
+
+@Serializable
+data class CliSaveRequest(
+    val id: String? = null,
+    val name: String,
+    val command: String,
+    val args: String = "",
+    val model: String = "",
+)
+
+@Serializable
+data class ProviderSaveRequest(
+    val id: String? = null,
+    val name: String,
+    @SerialName("base_url") val baseUrl: String,
+    @SerialName("api_key") val apiKey: String? = null,
+    val model: String? = null,
+)
+
 /* ───────────── 文件 / 看板 ───────────── */
 
 @Serializable

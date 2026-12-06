@@ -8,8 +8,14 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.myclaw.app.data.AppSettings
+import com.myclaw.app.data.ApiProvider
+import com.myclaw.app.data.BrainActiveRequest
+import com.myclaw.app.data.BrainState
 import com.myclaw.app.data.ChatRepository
+import com.myclaw.app.data.CliProfile
+import com.myclaw.app.data.CliSaveRequest
 import com.myclaw.app.data.FileRefDto
+import com.myclaw.app.data.ProviderSaveRequest
 import com.myclaw.app.data.RepoException
 import com.myclaw.app.data.SessionState
 import com.myclaw.app.data.TaskDetailResponse
@@ -35,6 +41,14 @@ import java.io.File
 import java.util.UUID
 
 data class LoginUi(val loading: Boolean = false, val error: String? = null)
+
+data class BrainUi(
+    val loading: Boolean = false,
+    val saving: Boolean = false,
+    val modelLoadingId: String? = null,
+    val error: String? = null,
+    val state: BrainState? = null,
+)
 
 enum class DownloadStatus { IDLE, RUNNING, DONE, FAILED }
 
@@ -304,10 +318,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun markAllRead() = repo.markAllRead()
 
+    private val _refreshing = MutableStateFlow(false)
+    val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
+
     fun refresh() {
+        if (_refreshing.value) return
+        _refreshing.value = true
         viewModelScope.launch {
-            runCatching { repo.syncAll() }
-            runCatching { repo.refreshTasks() }
+            try {
+                runCatching { repo.syncAll() }
+                runCatching { repo.refreshTasks() }
+            } finally {
+                _refreshing.value = false
+            }
         }
     }
 
@@ -348,8 +371,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val _tasksRefreshing = MutableStateFlow(false)
+    val tasksRefreshing: StateFlow<Boolean> = _tasksRefreshing.asStateFlow()
+
     fun refreshTasks() {
-        viewModelScope.launch { runCatching { repo.refreshTasks() } }
+        if (_tasksRefreshing.value) return
+        _tasksRefreshing.value = true
+        viewModelScope.launch {
+            try {
+                runCatching { repo.refreshTasks() }
+            } finally {
+                _tasksRefreshing.value = false
+            }
+        }
     }
 
     /* ───────────── 看板 ───────────── */
@@ -381,10 +415,134 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val _shotLoading = MutableStateFlow(false)
+    val shotLoading: StateFlow<Boolean> = _shotLoading.asStateFlow()
+
     fun refreshShot() {
+        if (_shotLoading.value) return
+        _shotLoading.value = true
         viewModelScope.launch {
-            val bytes = repo.dashboardShotBytes()
-            _dashShot.value = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            try {
+                val bytes = repo.dashboardShotBytes()
+                _dashShot.value = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            } finally {
+                _shotLoading.value = false
+            }
+        }
+    }
+
+    /* ───────────── 大脑配置 ───────────── */
+
+    private val _brain = MutableStateFlow(BrainUi())
+    val brain: StateFlow<BrainUi> = _brain.asStateFlow()
+
+    fun loadBrain(force: Boolean = false) {
+        val cur = _brain.value
+        if (cur.loading || (cur.state != null && !force)) return
+        _brain.value = cur.copy(loading = true, error = null)
+        viewModelScope.launch {
+            try {
+                _brain.value = _brain.value.copy(loading = false, state = repo.loadBrain(), error = null)
+            } catch (e: Exception) {
+                _brain.value = _brain.value.copy(loading = false, error = e.message ?: "大脑配置加载失败")
+            }
+        }
+    }
+
+    private fun brainMutation(block: suspend () -> BrainState) {
+        if (_brain.value.saving) return
+        _brain.value = _brain.value.copy(saving = true, error = null)
+        viewModelScope.launch {
+            try {
+                _brain.value = _brain.value.copy(saving = false, state = block())
+            } catch (e: Exception) {
+                val msg = e.message ?: "保存失败"
+                _brain.value = _brain.value.copy(saving = false, error = msg)
+                repo.toast(msg)
+            }
+        }
+    }
+
+    fun selectBrainType(type: String) {
+        val st = _brain.value.state ?: return
+        if (type == st.active.type) return
+        if (type == "api") {
+            val p = st.providers.firstOrNull()
+            if (p == null) {
+                repo.toast("先添加一个 API 供应商")
+                return
+            }
+            brainMutation {
+                repo.setBrainActive(
+                    BrainActiveRequest(type = "api", providerId = p.id, apiModel = p.model.ifBlank { p.models.firstOrNull() })
+                )
+            }
+        } else {
+            val c = st.clis.firstOrNull() ?: return
+            brainMutation { repo.setBrainActive(BrainActiveRequest(type = "cli", cliId = c.id, model = c.model)) }
+        }
+    }
+
+    fun selectBrainCli(cli: CliProfile, model: String? = null) {
+        brainMutation { repo.setBrainActive(BrainActiveRequest(type = "cli", cliId = cli.id, model = model ?: cli.model)) }
+    }
+
+    fun selectBrainProvider(provider: ApiProvider, model: String? = null) {
+        brainMutation {
+            repo.setBrainActive(
+                BrainActiveRequest(
+                    type = "api", providerId = provider.id,
+                    apiModel = model ?: provider.model.ifBlank { provider.models.firstOrNull() },
+                )
+            )
+        }
+    }
+
+    fun saveBrainCli(id: String?, name: String, command: String, args: String, model: String) {
+        brainMutation { repo.saveBrainCli(CliSaveRequest(id, name, command, args, model)) }
+    }
+
+    /** 改某个 CLI 档案的模型；如果它正是当前通道，顺手切过去。 */
+    fun setCliModel(cli: CliProfile, model: String) {
+        brainMutation {
+            // 当前进程这个档案不能改（它是 server 自己的启动方式），只能改「用哪个模型」
+            if (cli.builtin) {
+                repo.setBrainActive(BrainActiveRequest(type = "cli", cliId = cli.id, model = model))
+            } else {
+                val state = repo.saveBrainCli(CliSaveRequest(cli.id, cli.name, cli.command, cli.args.joinToString(" "), model))
+                if (state.active.type == "cli" && state.active.cliId == cli.id) {
+                    repo.setBrainActive(BrainActiveRequest(type = "cli", cliId = cli.id, model = model))
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun deleteBrainCli(id: String) {
+        brainMutation { repo.deleteBrainCli(id) }
+    }
+
+    fun saveBrainProvider(id: String?, name: String, baseUrl: String, apiKey: String?, model: String?) {
+        brainMutation { repo.saveBrainProvider(ProviderSaveRequest(id, name, baseUrl, apiKey, model)) }
+    }
+
+    fun deleteBrainProvider(id: String) {
+        brainMutation { repo.deleteBrainProvider(id) }
+    }
+
+    fun refreshBrainModels(id: String) {
+        if (_brain.value.modelLoadingId != null) return
+        _brain.value = _brain.value.copy(modelLoadingId = id, error = null)
+        viewModelScope.launch {
+            try {
+                _brain.value = _brain.value.copy(modelLoadingId = null, state = repo.refreshBrainModels(id))
+                repo.toast("模型列表已更新")
+            } catch (e: Exception) {
+                val msg = e.message ?: "加载模型失败"
+                _brain.value = _brain.value.copy(modelLoadingId = null, error = msg)
+                repo.toast(msg)
+            }
         }
     }
 

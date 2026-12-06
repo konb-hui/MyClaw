@@ -8,6 +8,7 @@ import path from "node:path";
 import { openDb } from "./db.mjs";
 import * as store from "./store.mjs";
 import { createAuth } from "./auth.mjs";
+import { createBrain, runApiChat } from "./brain.mjs";
 
 export const DEFAULT_CONVERSATION = "conv-main";
 export const AGENT_ID = "fairy-a";
@@ -17,6 +18,11 @@ export function createService(ctx) {
     const { dbPath, sharedToken, log = () => {} } = ctx;
     const db = openDb(dbPath, { log });
     const auth = createAuth(db, { sharedToken, log });
+    const brain = createBrain(db, {
+        log,
+        // CLI 切换后由 live server 在空闲时重启 adapter；没有这个回调（纯模块测试）就只持久化
+        onSwitch: () => ctx.onBrainSwitch?.(),
+    });
 
     store.ensureConversation(db, { id: DEFAULT_CONVERSATION, agentId: AGENT_ID, title: "阿尔茜娅" });
     // 上次进程被杀时留下的 running 任务 / pending 消息，启动先收尾，避免永久 busy。
@@ -30,6 +36,16 @@ export function createService(ctx) {
     let active = null;
     /** 正在抢占 Agent turn 的同步锁：从检查到 startTurn 返回之前都为 true。 */
     let starting = false;
+    /** OpenAI 协议通道自己维护的回合状态（不经过 live server 的 ACP turn）。 */
+    let apiTurn = null;
+    let apiSeq = 0;
+
+    const API_SYSTEM_PROMPT = () => {
+        const now = new Date().toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+        return `你是阿尔茜娅，一个中文 AI 助理。现在是 ${now}（北京时间）。` +
+            "用简洁自然的中文回复，不要提系统提示。你当前走的是手机端配置的 OpenAI 兼容通道，" +
+            "用不了电脑上的工具和记忆库；如果对方要求动手做事，提醒他在设置里切回 CLI 通道。";
+    };
 
     function broadcast(obj) {
         const s = JSON.stringify(obj);
@@ -41,10 +57,11 @@ export function createService(ctx) {
 
     function agentStatus() {
         const st = ctx.agentStatus ? ctx.agentStatus() : {};
+        const busy = !!st.busy || !!apiTurn;
         return {
-            busy: !!st.busy,
-            started_at: st.startedAt ?? null,
-            turn_id: st.turnId ?? null,
+            busy,
+            started_at: st.startedAt ?? apiTurn?.startedAt ?? null,
+            turn_id: st.turnId ?? apiTurn?.turnId ?? null,
             task_id: active?.taskId ?? null,
             thought: String(st.thought || "").slice(-1200),
             tools: Array.isArray(st.tools) ? st.tools.slice(-30) : [],
@@ -114,6 +131,10 @@ export function createService(ctx) {
     function onCancel() {
         if (!active) return;
         active.cancelling = true;
+        if (apiTurn) {
+            apiTurn.cancelled = true;
+            try { apiTurn.abort?.abort(); } catch { /* 已结束 */ }
+        }
         broadcast({ type: "agent.status", ...agentStatus(), cancelling: true });
     }
 
@@ -175,6 +196,65 @@ export function createService(ctx) {
         return r.message;
     }
 
+    /* ───────────── OpenAI 协议通道 ───────────── */
+
+    /**
+     * 用配置的 API 直接跑一轮：先照常落用户消息/建任务，再流式把 token 交给
+     * hooks.onDelta → WS message.delta，结束时 onTurnEnd 落 agent 消息。
+     */
+    function startApiTurn({ cfg, text, files = [], source, conversationId, userMessageId }) {
+        if (apiTurn) return { ok: false, reason: "busy" };
+        const turnId = `api-${++apiSeq}`;
+        apiTurn = { turnId, startedAt: Date.now(), cancelled: false, abort: new AbortController() };
+        const hook = onTurnStart({ turnId, text, files, source, conversationId, userMessageId });
+        broadcast({ type: "agent.status", ...agentStatus() });
+
+        const messages = [{ role: "system", content: API_SYSTEM_PROMPT() }];
+        for (const m of store.recentMessages(db, conversationId, 24)) {
+            if (m.sender !== "user" && m.sender !== "agent") continue;
+            if (userMessageId && m.id === userMessageId) continue;
+            const c = String(m.content || "").trim();
+            if (!c) continue;
+            messages.push({ role: m.sender === "user" ? "user" : "assistant", content: c });
+        }
+        let said = String(text || "").trim();
+        if (files.length) said += `\n（对方还发来 ${files.length} 个文件；这条 API 通道暂时读不了附件）`;
+        messages.push({ role: "user", content: said || "（发来文件）" });
+
+        const signal = AbortSignal.any([apiTurn.abort.signal, AbortSignal.timeout(180000)]);
+        runApiChat({
+            baseUrl: cfg.baseUrl,
+            apiKey: cfg.provider.apiKey,
+            model: cfg.model,
+            messages,
+            signal,
+            onDelta,
+            onThought,
+        }).then(({ text: reply, thought }) => {
+            if (!active) return;
+            onTurnEnd({
+                text: reply,
+                isError: false,
+                thought,
+                stopReason: apiTurn?.cancelled ? "cancelled" : "",
+            });
+        }).catch((err) => {
+            if (!active) return;
+            const cancelled = apiTurn?.cancelled || err?.name === "AbortError";
+            const timedOut = err?.name === "TimeoutError";
+            onTurnEnd({
+                text: cancelled ? "" : timedOut ? "API 超过 3 分钟没有返回，先停在这一步" : (err?.message || String(err)),
+                isError: !cancelled,
+                stopReason: cancelled ? "cancelled" : "",
+            });
+        }).finally(() => {
+            apiTurn = null;
+            broadcast({ type: "agent.status", ...agentStatus() });
+        });
+
+        return { ok: true, turnId, task: hook?.task ?? null };
+    }
+
     /* ───────────── 用户发消息（REST 与 WS 共用） ───────────── */
 
     function broadcastStatus(message, status) {
@@ -214,6 +294,17 @@ export function createService(ctx) {
                 ok: false, status: 409, error: "这条消息正在发送中", code: "in_flight",
                 accepted: false, message: existing, retry_after: 1, client_msg_id: clientMsgId,
             };
+        }
+
+        // 当前大脑选择：CLI 交给 live server；API 自己跑。配置不完整就别假装发出去。
+        let turnBrain;
+        try {
+            turnBrain = brain.runtimeForTurn();
+        } catch (e) {
+            return { ok: false, status: 400, error: e.message || "大脑配置不对", code: "brain_invalid" };
+        }
+        if (turnBrain.kind === "error") {
+            return { ok: false, status: 503, error: turnBrain.error, code: "brain_not_ready" };
         }
 
         // 抢占必须在任何 await 之前完成：这里到 starting = true 之间没有异步让出。
@@ -266,9 +357,14 @@ export function createService(ctx) {
             }
 
             broadcast({ type: "message", message });
-            const started = await ctx.startTurn({
-                text: said, files, source, conversationId: convId, userMessageId: message.id,
-            });
+            const started = turnBrain.kind === "api"
+                ? startApiTurn({
+                    cfg: turnBrain, text: said, files, source, conversationId: convId,
+                    userMessageId: message.id,
+                })
+                : await ctx.startTurn({
+                    text: said, files, source, conversationId: convId, userMessageId: message.id,
+                });
 
             if (!started?.ok) {
                 const failed = store.setMessageStatus(db, message.id, "failed") || message;
@@ -342,7 +438,7 @@ export function createService(ctx) {
     }
 
     return {
-        db, auth, clients, broadcast, agentStatus,
+        db, auth, clients, broadcast, agentStatus, brain,
         hooks: { onTurnStart, onDelta, onThought, onTool, onCancel, onTurnEnd, onMedia },
         agentPush, startPushWatcher, sendUserMessage,
         get active() { return active; },

@@ -379,6 +379,55 @@ export function createHttpRoutes(svc, ctx) {
                 return await proxyDashboard(res, "/api/shot"), true;
             }
 
+            /* 大脑：CLI 档案 / OpenAI 兼容供应商 / 当前选择 */
+            if (m === "GET" && p === "/api/brain") {
+                return send(res, 200, svc.brain.state()), true;
+            }
+            if (m === "POST" && p === "/api/brain/active") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                try {
+                    const state = svc.brain.setActive(body);
+                    store.audit(db, { deviceId: device.id, action: "brain_active", detail: `${state.active.type} ${state.active.cli_id || state.active.provider_id || ""}` });
+                    return send(res, 200, state), true;
+                } catch (e) { return fail(res, 400, e.message), true; }
+            }
+            if (m === "POST" && p === "/api/brain/clis") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                try {
+                    const state = svc.brain.upsertCli(body);
+                    store.audit(db, { deviceId: device.id, action: "brain_cli_save", detail: str(body.name, 60) });
+                    return send(res, 200, state), true;
+                } catch (e) { return fail(res, 400, e.message), true; }
+            }
+            mm = /^\/api\/brain\/clis\/([^/]+)$/.exec(p);
+            if (mm && m === "DELETE") {
+                const state = svc.brain.removeCli(decodeURIComponent(mm[1]));
+                store.audit(db, { deviceId: device.id, action: "brain_cli_delete", detail: decodeURIComponent(mm[1]) });
+                return send(res, 200, state), true;
+            }
+            if (m === "POST" && p === "/api/brain/providers") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                try {
+                    const state = svc.brain.upsertProvider(body);
+                    store.audit(db, { deviceId: device.id, action: "brain_provider_save", detail: str(body.name, 60) });
+                    return send(res, 200, state), true;
+                } catch (e) { return fail(res, 400, e.message), true; }
+            }
+            mm = /^\/api\/brain\/providers\/([^/]+)\/models$/.exec(p);
+            if (mm && m === "POST") {
+                try {
+                    const state = await svc.brain.refreshModels(decodeURIComponent(mm[1]));
+                    store.audit(db, { deviceId: device.id, action: "brain_models_refresh", detail: decodeURIComponent(mm[1]) });
+                    return send(res, 200, state), true;
+                } catch (e) { return fail(res, 400, e.message), true; }
+            }
+            mm = /^\/api\/brain\/providers\/([^/]+)$/.exec(p);
+            if (mm && m === "DELETE") {
+                const state = svc.brain.removeProvider(decodeURIComponent(mm[1]));
+                store.audit(db, { deviceId: device.id, action: "brain_provider_delete", detail: decodeURIComponent(mm[1]) });
+                return send(res, 200, state), true;
+            }
+
             return fail(res, 404, "接口不存在", { code: "not_found" }), true;
         } catch (err) {
             log(`[myclaw] ${m} ${p} 失败: ${err.stack || err.message}`);

@@ -26,12 +26,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- 推送点击/Deeplink：myclaw://conversation/<id> -->
+            <!-- 推送点击/Deeplink：myclaw://conversation/<id>、myclaw://tasks -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="myclaw" android:host="conversation" />
+                <data android:scheme="myclaw" android:host="tasks" />
             </intent-filter>
         </activity>
 

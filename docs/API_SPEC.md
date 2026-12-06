@@ -372,7 +372,7 @@ App 不直接持有 live-view 口令；服务端读 `<Fairy 数据目录>/storag
 
 她的主动消息必须**先落消息表、再进通知队列**（Outbox Pattern），不允许「只在 WS 里喊一声」。
 
-> **当前状态：厂商推送（MiPush 等）尚未实现。** `notification_events` / `outbox_events` 已按最终接口落库，推送 worker 留待二期；在此之前主动消息只走 WebSocket 实时下发，离线设备收不到系统通知。
+> **当前状态：厂商推送（MiPush 等）尚未实现。** `notification_events` / `outbox_events` 已按最终接口落库，推送 worker 留待二期。App 端已做**本地通知**：进程与 `/ws/v2` 还活着时，收到 agent 消息或任务结束会在通知栏提醒（会话级去重，前台或正在看该会话时不响）；进程被系统杀掉或长时间在后台被冻结后，仍然收不到通知，这部分等二期推送。
 
 两条入口：
 
@@ -470,3 +470,26 @@ App 不直接持有 live-view 口令；服务端读 `<Fairy 数据目录>/storag
 5. **重连/冷启**：单独持久化 `last_synced_seq`（不要用消息表 `MAX(seq)` 推断，否则本地缺中间段时游标会跳过缺口），冷启先 REST `/api/sync` 再连 WS；WS 断了 UI 显示「重连中」，不影响已落库内容。待发消息在 hello 后按 `client_msg_id` 查询/重试，不静默丢弃。
 6. **推送**（Phase 2）：收到 MiPush 通知点开 → deeplink `myclaw://conversation/conv-main` → 进会话 → 先 `/api/sync` 拉到那条 `message_id` 再定位。推送 payload **只放 message_id/conversation_id/priority**，正文由 App 拉取（不把敏感内容交给厂商通道）。
 7. **镜像/自签证书**：生产走 HTTPS（既有域名 + 隧道）；自签调试可用 `network_security_config` 放行单域名。
+
+---
+
+## 16. 大脑设置（CLI / OpenAI 兼容 API）
+
+App 的「设置 → 大脑」就是这一组接口。数据存在同一个 sqlite 的 `settings` 表（键 `brain.clis` / `brain.providers` / `brain.active`），不新增表、不升 schema 版本。
+
+| 接口 | 说明 |
+|---|---|
+| `GET /api/brain` | 当前选择、内置 CLI、CLI 档案、API 供应商（Key 只回尾号）、`apply.hint` |
+| `POST /api/brain/active` | 切换通道。`{ "type":"cli", "cli_id":"…", "model":"…" }` 或 `{ "type":"api", "provider_id":"…", "api_model":"…" }` |
+| `POST /api/brain/clis` | 新增/修改 CLI 档案。`{ id?, name, command, args, model }`，`args` 可用空格分隔的字符串 |
+| `DELETE /api/brain/clis/{id}` | 删除 CLI 档案（内置的 `runtime` 不可删） |
+| `POST /api/brain/providers` | 新增/修改 API 供应商。`{ id?, name, base_url, api_key?, model? }`；`api_key` 留空表示沿用旧 Key |
+| `POST /api/brain/providers/{id}/models` | 用保存的 Key 请求 `GET {base_url}/models`，把模型列表存下来并返回 `{ ...state, models }` |
+| `DELETE /api/brain/providers/{id}` | 删除供应商；如果正在用就退回内置 CLI |
+
+约定：
+
+- **API 通道即时生效**：`sendUserMessage` 发现当前是 API，就在 MyClaw 进程内直接 POST `/chat/completions`（`stream:true`），不再经过 live server 的 ACP 会话。思考字段 `delta.reasoning_content` 会转发成 WS 的 thought。
+- **CLI 通道换进程**：CLI 只决定「adapter 怎么起」（`ADAPTER_CLI` / `ADAPTER_ARGS`）。运行过 `backend/patch-brain-cli.mjs --apply` 的 server 会在切换后、adapter 空闲时自动重启一次；没打这个补丁时，档案只保存不生效，需要手动重启后端。
+- **Key 不回明文**：接口只回 `has_key` 与 `key_hint`（如 `sk-…abcd`）；`api_key` 只在写入时出现。
+- **内置 CLI**：`runtime` 代表当前进程实际使用的 CLI/模型，不能编辑或删除，但可以把它作为一个可选档案直接切换。

@@ -1,0 +1,382 @@
+/**
+ * 大脑配置：CLI 档案 / OpenAI 兼容供应商 / 当前选择。
+ *
+ * 设计取舍：
+ * - CLI 档案只存「怎么起」，真正换通道要 live server 重新 spawn adapter；
+ *   这里负责持久化 + 告诉前端「需重启生效」，并在补丁版 server 里提供 env 覆盖。
+ * - OpenAI 协议通道由本模块直接请求，不依赖 adapter，保存后即时生效。
+ * - API Key 存本机 sqlite，接口永远只回尾号（sk-…abcd），不回明文。
+ */
+import crypto from "node:crypto";
+import path from "node:path";
+import * as store from "./store.mjs";
+
+const K_CLIS = "brain.clis";
+const K_PROVIDERS = "brain.providers";
+const K_ACTIVE = "brain.active";
+const RUNTIME_ID = "runtime";
+const DEFAULT_MODEL = "deepseek-v4.1-flash";
+
+const clip = (v, n) => String(v ?? "").trim().slice(0, n);
+
+/** live server 进程实际在用的 adapter 参数（env 或 adapter 默认值）。 */
+export function runtimeCli() {
+    const command = clip(process.env.ADAPTER_CLI, 400);
+    let args = ["--acp", "--acp-transport", "stdio"];
+    try {
+        const parsed = JSON.parse(process.env.ADAPTER_ARGS || "");
+        if (Array.isArray(parsed) && parsed.length) args = parsed.map(String);
+    } catch { /* 用默认 */ }
+    let model = "";
+    for (let i = 0; i < args.length - 1; i++) {
+        if (["--model", "-m"].includes(String(args[i]).toLowerCase())) model = String(args[i + 1]);
+    }
+    const codebuddy = /codebuddy|workbuddy/i.test(command) || !command;
+    if (!model && codebuddy) model = clip(process.env.ADAPTER_SAFE_MODEL, 120) || DEFAULT_MODEL;
+    return {
+        id: RUNTIME_ID,
+        name: command ? path.basename(command).replace(/\.(exe|cmd|bat)$/i, "") : "CodeBuddy（默认）",
+        command,
+        args,
+        model: model || DEFAULT_MODEL,
+        builtin: true,
+    };
+}
+
+/** 把用户填的地址补成模型接口的根（到 /v1 为止）。 */
+export function normalizeApiBase(raw) {
+    let s = clip(raw, 500);
+    if (!s) throw new Error("API 地址不能空");
+    if (!/^https?:\/\//i.test(s)) s = "https://" + s;
+    s = s.replace(/\/+$/, "").replace(/\/chat\/completions$/i, "");
+    // 大多数人只填 api.openai.com，OpenAI 官方必须带 /v1
+    if (/^https?:\/\/api\.openai\.com$/i.test(s)) s += "/v1";
+    return s;
+}
+
+const maskKey = (key) => {
+    const k = String(key || "");
+    if (!k) return "";
+    if (k.length <= 8) return "••••";
+    return `${k.slice(0, 3)}…${k.slice(-4)}`;
+};
+
+export function createBrain(db, { log = () => {}, onSwitch = () => {} } = {}) {
+    const read = (key, fallback) => store.getSetting(db, key, fallback);
+    const write = (key, value) => store.setSetting(db, key, value);
+
+    function cliList() {
+        const saved = Array.isArray(read(K_CLIS, [])) ? read(K_CLIS, []) : [];
+        const runtime = runtimeCli();
+        const out = [runtime];
+        for (const c of saved) {
+            if (!c || !c.id || c.id === RUNTIME_ID) continue;
+            out.push({ ...c, builtin: false });
+        }
+        return out;
+    }
+
+    function providerList() {
+        const saved = read(K_PROVIDERS, []);
+        return Array.isArray(saved) ? saved.filter((p) => p && p.id) : [];
+    }
+
+    const pubProvider = (p) => ({
+        id: p.id,
+        name: p.name || "",
+        base_url: p.baseUrl || "",
+        has_key: !!p.apiKey,
+        key_hint: maskKey(p.apiKey),
+        models: Array.isArray(p.models) ? p.models : [],
+        model: p.model || "",
+    });
+
+    function active() {
+        const a = read(K_ACTIVE, null);
+        if (a && (a.type === "api" || a.type === "cli")) return a;
+        const runtime = runtimeCli();
+        return { type: "cli", cliId: RUNTIME_ID, model: runtime.model };
+    }
+
+    function needsRestart(a) {
+        if (a.type !== "cli") return false;
+        const runtime = runtimeCli();
+        if ((a.cliId || RUNTIME_ID) !== RUNTIME_ID) return true;
+        return (a.model || runtime.model) !== runtime.model;
+    }
+
+    function state() {
+        const runtime = runtimeCli();
+        const a = active();
+        const providers = providerList();
+        const clis = cliList();
+        const apiProvider = a.type === "api" ? providers.find((p) => p.id === a.providerId) : null;
+        return {
+            active: {
+                type: a.type,
+                cli_id: a.cliId || null,
+                model: a.model || null,
+                provider_id: a.providerId || null,
+                api_model: a.apiModel || null,
+            },
+            runtime: {
+                cli_id: runtime.id,
+                cli_name: runtime.name,
+                command: runtime.command,
+                model: runtime.model,
+            },
+            clis,
+            providers: providers.map(pubProvider),
+            apply: {
+                needs_restart: needsRestart(a),
+                // 给前端一句人话；API 通道即时生效，CLI 通道由 live server 空闲时自动换 adapter
+                hint: needsRestart(a)
+                    ? "CLI 已切换，适配器空闲时自动重启生效"
+                    : a.type === "api"
+                        ? (apiProvider ? "API 通道即时生效" : "请选择一个可用的 API")
+                        : "正在使用当前进程里的 CLI",
+            },
+        };
+    }
+
+    function findCli(id) {
+        return cliList().find((c) => c.id === id) || null;
+    }
+
+    function upsertCli(input = {}) {
+        const command = clip(input.command, 400);
+        if (!command) throw new Error("CLI 命令/路径不能空");
+        let args = input.args;
+        if (typeof args === "string") {
+            args = args.trim() ? args.trim().split(/\s+/) : [];
+        }
+        if (!Array.isArray(args)) args = [];
+        args = args.slice(0, 30).map((a) => clip(a, 300)).filter(Boolean);
+        const item = {
+            id: clip(input.id, 64) || crypto.randomUUID(),
+            name: clip(input.name, 60) || path.basename(command).replace(/\.(exe|cmd|bat)$/i, ""),
+            command,
+            args,
+            model: clip(input.model, 120),
+        };
+        if (item.id === RUNTIME_ID) throw new Error("不能覆盖当前进程的 CLI，请新增一个");
+        const saved = (read(K_CLIS, []) || []).filter((c) => c && c.id && c.id !== item.id);
+        saved.push(item);
+        write(K_CLIS, saved);
+        log(`[myclaw] 保存 CLI 档案 ${item.name} (${item.id})`);
+        return state();
+    }
+
+    function removeCli(id) {
+        const saved = (read(K_CLIS, []) || []).filter((c) => c && c.id && c.id !== id);
+        write(K_CLIS, saved);
+        const a = active();
+        if (a.type === "cli" && a.cliId && a.cliId !== RUNTIME_ID && !saved.some((c) => c.id === a.cliId)) {
+            const runtime = runtimeCli();
+            write(K_ACTIVE, { type: "cli", cliId: RUNTIME_ID, model: runtime.model });
+        }
+        return state();
+    }
+
+    function upsertProvider(input = {}) {
+        const baseUrl = normalizeApiBase(input.baseUrl ?? input.base_url);
+        const id = clip(input.id, 64) || crypto.randomUUID();
+        const saved = providerList();
+        const existing = saved.find((p) => p.id === id);
+        const apiKey = typeof input.apiKey === "string" && input.apiKey.trim()
+            ? input.apiKey.trim().slice(0, 400)
+            : existing?.apiKey || "";
+        const item = {
+            id,
+            name: clip(input.name, 60) || new URL(baseUrl + "/").host,
+            baseUrl,
+            apiKey,
+            models: Array.isArray(input.models) ? input.models.map((m) => clip(m, 120)).filter(Boolean).slice(0, 500) : existing?.models || [],
+            model: clip(input.model, 120) || existing?.model || "",
+        };
+        const next = saved.filter((p) => p.id !== id);
+        next.push(item);
+        write(K_PROVIDERS, next);
+        log(`[myclaw] 保存 API 供应商 ${item.name} key=${item.apiKey ? "yes" : "no"}`);
+        return state();
+    }
+
+    function removeProvider(id) {
+        const next = providerList().filter((p) => p.id !== id);
+        write(K_PROVIDERS, next);
+        const a = active();
+        if (a.type === "api" && a.providerId === id) {
+            const runtime = runtimeCli();
+            write(K_ACTIVE, { type: "cli", cliId: RUNTIME_ID, model: runtime.model });
+        }
+        return state();
+    }
+
+    function setActive(input = {}) {
+        const type = input.type === "api" ? "api" : "cli";
+        if (type === "cli") {
+            const runtime = runtimeCli();
+            const id = clip(input.cliId ?? input.cli_id, 64) || RUNTIME_ID;
+            const cli = id === RUNTIME_ID ? runtime : findCli(id);
+            if (!cli) throw new Error("CLI 档案不存在");
+            const model = clip(input.model, 120) || cli.model || runtime.model;
+            write(K_ACTIVE, { type: "cli", cliId: cli.id, model });
+            // 通知 live server：如果 adapter 空闲就重启，用新的 CLI/模型
+            try { onSwitch(state()); } catch (e) { log(`[myclaw] 切换回调失败：${e.message}`); }
+        } else {
+            const id = clip(input.providerId ?? input.provider_id, 64);
+            const p = providerList().find((x) => x.id === id);
+            if (!p) throw new Error("API 供应商不存在");
+            const model = clip(input.apiModel ?? input.api_model, 120) || p.model || p.models[0] || "";
+            // 顺手记住这个供应商上次用的模型
+            p.model = model;
+            write(K_PROVIDERS, providerList().map((x) => (x.id === p.id ? p : x)));
+            write(K_ACTIVE, { type: "api", providerId: p.id, apiModel: model });
+        }
+        return state();
+    }
+
+    /** 这一轮真正该怎么跑：CLI 交给 live server；API 自己请求。 */
+    function runtimeForTurn() {
+        const a = active();
+        if (a.type !== "api") return { kind: "cli" };
+        const p = providerList().find((x) => x.id === a.providerId);
+        if (!p) return { kind: "error", error: "API 供应商不存在，请在设置里重新选择" };
+        if (!p.apiKey) return { kind: "error", error: "这个 API 还没有填 Key" };
+        if (!a.apiModel) return { kind: "error", error: "这个 API 还没有选择模型" };
+        return { kind: "api", provider: p, model: a.apiModel, baseUrl: normalizeApiBase(p.baseUrl) };
+    }
+
+    /**
+     * live server spawn adapter 时要覆盖的 env。
+     * 选的是进程内置 CLI 且没改模型 → 返回 {}，完全沿用现在的启动方式；
+     * 选了别的 CLI / 换了模型 → 给出 ADAPTER_CLI + ADAPTER_ARGS。
+     */
+    function cliEnv() {
+        const a = active();
+        if (a.type !== "cli") return {};
+        const runtime = runtimeCli();
+        const cli = a.cliId && a.cliId !== RUNTIME_ID ? findCli(a.cliId) : runtime;
+        if (!cli) return {};
+        const model = clip(a.model, 120) || cli.model || "";
+        const sameAsRuntime = cli.id === RUNTIME_ID && model === runtime.model;
+        if (sameAsRuntime) return {};
+        const args = (Array.isArray(cli.args) ? cli.args : []).map(String).filter(Boolean);
+        // 去掉原有的模型参数，确保最终用的就是界面上选的那个
+        const kept = [];
+        for (let i = 0; i < args.length; i++) {
+            if (/^(-m|--model)$/i.test(args[i])) { i++; continue; }
+            kept.push(args[i]);
+        }
+        if (model) kept.push("--model", model);
+        const env = {};
+        if (cli.command) env.ADAPTER_CLI = cli.command;
+        env.ADAPTER_ARGS = JSON.stringify(kept);
+        if (model) env.ADAPTER_SAFE_MODEL = model;
+        return env;
+    }
+
+    async function refreshModels(id) {
+        const p = providerList().find((x) => x.id === id);
+        if (!p) throw new Error("API 供应商不存在");
+        if (!p.apiKey) throw new Error("先填 API Key 才能加载模型");
+        const base = normalizeApiBase(p.baseUrl);
+        let res;
+        try {
+            res = await fetch(base + "/models", {
+                headers: { Authorization: `Bearer ${p.apiKey}`, Accept: "application/json" },
+                signal: AbortSignal.timeout(20000),
+            });
+        } catch (e) {
+            throw new Error(`连不上 ${base}：${e.message}`);
+        }
+        const text = await res.text();
+        if (!res.ok) throw new Error(`加载模型失败 HTTP ${res.status}：${text.slice(0, 200)}`);
+        let json;
+        try { json = JSON.parse(text); } catch { throw new Error("模型列表不是 JSON"); }
+        const arr = Array.isArray(json?.data) ? json.data
+            : Array.isArray(json?.models) ? json.models
+                : Array.isArray(json) ? json : [];
+        const models = [...new Set(arr.map((x) => (typeof x === "string" ? x : x?.id || x?.name))
+            .filter(Boolean).map((x) => String(x).slice(0, 120)))].sort();
+        if (!models.length) throw new Error("接口没有返回任何模型");
+        p.models = models;
+        if (!p.model || !models.includes(p.model)) p.model = models[0];
+        write(K_PROVIDERS, providerList().map((x) => (x.id === p.id ? p : x)));
+        const a = active();
+        if (a.type === "api" && a.providerId === p.id && (!a.apiModel || !models.includes(a.apiModel))) {
+            write(K_ACTIVE, { ...a, apiModel: p.model });
+        }
+        log(`[myclaw] ${p.name} 加载到 ${models.length} 个模型`);
+        return { ...state(), models };
+    }
+
+    return {
+        state, setActive, upsertCli, removeCli, upsertProvider, removeProvider,
+        refreshModels, runtimeForTurn, cliEnv,
+    };
+}
+
+/** 播放一轮 OpenAI 兼容的流式回复。onDelta/onThought 拿到增量，返回值是本轮全文。 */
+export async function runApiChat({ baseUrl, apiKey, model, messages, signal, onDelta, onThought }) {
+    const base = normalizeApiBase(baseUrl);
+    let res;
+    try {
+        res = await fetch(base + "/chat/completions", {
+            method: "POST",
+            headers: {
+                Authorization: `Bearer ${apiKey}`,
+                "Content-Type": "application/json",
+                Accept: "text/event-stream",
+            },
+            body: JSON.stringify({ model, messages, stream: true }),
+            signal,
+        });
+    } catch (e) {
+        if (e.name === "AbortError") throw e;
+        throw new Error(`连不上 ${base}：${e.message}`);
+    }
+    if (!res.ok) {
+        const t = await res.text().catch(() => "");
+        throw new Error(`HTTP ${res.status}：${t.slice(0, 300) || "接口报错"}`);
+    }
+    const ctype = String(res.headers.get("content-type") || "");
+    if (!ctype.includes("text/event-stream")) {
+        // 有些兼容实现忽略 stream 参数，直接回一整块 JSON
+        const j = await res.json().catch(() => null);
+        const text = j?.choices?.[0]?.message?.content || "";
+        if (text) onDelta(text);
+        return { text, thought: "" };
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error("接口没有返回内容");
+    const decoder = new TextDecoder();
+    let buf = "";
+    let text = "";
+    let thought = "";
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, idx).replace(/\r$/, "");
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith("data:")) continue;
+            const data = line.slice(5).trim();
+            if (!data || data === "[DONE]") continue;
+            let j;
+            try { j = JSON.parse(data); } catch { continue; }
+            const delta = j?.choices?.[0]?.delta || {};
+            if (typeof delta.content === "string" && delta.content) {
+                text += delta.content;
+                onDelta(delta.content);
+            }
+            if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+                thought += delta.reasoning_content;
+                onThought(thought.slice(-1200));
+            }
+        }
+    }
+    return { text, thought };
+}

@@ -14,6 +14,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -91,6 +93,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -101,8 +104,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -155,6 +162,7 @@ fun ChatScreen(vm: AppViewModel) {
     val title by vm.activeTitle.collectAsStateWithLifecycle()
     val attachments by vm.attachments.collectAsStateWithLifecycle()
     val uploading by vm.uploading.collectAsStateWithLifecycle()
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var searchOpen by rememberSaveable { mutableStateOf(false) }
@@ -290,8 +298,15 @@ fun ChatScreen(vm: AppViewModel) {
                         }) {
                             Icon(Icons.Filled.Search, contentDescription = "搜索")
                         }
-                        IconButton(onClick = { vm.refresh() }) {
-                            Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                        IconButton(onClick = { vm.refresh() }, enabled = !refreshing) {
+                            if (refreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Icon(Icons.Filled.Refresh, contentDescription = "刷新")
+                            }
                         }
                     },
                 )
@@ -779,17 +794,93 @@ private fun ImagePreviewDialog(vm: AppViewModel, mediaId: String, onDismiss: () 
             .addHeader("Authorization", "Bearer ${vm.repo.tokenForMedia().orEmpty()}")
             .build()
     }
-    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
-        AsyncImage(
-            model = request,
-            contentDescription = "查看大图",
-            contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .clickable { onDismiss() },
-        )
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var box by remember { mutableStateOf(IntSize.Zero) }
+    val gesture = rememberTransformableState { zoom, pan, _ ->
+        val next = (scale * zoom).coerceIn(1f, 8f)
+        scale = next
+        // 缩回原始大小时把位移一起归零，避免图片停在屏幕外
+        offset = if (next <= 1f) Offset.Zero else clampPan(offset + pan, next, box)
     }
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .onSizeChanged { box = it }
+                .pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { if (scale <= 1.01f) onDismiss() },
+                        onDoubleTap = { tap ->
+                            if (scale > 1.01f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                // 以双击位置为中心放大，方便看细节
+                                val target = 2.5f
+                                val cx = tap.x - box.width / 2f
+                                val cy = tap.y - box.height / 2f
+                                scale = target
+                                offset = clampPan(
+                                    Offset(-cx * (target - 1f), -cy * (target - 1f)),
+                                    target,
+                                    box,
+                                )
+                            }
+                        },
+                    )
+                }
+                .transformable(gesture),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = request,
+                contentDescription = "查看大图",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(12.dp),
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = "关闭", tint = Color.White)
+            }
+            if (scale <= 1.01f) {
+                Text(
+                    "双指缩放 · 双击放大 · 点空白关闭",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 28.dp),
+                )
+            }
+        }
+    }
+}
+
+/** 把平移限制在放大后可移动的范围内，防止图片被拖出屏幕。 */
+private fun clampPan(offset: Offset, scale: Float, box: IntSize): Offset {
+    if (scale <= 1.01f || box.width == 0 || box.height == 0) return Offset.Zero
+    val maxX = box.width * (scale - 1f) / 2f
+    val maxY = box.height * (scale - 1f) / 2f
+    return Offset(
+        offset.x.coerceIn(-maxX, maxX),
+        offset.y.coerceIn(-maxY, maxY),
+    )
 }
 
 @Composable
@@ -1083,6 +1174,7 @@ fun DashboardSheet(vm: AppViewModel, onDismiss: () -> Unit) {
     val dash by vm.dash.collectAsStateWithLifecycle()
     val shot by vm.dashShot.collectAsStateWithLifecycle()
     val loading by vm.dashLoading.collectAsStateWithLifecycle()
+    val shotLoading by vm.shotLoading.collectAsStateWithLifecycle()
     val error by vm.dashError.collectAsStateWithLifecycle()
     var selectedBot by remember { mutableStateOf<String?>(null) }
     var sendText by remember { mutableStateOf("") }
@@ -1100,7 +1192,7 @@ fun DashboardSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("看板", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                 if (loading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                IconButton(onClick = { vm.refreshDashboard(selectedBot) }) {
+                IconButton(onClick = { vm.refreshDashboard(selectedBot) }, enabled = !loading) {
                     Icon(Icons.Filled.Refresh, null)
                 }
             }
@@ -1152,7 +1244,13 @@ fun DashboardSheet(vm: AppViewModel, onDismiss: () -> Unit) {
             }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { vm.refreshShot() }) { Text("截屏看看") }
+                TextButton(onClick = { vm.refreshShot() }, enabled = !shotLoading) {
+                    if (shotLoading) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(if (shotLoading) "截屏中…" else "截屏看看")
+                }
                 if (shot != null) {
                     TextButton(onClick = { showShot = true }) { Text("看大图") }
                 }
