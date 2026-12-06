@@ -5,16 +5,32 @@
  * - 只碰 MYCLAW_AGENT_HOME 下的白名单文件，不接受任意路径。
  * - 保存前先备份（AGENTS.md.bak-时间戳），写临时文件再原子替换。
  * - 运行中的回合不接保存请求，避免改到一半的提示词。
+ *
+ * 目录解析顺序（不写死本机路径）：
+ *   MYCLAW_AGENT_HOME → $FAIRY_HOME/chat-bot → 模块上三级/chat-bot → 当前工作目录
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MAX_BYTES = 200_000;
 const RUNTIME_LIMIT = 32_768; // 运行时只喂前 32KB，界面上要提示
 
-const HOME = process.env.MYCLAW_AGENT_HOME || "D:\\Fairy\\chat-bot";
-const PERSONA = process.env.MYCLAW_PERSONA_FILE || path.join(HOME, "AGENTS.md");
 const RELATED = ["memory.md", "小本本.md", "工具手册.md"];
+
+function pickHome() {
+    const candidates = [
+        process.env.FAIRY_HOME && path.join(process.env.FAIRY_HOME, "chat-bot"),
+        path.resolve(HERE, "..", "..", "..", "chat-bot"),
+    ].filter(Boolean);
+    for (const p of candidates) {
+        try {
+            if (fs.statSync(p).isDirectory()) return p;
+        } catch { /* 不存在就下一个 */ }
+    }
+    return process.cwd();
+}
 
 const statOf = (file) => {
     try {
@@ -42,17 +58,20 @@ function parseFront(raw) {
                 buf.push(lines[++i].trim());
             }
             value = buf.join(" ").trim();
+        } else if (value.length >= 2 &&
+            ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'")))) {
+            value = value.slice(1, -1).trim();
         }
         if (value) out[key] = value;
     }
     return out;
 }
 
-function readSkills() {
+function readSkills(home) {
     const roots = [
-        { dir: path.join(HOME, ".codebuddy", "skills"), source: "CodeBuddy" },
-        { dir: path.join(HOME, ".qoder", "skills"), source: "Qoder" },
-        { dir: path.join(HOME, ".mcode-home", "skills"), source: "mcode" },
+        { dir: path.join(home, ".codebuddy", "skills"), source: "CodeBuddy" },
+        { dir: path.join(home, ".qoder", "skills"), source: "Qoder" },
+        { dir: path.join(home, ".mcode-home", "skills"), source: "mcode" },
     ];
     const seen = new Set();
     const out = [];
@@ -86,8 +105,8 @@ function readSkills() {
     return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function readMcp() {
-    const files = [path.join(HOME, ".mcp.json"), path.join(HOME, ".qoder", "mcp.json")];
+function readMcp(home) {
+    const files = [path.join(home, ".mcp.json"), path.join(home, ".qoder", "mcp.json")];
     const map = new Map();
     for (const file of files) {
         let cfg;
@@ -116,10 +135,10 @@ function readMcp() {
     return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function backups() {
+function backups(persona) {
     try {
-        return fs.readdirSync(path.dirname(PERSONA))
-            .filter((n) => n.startsWith(path.basename(PERSONA) + ".bak-"))
+        return fs.readdirSync(path.dirname(persona))
+            .filter((n) => n.startsWith(path.basename(persona) + ".bak-"))
             .sort()
             .reverse()
             .slice(0, 8);
@@ -128,7 +147,10 @@ function backups() {
     }
 }
 
-export function createAgentApi({ log = () => {} } = {}) {
+export function createAgentApi({ log = () => {}, home = "" } = {}) {
+    const HOME = home || process.env.MYCLAW_AGENT_HOME || pickHome();
+    const PERSONA = process.env.MYCLAW_PERSONA_FILE || path.join(HOME, "AGENTS.md");
+
     function persona() {
         let content = "";
         try {
@@ -145,7 +167,7 @@ export function createAgentApi({ log = () => {} } = {}) {
             limit: RUNTIME_LIMIT,
             max_edit: MAX_BYTES,
             updated_at: st ? st.updated_at : 0,
-            backups: backups(),
+            backups: backups(PERSONA),
             related: RELATED.map((n) => {
                 const s = statOf(path.join(HOME, n));
                 return { name: n, ...(s || { bytes: 0, updated_at: 0 }) };
@@ -161,11 +183,19 @@ export function createAgentApi({ log = () => {} } = {}) {
         fs.mkdirSync(dir, { recursive: true });
         if (fs.existsSync(PERSONA)) {
             const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-            fs.copyFileSync(PERSONA, `${PERSONA}.bak-${stamp}`);
+            let backup = `${PERSONA}.bak-${stamp}`;
+            let n = 1;
+            // 同一秒内连存两次时不互相覆盖
+            while (fs.existsSync(backup)) backup = `${PERSONA}.bak-${stamp}-${n++}`;
+            fs.copyFileSync(PERSONA, backup);
         }
         const tmp = `${PERSONA}.tmp-${process.pid}-${Date.now()}`;
-        fs.writeFileSync(tmp, buf, "utf-8");
-        fs.renameSync(tmp, PERSONA);
+        try {
+            fs.writeFileSync(tmp, buf, "utf-8");
+            fs.renameSync(tmp, PERSONA);
+        } finally {
+            try { fs.rmSync(tmp, { force: true }); } catch { /* 已 rename 掉 */ }
+        }
         log(`[myclaw] 设定已保存 ${buf.length} 字节`);
         return persona();
     }
@@ -173,8 +203,8 @@ export function createAgentApi({ log = () => {} } = {}) {
     function inventory() {
         return {
             home: HOME,
-            skills: readSkills(),
-            mcp: readMcp(),
+            skills: readSkills(HOME),
+            mcp: readMcp(HOME),
             updated_at: Date.now(),
         };
     }

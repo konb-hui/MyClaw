@@ -858,8 +858,10 @@ class ChatRepository(private val c: AppContainer) {
         if (!s.pushEnabled || !s.notifyAgent || s.dndEnabled) return
         if (!claimNotify(dto.id)) return
         val convTitle = convDao.get(dto.conversationId)?.title ?: ""
-        Notify.agentMessage(c.appContext, dto.conversationId, convTitle, snippetOf(dto), vibrate = s.vibrate)
-        c.settings.setLastNotifyAt(System.currentTimeMillis())
+        // 没弹出来（权限被关/系统拦了）就不要刷新「最近提醒」，免得设置页说谎
+        if (Notify.agentMessage(c.appContext, dto.conversationId, convTitle, snippetOf(dto), vibrate = s.vibrate)) {
+            c.settings.setLastNotifyAt(System.currentTimeMillis())
+        }
     }
 
     /**
@@ -881,8 +883,9 @@ class ChatRepository(private val c: AppContainer) {
             if (!claimNotify(last.id)) return@forEach
             val convTitle = convDao.get(convId)?.title ?: ""
             val text = if (list.size > 1) "${snippetOf(last)}（共 ${list.size} 条）" else snippetOf(last)
-            Notify.agentMessage(c.appContext, convId, convTitle, text, vibrate = s.vibrate)
-            c.settings.setLastNotifyAt(System.currentTimeMillis())
+            if (Notify.agentMessage(c.appContext, convId, convTitle, text, vibrate = s.vibrate)) {
+                c.settings.setLastNotifyAt(System.currentTimeMillis())
+            }
         }
     }
 

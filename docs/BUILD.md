@@ -1,10 +1,11 @@
 # MyClaw Android 构建说明
 
-当前版本：versionCode 13 / versionName 0.1.12。
+当前版本：versionCode 14 / versionName 0.1.13。
 
 - 包名 `com.myclaw.app`
 - minSdk 29（Android 10）、targetSdk / compileSdk 36
 - debug 包使用 Android Debug 证书签名（`apksigner verify` 通过），可直接 `adb install` 或拷到手机安装。
+- 0.1.13：修 lint 的 MissingPermission 报错；「最近提醒」只在通知真的弹出后更新；后端设定备份支持同一秒连存不互相覆盖。
 - 0.1.12：5 套主题（炭火/深海/暮紫/松林/白昼）、通知震动开关与电池白名单入口、开机自启、设置页新增「她的设定」查看/编辑、「技能与工具」清单、大脑一键切换已装 CLI（CodeBuddy / OpenCode 预设）。
 
 ## 工具链要求

@@ -70,9 +70,12 @@ Android 客户端不需要这些变量：服务器地址在 App 登录页填写�
 | `ACP_WS_MYCLAW_PUSH` | 否 | 推送 Outbox 目录，默认 `$FAIRY_HOME/storage/myclaw-push`。 |
 | `ACP_WS_LIVEVIEW` | 否 | 看板地址，默认 `http://127.0.0.1:7077`。 |
 | `ACP_WS_LIVEVIEW_TOKEN` | 否 | 看板口令文件路径，默认 `$FAIRY_HOME/storage/.live-view-token`。 |
+| `MYCLAW_AGENT_HOME` | 否 | 她的工作目录（`AGENTS.md`、`skills/`、`.mcp.json`）。默认依次尝试 `$FAIRY_HOME/chat-bot`、模块上三级 `/chat-bot`、当前目录。 |
+| `MYCLAW_PERSONA_FILE` | 否 | 设定文件完整路径，默认 `$MYCLAW_AGENT_HOME/AGENTS.md`。 |
+| `MYCLAW_BRIDGE_CONFIG` | 否 | bridge 的 `config.json`，用于自动识别已装 CLI；默认依次尝试 `$FAIRY_HOME/wechat-acp-bridge/config.json`、模块上三级同名文件。 |
 | `ADAPTER_CLI` / `ADAPTER_ARGS` | 否 | live server 启动 adapter 的 CLI/参数。App 设置里选的 CLI 档案会覆盖这两个值，无需手填。 |
 
-后四个变量由补丁写进 `server.mjs`，服务端运行时也可以覆盖。
+后几个变量由补丁写进 `server.mjs`，服务端运行时也可以覆盖。
 
 ## 示例
 

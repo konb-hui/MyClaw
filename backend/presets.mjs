@@ -6,8 +6,27 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const CONFIG = process.env.MYCLAW_BRIDGE_CONFIG || "D:\\Fairy\\wechat-acp-bridge\\config.json";
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * bridge 配置解析顺序（不写死本机路径）：
+ *   MYCLAW_BRIDGE_CONFIG → $FAIRY_HOME/wechat-acp-bridge/config.json → 模块上三级/wechat-acp-bridge/config.json
+ */
+function configPath() {
+    const candidates = [
+        process.env.MYCLAW_BRIDGE_CONFIG,
+        process.env.FAIRY_HOME && path.join(process.env.FAIRY_HOME, "wechat-acp-bridge", "config.json"),
+        path.resolve(HERE, "..", "..", "..", "wechat-acp-bridge", "config.json"),
+    ].filter(Boolean);
+    for (const p of candidates) {
+        try {
+            if (fs.statSync(p).isFile()) return p;
+        } catch { /* 下一个 */ }
+    }
+    return candidates[0] || "";
+}
 
 const asArgs = (raw) => {
     if (Array.isArray(raw)) return raw.map(String).filter(Boolean);
@@ -39,7 +58,7 @@ const WANTED = [
 export function readCliPresets() {
     let cfg;
     try {
-        cfg = JSON.parse(fs.readFileSync(CONFIG, "utf-8"));
+        cfg = JSON.parse(fs.readFileSync(configPath(), "utf-8"));
     } catch {
         return [];
     }
@@ -65,5 +84,3 @@ export function readCliPresets() {
     }
     return out;
 }
-
-export { CONFIG as PRESET_CONFIG_PATH };

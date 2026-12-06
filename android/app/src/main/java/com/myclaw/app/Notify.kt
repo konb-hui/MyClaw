@@ -1,6 +1,7 @@
 package com.myclaw.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -94,7 +95,7 @@ object Notify {
     fun test(ctx: Context, vibrate: Boolean = true): Boolean {
         ensureChannels(ctx)
         if (!allowed(ctx)) return false
-        post(
+        return post(
             ctx = ctx,
             channel = if (vibrate) CH_AGENT_VIB else CH_AGENT_QUIET,
             title = "测试通知",
@@ -109,7 +110,6 @@ object Notify {
             ),
             highPriority = true,
         )
-        return true
     }
 
     /** 打开本 App 的通知设置（渠道开关、免打扰都在里面）。 */
@@ -154,10 +154,10 @@ object Notify {
         conversationTitle: String,
         message: String,
         vibrate: Boolean = true,
-    ) {
-        if (!allowed(ctx)) return
+    ): Boolean {
+        if (!allowed(ctx)) return false
         val title = conversationTitle.ifBlank { "她" }
-        post(
+        return post(
             ctx = ctx,
             channel = if (vibrate) CH_AGENT_VIB else CH_AGENT_QUIET,
             title = title,
@@ -174,9 +174,9 @@ object Notify {
         ok: Boolean,
         detail: String,
         vibrate: Boolean = true,
-    ) {
-        if (!allowed(ctx)) return
-        post(
+    ): Boolean {
+        if (!allowed(ctx)) return false
+        return post(
             ctx = ctx,
             channel = if (vibrate) CH_TASK_VIB else CH_TASK_QUIET,
             title = if (ok) "任务完成" else "任务出错",
@@ -213,6 +213,8 @@ object Notify {
         )
     }
 
+    // 调用方（agentMessage / taskFinished / test）都先过了 allowed()；这里只是兜底 catch。
+    @SuppressLint("MissingPermission")
     private fun post(
         ctx: Context,
         channel: String,
@@ -220,7 +222,8 @@ object Notify {
         text: String,
         target: PendingIntent,
         highPriority: Boolean,
-    ) {
+    ): Boolean {
+        ensureChannels(ctx)
         val n = NotificationCompat.Builder(ctx, channel)
             .setSmallIcon(R.drawable.ic_notify)
             .setContentTitle(title)
@@ -231,7 +234,10 @@ object Notify {
             .setPriority(if (highPriority) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(if (highPriority) NotificationCompat.CATEGORY_MESSAGE else NotificationCompat.CATEGORY_STATUS)
             .build()
-        runCatching { NotificationManagerCompat.from(ctx).notify(ids.incrementAndGet(), n) }
+        return runCatching {
+            NotificationManagerCompat.from(ctx).notify(ids.incrementAndGet(), n)
+            true
+        }.getOrDefault(false)
     }
 
     private fun allowed(ctx: Context): Boolean {
