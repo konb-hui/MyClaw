@@ -156,7 +156,7 @@ fun ChatScreen(vm: AppViewModel) {
     val conversations by vm.conversations.collectAsStateWithLifecycle()
     val selected by vm.selectedConversation.collectAsStateWithLifecycle()
     val messages by vm.messages.collectAsStateWithLifecycle()
-    val totalCount by vm.totalMessageCount.collectAsStateWithLifecycle()
+    val windowSize by vm.windowSize.collectAsStateWithLifecycle()
     val searchAll by vm.searchAll.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val title by vm.activeTitle.collectAsStateWithLifecycle()
@@ -173,7 +173,8 @@ fun ChatScreen(vm: AppViewModel) {
     var draft by rememberSaveable { mutableStateOf("") }
 
     val searching = searchText.isNotBlank()
-    val canLoadOlder = !searching && messages.isNotEmpty() && totalCount > messages.size
+    // 不统计总数：窗口装满就认为上面可能还有，继续上拉即可。
+    val canLoadOlder = !searching && messages.isNotEmpty() && messages.size >= windowSize
 
     /*
      * 顶部加载更早：只扩窗，不手动改滚动位置。
@@ -402,7 +403,7 @@ fun ChatScreen(vm: AppViewModel) {
                 if (!searching && canLoadOlder && messages.isNotEmpty()) {
                     // 放在列表外：列表首项必须是真实消息，加载更早时才能按 key 锚住当前阅读位置。
                     Text(
-                        "↑ 上拉加载更早的 · 已显示 ${messages.size}/$totalCount",
+                        "↑ 上拉加载更早的",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier

@@ -42,9 +42,6 @@ interface MessageDao {
     )
     fun observeWindow(conversationId: String, limit: Int): Flow<List<MessageEntity>>
 
-    @Query("SELECT COUNT(*) FROM messages WHERE conversationId = :conversationId")
-    fun observeCount(conversationId: String): Flow<Int>
-
     /** 全部会话里搜历史消息 */
     @Query("SELECT * FROM messages WHERE content LIKE '%' || :q || '%' ORDER BY createdAt DESC LIMIT 200")
     fun searchAll(q: String): Flow<List<MessageEntity>>

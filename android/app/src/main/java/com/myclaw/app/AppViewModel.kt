@@ -147,11 +147,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** 当前会话消息总数：比窗口大就说明上面还有旧的。 */
-    val totalMessageCount: StateFlow<Int> = _selectedConversation
-        .flatMapLatest { repo.messageCount(it) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
-
     val activeTitle: StateFlow<String> = combine(_selectedConversation, repo.conversations) { id, list ->
         list.firstOrNull { it.id == id }?.title ?: "聊天"
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "聊天")
@@ -339,7 +334,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _refreshing.value = true
         viewModelScope.launch {
             try {
-                runCatching { repo.syncAll() }
+                // 手动刷新只拉最新一页；不在这里做全量历史补齐，否则一万多条会卡很久。
+                runCatching { repo.syncLatest() }
                 runCatching { repo.refreshTasks() }
                 // 「离线（点刷新重连）」靠这里真的把 WebSocket 掐掉重来
                 runCatching { repo.reconnectRealtime() }

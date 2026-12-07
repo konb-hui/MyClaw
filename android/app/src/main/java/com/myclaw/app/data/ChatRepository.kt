@@ -215,9 +215,6 @@ class ChatRepository(private val c: AppContainer) {
     fun observeMessages(conversationId: String, limit: Int = 60): Flow<List<MessageEntity>> =
         msgDao.observeWindow(conversationId, limit)
 
-    fun messageCount(conversationId: String): Flow<Int> =
-        msgDao.observeCount(conversationId)
-
     fun searchMessages(conversationId: String, q: String): Flow<List<MessageEntity>> =
         msgDao.search(conversationId, q.trim())
 
@@ -245,6 +242,25 @@ class ChatRepository(private val c: AppContainer) {
             }
         }
         syncDelta()
+        _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, page.latestSeq))
+    }
+
+    /**
+     * 手动刷新专用：只拉每个会话最近 120 条，不推进全量同步游标。
+     * 历史补齐留给冷启动/升级后的 syncAll()，避免点一次刷新等半天。
+     */
+    suspend fun syncLatest() {
+        if (!_loggedIn.value) return
+        val page = c.api().conversations()
+        convDao.upsertAll(page.conversations.map { it.toEntity() })
+        page.conversations.forEach { conv ->
+            if (conv.lastSeq > 0) {
+                runCatching {
+                    val tail = c.api().messages(conv.id, maxOf(0L, conv.lastSeq - 120), 120)
+                    applyServerPage(tail.messages)
+                }
+            }
+        }
         _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, page.latestSeq))
     }
 
