@@ -541,6 +541,7 @@ App 的「设置 → 大脑」就是这一组接口。数据存在同一个 sqli
 
 约定：
 
+- **CLI 预设自带模型**：`GET /api/brain` 的 `clis[]` 里，预设 CLI 会带 `models[]`（CodeBuddy 常用档、Qoder、启动时 `opencode models` 探测到的列表），App 直接点选；`POST /api/brain/clis` 不接受 `models`，编辑命令/参数时后端会保留原列表。
 - **API 通道即时生效**：`sendUserMessage` 发现当前是 API，就在 MyClaw 进程内直接 POST `/chat/completions`（`stream:true`），不再经过 live server 的 ACP 会话。思考字段 `delta.reasoning_content` 会转发成 WS 的 thought。
 - **CLI 通道换进程**：CLI 只决定「adapter 怎么起」（`ADAPTER_CLI` / `ADAPTER_ARGS`）。运行过 `backend/patch-brain-cli.mjs --apply` 的 server 会在切换后、adapter 空闲时自动重启一次；没打这个补丁时，档案只保存不生效，需要手动重启后端。
 - **状态可信**：打过 `backend/patch-brain-status.mjs --apply` 后，`runtime.adapter_running / adapter_cli / adapter_model` 是适配器真实状态；`apply.pending=true` 表示适配器还没启动（下次对话自动用新配置），`apply.needs_restart=true` 表示旧进程还在跑新配置、空闲时会自动重启。

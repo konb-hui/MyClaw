@@ -1180,20 +1180,24 @@ private fun CliModelDialog(
     onDismiss: () -> Unit,
 ) {
     var model by remember(cli) { mutableStateOf(cli.model) }
-    // CodeBuddy 的模型 id 固定，给几个常用的；别的 CLI 它自己认什么就填什么。
-    val presets = if (cli.command.contains("codebuddy", ignoreCase = true)) {
-        listOf(
-            "hy4flash-free",
-            "deepseek-v4.1-flash",
-            "glm-5.4",
-            "glm-5.3-flash",
-            "minimax-m4",
-            "kimi-k3.1-pro",
-            "step-5",
-            "deepseek-v4-pro",
-        )
-    } else {
-        emptyList()
+    // 后端预设会带上本机可用的模型（CodeBuddy 常用档 / Qoder / `opencode models`）；
+    // 老服务端没带 models 时，CodeBuddy 仍回退到这几个常用 id。
+    val codebuddy = cli.command.contains("codebuddy", ignoreCase = true)
+    val presets = cli.models.ifEmpty {
+        if (codebuddy) {
+            listOf(
+                "hy4flash-free",
+                "deepseek-v4.1-flash",
+                "glm-5.4",
+                "glm-5.3-flash",
+                "minimax-m4",
+                "kimi-k3.1-pro",
+                "step-5",
+                "deepseek-v4-pro",
+            )
+        } else {
+            emptyList()
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1201,9 +1205,11 @@ private fun CliModelDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (presets.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         presets.forEach {
                             FilterChip(
@@ -1214,7 +1220,11 @@ private fun CliModelDialog(
                         }
                     }
                     Text(
-                        "hy4flash-free 是免费额度；hy4 / hy4free 这种简写不认，填了会报错。",
+                        if (codebuddy) {
+                            "hy4flash-free 是免费额度；hy4 / hy4free 这种简写不认，填了会报错。"
+                        } else {
+                            "列表来自这个 CLI 在本机可用的模型；选一个即可，也可以手填。"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

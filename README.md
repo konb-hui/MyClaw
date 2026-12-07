@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.16-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.17-orange)](docs/BUILD.md)
 
 MyClaw 由两部分组成：
 
@@ -424,6 +424,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.17 | CLI 预设直接带可选模型：CodeBuddy 8 档、Qoder 2 档、OpenCode 启动时跑 `opencode models`（本机 44 个），App 设置里点选即可；新增 Qoder 预设 |
 | 0.1.16 | 可靠性修复：冷启动历史同步补扫（游标不再被本地最大 seq 污染）；一轮回复整轮原子落库后再广播；分段器补 ~~~/缩进代码/多行引用/超长行保护；补齐分页、断线、多设备回归测试 |
 | 0.1.15 | 她的换行就是消息边界：服务端一行落一条，App 不再拆句；一轮只推一次通知 |
 | 0.1.14 | 发送后收键盘；思考在正文流式期间不再消失；长回复按段落拆泡（已在 0.1.15 撤掉） |

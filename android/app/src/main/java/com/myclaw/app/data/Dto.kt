@@ -293,6 +293,8 @@ data class CliProfile(
     val command: String = "",
     val args: List<String> = emptyList(),
     val model: String = "",
+    /** 预设里提前探测好的可选模型（CodeBuddy / Qoder / `opencode models`）。 */
+    val models: List<String> = emptyList(),
     val builtin: Boolean = false,
 )
 

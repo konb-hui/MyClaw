@@ -42,6 +42,24 @@ st = brain.upsertCli({ name: "另一个 CLI", command: "C:/tools/other.exe", arg
 const cli = st.clis.find((c) => c.name === "另一个 CLI");
 ok("CLI 落库且参数被拆分", !!cli && cli.args.length === 3 && cli.model === "foo");
 
+console.log("== CLI 预设模型列表 ==");
+st = brain.seedPresets([
+    { id: "preset-opencode", name: "OpenCode", command: "C:/tools/opencode.exe", args: ["acp"], model: "", models: ["opencode/big-pickle"] },
+    { id: "preset-qoder", name: "Qoder", command: "C:/tools/qoder.cmd", args: ["--acp", "-m", "Qwen3.8-Flash"], model: "Qwen3.8-Flash", models: ["Qwen3.8-Flash"] },
+]);
+const oc = st.clis.find((c) => c.id === "preset-opencode");
+ok("预设落库并带模型列表", oc?.models?.[0] === "opencode/big-pickle" && oc.model === "");
+ok("按名字也不会重复加", st.clis.filter((c) => c.name === "OpenCode").length === 1);
+
+st = brain.seedPresets([
+    { id: "preset-opencode", name: "OpenCode", command: "C:/tools/opencode.exe", args: ["acp"], model: "", models: ["opencode/a", "opencode/b"] },
+]);
+const oc2 = st.clis.find((c) => c.id === "preset-opencode");
+ok("老预设会合并新模型", JSON.stringify(oc2.models) === JSON.stringify(["opencode/a", "opencode/b"]));
+
+st = brain.upsertCli({ id: "preset-opencode", name: "OpenCode", command: "C:/tools/opencode.exe", args: "acp --model opencode/a", model: "opencode/a" });
+ok("编辑预设保留可选模型", st.clis.find((c) => c.id === "preset-opencode")?.models?.length === 2);
+
 st = brain.setActive({ type: "cli", cliId: cli.id, model: "foo" });
 ok("切 CLI 后提示需重启", st.apply.needs_restart === true);
 ok("切换会通知 live server", switchCount === 1);

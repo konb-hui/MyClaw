@@ -1,10 +1,11 @@
 # MyClaw Android 构建说明
 
-当前版本：versionCode 17 / versionName 0.1.16。
+当前版本：versionCode 18 / versionName 0.1.17。
 
 - 包名 `com.myclaw.app`
 - minSdk 29（Android 10）、targetSdk / compileSdk 36
 - debug 包使用 Android Debug 证书签名（`apksigner verify` 通过），可直接 `adb install` 或拷到手机安装。
+- 0.1.17：CLI 预设带 `models[]`（CodeBuddy / Qoder / OpenCode 本机可用模型），App 模型弹窗直接点选；新增 Qoder 预设，OpenCode 不再需要手敲 provider/model。
 - 0.1.16：可靠性修复——冷启动不再把「预加载的本地最大 seq」当同步游标，旧版本游标一次性归零补扫历史；一轮回复的消息/任务状态/通知在同一事务提交后才广播；分段器补齐 `~~~`、缩进代码、多行引用、超长单行等边界。
 - 0.1.15：撤掉 App 端的句子拆分——她的换行由服务端落成多条独立消息（后端 `segments.mjs`），一条多长都按原样显示；后台通知每轮只响最后一次。
 - 0.1.14：发送后自动收起键盘并清除焦点；思考卡片在开始出正文后仍保留（之前一开始流式就消失，像「只看到她半截回复」）；她的长回复按段落/句子拆成多口气泡，逐条显示（代码块、表格、列表不拆散）。

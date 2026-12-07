@@ -208,12 +208,16 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
         }
         if (!Array.isArray(args)) args = [];
         args = args.slice(0, 30).map((a) => clip(a, 300)).filter(Boolean);
+        const previous = (Array.isArray(read(K_CLIS, [])) ? read(K_CLIS, []) : [])
+            .find((c) => c && c.id === (clip(input.id, 64) || ""));
         const item = {
             id: clip(input.id, 64) || crypto.randomUUID(),
             name: clip(input.name, 60) || path.basename(command).replace(/\.(exe|cmd|bat)$/i, ""),
             command,
             args,
             model: clip(input.model, 120),
+            // 编辑命令/参数时保留预设带进来的可选模型列表
+            models: Array.isArray(previous?.models) ? previous.models : [],
         };
         if (item.id === RUNTIME_ID) throw new Error("不能覆盖当前进程的 CLI，请新增一个");
         const saved = (read(K_CLIS, []) || []).filter((c) => c && c.id && c.id !== item.id);
@@ -230,16 +234,27 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
     function seedPresets(list = []) {
         if (!Array.isArray(list) || !list.length) return state();
         const saved = Array.isArray(read(K_CLIS, [])) ? read(K_CLIS, []) : [];
+        const cleanModels = (raw) => (Array.isArray(raw) ? raw.map((m) => clip(m, 120)).filter(Boolean).slice(0, 300) : []);
         let changed = 0;
         for (const p of list) {
             if (!p || !p.id || !p.command) continue;
-            if (saved.some((c) => c && (c.id === p.id || c.name === p.name))) continue;
+            const models = cleanModels(p.models);
+            const existed = saved.find((c) => c && (c.id === p.id || c.name === p.name));
+            if (existed) {
+                // 老用户已经存过这个预设：只补模型列表，不覆盖用户改过的命令/参数/模型。
+                if (models.length && JSON.stringify(existed.models || []) !== JSON.stringify(models)) {
+                    existed.models = models;
+                    changed++;
+                }
+                continue;
+            }
             saved.push({
                 id: String(p.id).slice(0, 64),
                 name: String(p.name || p.id).slice(0, 60),
                 command: String(p.command).slice(0, 400),
                 args: Array.isArray(p.args) ? p.args.slice(0, 30).map(String) : [],
                 model: String(p.model || "").slice(0, 120),
+                models,
             });
             changed++;
         }

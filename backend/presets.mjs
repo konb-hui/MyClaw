@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -49,10 +50,54 @@ const exists = (p) => {
     try { return !!p && fs.statSync(p).isFile(); } catch { return false; }
 };
 
+const CODEBUDDY_MODELS = [
+    "hy4flash-free",
+    "deepseek-v4.1-flash",
+    "glm-5.4",
+    "glm-5.3-flash",
+    "minimax-m4",
+    "kimi-k3.1-pro",
+    "step-5",
+    "deepseek-v4-pro",
+];
+
+const QODER_MODELS = ["Qwen3.8-Flash", "DeepSeek-Flash"];
+
+const OPENCODE_FALLBACK_MODELS = [
+    "opencode/big-pickle",
+    "opencode/deepseek-v4.1-flash-free",
+    "freellmapi/qwen3.8-27b",
+    "minimax/MiniMax-M3.1-Flash",
+];
+
+/** `opencode models` 每次启动问一次就够；失败也不影响预设本身。 */
+const modelCache = new Map();
+function discoverOpencodeModels(command) {
+    const cached = modelCache.get(command);
+    if (cached && Date.now() - cached.at < 10 * 60_000) return cached.list;
+    let list = [];
+    try {
+        const raw = execFileSync(command, ["models"], {
+            encoding: "utf8",
+            timeout: 8000,
+            windowsHide: true,
+            stdio: ["ignore", "pipe", "ignore"],
+        });
+        list = [...new Set(String(raw)
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter((s) => s.length <= 120 && /^[^/\s]+\/[^/\s]+$/.test(s)))];
+    } catch { /* 用兜底列表 */ }
+    if (!list.length) list = [...OPENCODE_FALLBACK_MODELS];
+    modelCache.set(command, { at: Date.now(), list });
+    return list;
+}
+
 /** 只挑「能直接喂给 acp-cli-adapter」的 preset。 */
 const WANTED = [
-    { key: "codebuddy", id: "preset-codebuddy", name: "CodeBuddy" },
-    { key: "opencode", id: "preset-opencode", name: "OpenCode" },
+    { key: "codebuddy", id: "preset-codebuddy", name: "CodeBuddy", models: () => CODEBUDDY_MODELS },
+    { key: "qoder", id: "preset-qoder", name: "Qoder", models: () => QODER_MODELS },
+    { key: "opencode", id: "preset-opencode", name: "OpenCode", models: discoverOpencodeModels },
 ];
 
 export function readCliPresets() {
@@ -77,8 +122,10 @@ export function readCliPresets() {
             name: want.name,
             command,
             args,
-            // OpenCode 的模型由它自己的配置决定，这里不给默认值，免得塞进它不认的参数
-            model: want.key === "codebuddy" ? modelOf(args) : "",
+            // OpenCode 的模型由它自己的配置决定，这里不给默认值，免得塞进它不认的参数；
+            // 但把本机可用模型列出来，手机端点选即可，不用手敲 provider/model。
+            model: want.key === "opencode" ? "" : modelOf(args),
+            models: want.models(command),
             preset: true,
         });
     }
