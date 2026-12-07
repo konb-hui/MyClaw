@@ -679,16 +679,22 @@ private fun UserBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seria
 @Composable
 private fun AgentBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.serialization.json.JsonObject?) {
     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
-        when (msg.messageType) {
-            "image" -> {
-                val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
-                AgentRow(showAvatar = true) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            }
+            when (msg.messageType) {
+                "image" -> {
+                    val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
                     if (mediaId != null) MediaImage(vm, mediaId)
                 }
-            }
-            "file" -> {
-                val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
-                AgentRow(showAvatar = true) {
+                "file" -> {
+                    val mediaId = meta?.get("media_id")?.jsonPrimitive?.contentOrNull
                     if (mediaId != null) {
                         FileCard(
                             vm = vm,
@@ -698,16 +704,15 @@ private fun AgentBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seri
                         )
                     }
                 }
-            }
-            else -> {
-                // 微信式：把一条长回复按段落/句子拆成几口气泡，逐条排下来。
-                val segments = remember(msg.content) { splitChatSegments(msg.content) }
-                if (segments.isEmpty()) {
-                    AgentTextRow("", showAvatar = true)
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        segments.forEachIndexed { idx, seg ->
-                            AgentTextRow(seg, showAvatar = idx == 0)
+                else -> {
+                    // 一条消息一个气泡：她发多长就显示多长，不在客户端再切。
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+                        tonalElevation = 1.dp,
+                    ) {
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            SelectionContainer { MarkdownBubble(msg.content) }
                         }
                     }
                 }
@@ -726,45 +731,6 @@ private fun AgentBubble(vm: AppViewModel, msg: MessageEntity, meta: kotlinx.seri
             )
             if (msg.messageType == "text" && msg.content.isNotBlank()) {
                 CopyButton(msg.content)
-            }
-        }
-    }
-}
-
-/** 左侧一行：头像 + 内容。后续气泡用等宽空位对齐，不再重复画头像。 */
-@Composable
-private fun AgentRow(showAvatar: Boolean, content: @Composable () -> Unit) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (showAvatar) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-            }
-        } else {
-            Spacer(Modifier.width(28.dp))
-        }
-        content()
-    }
-}
-
-@Composable
-private fun AgentTextRow(text: String, showAvatar: Boolean) {
-    AgentRow(showAvatar) {
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
-            tonalElevation = 1.dp,
-        ) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                if (text.isBlank()) {
-                    Text("…", style = MaterialTheme.typography.bodyLarge)
-                } else {
-                    SelectionContainer { MarkdownBubble(text) }
-                }
             }
         }
     }
@@ -1104,162 +1070,31 @@ private fun ThinkingCard(session: SessionState) {
 
 @Composable
 private fun StreamingBubble(session: SessionState) {
-    // 边流边分：已经说完的句子先成气泡，光标只挂在最后一句上。
-    val segments = remember(session.streamText) { splitChatSegments(session.streamText, max = 40) }
-    val shown = if (segments.isEmpty()) listOf("") else segments
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        shown.forEachIndexed { idx, seg ->
-            AgentRow(showAvatar = idx == 0) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
-                    tonalElevation = 1.dp,
-                ) {
-                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 320.dp)) {
-                        if (seg.isNotBlank()) com.myclaw.app.ui.MarkdownText(seg)
-                        if (idx == shown.lastIndex) {
-                            Text(
-                                "▍",
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
+    // 流式阶段只画一条草稿；定稿后由后端按她的换行落成多条独立消息。
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+            tonalElevation = 1.dp,
+        ) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 320.dp)) {
+                com.myclaw.app.ui.MarkdownText(session.streamText)
+                Text(
+                    "▍",
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                )
             }
         }
     }
-}
-
-/* ───────────── 把一条长回复拆成几口气泡 ───────────── */
-
-private val LIST_MARKER = Regex("^([-*+]|\\d+[.)])\\s+.*")
-
-/**
- * 微信式分段：让小 claw 的话一句一句冒出来，而不是一大坨。
- *
- * - 空行 / 段落天然分段；
- * - 普通段落里按句号、问号、叹号、省略号断句；
- * - ``` 代码块、| 表格、> 引用、- 列表整块保留，不拆散；
- * - 英文 ?!.. 只有在后面是空白或中文时才断，避免把 URL 查询串切断；
- * - 最多 [max] 段，超出的并进最后一段，防止刷屏。
- */
-private fun splitChatSegments(raw: String, max: Int = 16): List<String> {
-    if (raw.isBlank()) return emptyList()
-    val lines = raw.replace("\r\n", "\n").split('\n')
-    val blocks = ArrayList<String>()
-    val para = StringBuilder()
-
-    fun flushPara() {
-        val t = para.toString().trim()
-        if (t.isNotEmpty()) blocks.add(t)
-        para.setLength(0)
-    }
-
-    var i = 0
-    while (i < lines.size) {
-        val line = lines[i]
-        val trimmed = line.trim()
-
-        // 代码块：从 ``` 到下一个 ```，原样保留
-        if (trimmed.startsWith("```")) {
-            flushPara()
-            val code = StringBuilder(line)
-            i++
-            while (i < lines.size) {
-                code.append('\n').append(lines[i])
-                val closing = lines[i].trim().startsWith("```")
-                i++
-                if (closing) break
-            }
-            blocks.add(code.toString().trim())
-            continue
-        }
-
-        // 表格 / 引用 / 列表 / 标题：同类连续行归为一块
-        val kind = when {
-            trimmed.startsWith("|") -> "table"
-            trimmed.startsWith(">") -> "quote"
-            trimmed.startsWith("#") -> "heading"
-            LIST_MARKER.matches(trimmed) -> "list"
-            else -> ""
-        }
-        if (kind.isNotEmpty()) {
-            flushPara()
-            val block = StringBuilder(line)
-            i++
-            while (i < lines.size) {
-                val next = lines[i].trim()
-                val same = when (kind) {
-                    "table" -> next.startsWith("|")
-                    "quote" -> next.startsWith(">")
-                    "list" -> LIST_MARKER.matches(next)
-                    else -> false
-                }
-                if (!same) break
-                block.append('\n').append(lines[i])
-                i++
-            }
-            blocks.add(block.toString().trim())
-            continue
-        }
-
-        if (trimmed.isEmpty()) {
-            flushPara()
-        } else {
-            if (para.isNotEmpty()) para.append('\n')
-            para.append(line)
-        }
-        i++
-    }
-    flushPara()
-
-    // 普通段落再拆成句子；结构块（代码/表格/引用/列表/标题）保持完整
-    val segments = ArrayList<String>()
-    for (b in blocks) {
-        val head = b.trimStart()
-        val structural = head.startsWith("```") || head.startsWith("|") ||
-            head.startsWith(">") || head.startsWith("#") || LIST_MARKER.matches(head.lineSequence().first().trim())
-        if (structural) segments.add(b) else segments.addAll(splitSentences(b))
-    }
-
-    if (segments.size <= max) return segments
-    return segments.take(max - 1) + segments.drop(max - 1).joinToString("")
-}
-
-private fun splitSentences(text: String): List<String> {
-    val out = ArrayList<String>()
-    val sb = StringBuilder()
-    var inCode = false
-    var i = 0
-    while (i < text.length) {
-        val c = text[i]
-        if (c == '`') inCode = !inCode
-        sb.append(c)
-        i++
-        if (inCode) continue
-        val boundary = when (c) {
-            '。', '！', '？' -> true
-            '!', '?', '…' -> {
-                val nxt = if (i < text.length) text[i] else '\u0000'
-                nxt == '\u0000' || nxt.isWhitespace() || nxt.code > 0x2E80 ||
-                    nxt in "\"”’」』）)】》"
-            }
-            else -> false
-        }
-        if (!boundary) continue
-        // 收尾符号并进来（引号、括号、连续的 !?…）
-        while (i < text.length && text[i] in "”’\"」』）)】》!?…") {
-            sb.append(text[i])
-            i++
-        }
-        val s = sb.toString().trim()
-        if (s.isNotEmpty()) out.add(s)
-        sb.setLength(0)
-    }
-    val tail = sb.toString().trim()
-    if (tail.isNotEmpty()) out.add(tail)
-    return out
 }
 
 /* ───────────── 输入栏 ───────────── */

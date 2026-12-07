@@ -462,6 +462,8 @@ App 不直接持有 live-view 口令；服务端读 `<Fairy 数据目录>/storag
 
 `message_type`：`text | image | file | notice`。`sender`：`user | agent | system`。
 `metadata.files[]`：`{id,name,mime}`；图片消息 `metadata.media_id`。
+`metadata.burst_index / burst_total`：她一轮的回复按自己的换行落成多条消息时出现（`0..total-1`）。
+客户端应把它们当独立消息展示；后台通知只提醒 `burst_index = burst_total-1` 的最后一条，避免连震。
 
 ---
 

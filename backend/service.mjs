@@ -9,6 +9,7 @@ import { openDb } from "./db.mjs";
 import * as store from "./store.mjs";
 import { createAuth } from "./auth.mjs";
 import { createBrain, runApiChat } from "./brain.mjs";
+import { splitAgentReply } from "./segments.mjs";
 
 export const DEFAULT_CONVERSATION = "conv-main";
 export const AGENT_ID = "fairy-a";
@@ -151,6 +152,7 @@ export function createService(ctx) {
 
         let task;
         let message = null;
+        let alreadyBroadcast = false;
         if (cancelled) {
             task = store.updateTask(db, a.taskId, { status: "cancelled", result: reply.slice(0, 500) || null, finishedAt: Date.now() });
             const r = store.insertMessage(db, {
@@ -169,16 +171,28 @@ export function createService(ctx) {
             message = r.message;
         } else {
             task = store.updateTask(db, a.taskId, { status: "done", result: reply.slice(0, 2000), finishedAt: Date.now() });
-            if (reply) {
-                const r = store.insertMessage(db, { ...base, messageType: "text", content: reply, metadata: meta },
-                    { notify: { priority: "NORMAL", category: "agent_message" } });
-                message = r.message;
+            // 她的换行就是消息边界：一行一条，内容多长都不再加工。
+            // 先发出去的那几条不推通知，免得一轮连震好几次。
+            const segs = reply ? splitAgentReply(reply) : [];
+            if (segs.length) {
+                const total = segs.length;
+                segs.forEach((seg, idx) => {
+                    const segMeta = total > 1 ? { ...meta, burst_index: idx, burst_total: total } : meta;
+                    const r = store.insertMessage(db,
+                        { ...base, messageType: "text", content: seg, metadata: segMeta },
+                        idx === total - 1
+                            ? { notify: { priority: "NORMAL", category: "agent_message" } }
+                            : {});
+                    message = r.message;
+                    broadcast({ type: "message", message });
+                });
+                alreadyBroadcast = true;
             }
             store.enqueueNotification(db, { priority: "HIGH", category: "task_done" });
         }
         store.appendTaskEvent(db, a.taskId, { kind: "status", payload: { status: task.status, stopReason: String(stopReason || "") } });
 
-        if (message) broadcast({ type: "message", message });
+        if (message && !alreadyBroadcast) broadcast({ type: "message", message });
         broadcast({ type: "task", task });
         broadcast({ type: "agent.status", ...agentStatus() });
         return { task, message };

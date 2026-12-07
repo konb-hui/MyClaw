@@ -854,6 +854,10 @@ class ChatRepository(private val c: AppContainer) {
     private suspend fun maybeNotifyAgent(dto: MessageDto) {
         val app = c.appContext as? MyClawApp ?: return
         if (app.foreground) return
+        // 后端把她一轮的几行拆成了多条：只提醒最后一条，免得连震好几次。
+        val burstIdx = dto.metadata?.get("burst_index")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        val burstTotal = dto.metadata?.get("burst_total")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        if (burstIdx != null && burstTotal != null && burstIdx < burstTotal - 1) return
         val s = runCatching { settings.first() }.getOrNull() ?: return
         if (!s.pushEnabled || !s.notifyAgent || s.dndEnabled) return
         if (!claimNotify(dto.id)) return

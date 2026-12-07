@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.14-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.15-orange)](docs/BUILD.md)
 
 MyClaw 由两部分组成：
 
@@ -421,7 +421,8 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
-| 0.1.14 | 发送后收键盘；思考在正文流式期间不再消失；长回复微信式拆成多口气泡 |
+| 0.1.15 | 她的换行就是消息边界：服务端一行落一条，App 不再拆句；一轮只推一次通知 |
+| 0.1.14 | 发送后收键盘；思考在正文流式期间不再消失；长回复按段落拆泡（已在 0.1.15 撤掉） |
 | 0.1.13 | 修 lint 的 MissingPermission；「最近提醒」只在通知真弹出后更新；设定备份同秒不覆盖 |
 | 0.1.12 | 5 套主题；震动开关与电池白名单；开机自启；她的设定查看/编辑；Skills/MCP 清单；CLI 一键切换 |
 | 0.1.11 | 前台服务保活实时通道，后台/重启后补发消息与任务通知 |

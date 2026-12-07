@@ -1,10 +1,11 @@
 # MyClaw Android 构建说明
 
-当前版本：versionCode 15 / versionName 0.1.14。
+当前版本：versionCode 16 / versionName 0.1.15。
 
 - 包名 `com.myclaw.app`
 - minSdk 29（Android 10）、targetSdk / compileSdk 36
 - debug 包使用 Android Debug 证书签名（`apksigner verify` 通过），可直接 `adb install` 或拷到手机安装。
+- 0.1.15：撤掉 App 端的句子拆分——她的换行由服务端落成多条独立消息（后端 `segments.mjs`），一条多长都按原样显示；后台通知每轮只响最后一次。
 - 0.1.14：发送后自动收起键盘并清除焦点；思考卡片在开始出正文后仍保留（之前一开始流式就消失，像「只看到她半截回复」）；她的长回复按段落/句子拆成多口气泡，逐条显示（代码块、表格、列表不拆散）。
 - 0.1.13：修 lint 的 MissingPermission 报错；「最近提醒」只在通知真的弹出后更新；后端设定备份支持同一秒连存不互相覆盖。
 - 0.1.12：5 套主题（炭火/深海/暮紫/松林/白昼）、通知震动开关与电池白名单入口、开机自启、设置页新增「她的设定」查看/编辑、「技能与工具」清单、大脑一键切换已装 CLI（CodeBuddy / OpenCode 预设）。
