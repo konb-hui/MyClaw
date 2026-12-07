@@ -251,17 +251,14 @@ class ChatRepository(private val c: AppContainer) {
     suspend fun syncDelta() {
         if (!_loggedIn.value) return
         syncMutex.withLock {
-            // 游标单独存 DataStore，不从 MAX(seq) 反推：本地只缓存了部分消息时，
-            // MAX(seq) 会把中间缺口永远跳过。
-            var after = c.settings.flow.first().lastSyncedSeq
-            if (after <= 0) {
-                // 升级/清库后的第一跑：以本地已有最大 seq 为起点，避免把全部历史再拉一遍。
-                val localMax = msgDao.maxSeq() ?: 0L
-                if (localMax > 0) {
-                    after = localMax
-                    c.settings.setLastSyncedSeq(localMax)
-                }
-            }
+            ensureSyncPolicy()
+            // 游标单独存 DataStore，且只认「从 0 开始连续分页确认完成」的值。
+            // 本地 MAX(seq) 只代表缓存里有哪些消息，不能拿来推进游标：
+            // 冷启动预加载的尾巴会让它虚高，直接把中间历史永久跳过。
+            var after = SyncPolicy.cursorForSync(
+                lastSyncedSeq = c.settings.flow.first().lastSyncedSeq,
+                localMaxSeq = msgDao.maxSeq() ?: 0L,
+            )
             var guard = 0
             while (guard++ < 2000) {
                 val p = c.api().sync(after)
@@ -270,13 +267,28 @@ class ChatRepository(private val c: AppContainer) {
                     applyServerPage(p.messages)
                     // 进程被冻结/杀掉期间收不到 WS 帧，这里按游标补一次提醒
                     notifyCatchUp(p.messages, after)
-                    val last = p.messages.last().seq
-                    c.settings.setLastSyncedSeq(last)
-                    after = last
+                    val last = SyncPolicy.advanceCursor(after, p.messages.last().seq)
+                    if (last != after) {
+                        c.settings.setLastSyncedSeq(last)
+                        after = last
+                    }
                 }
                 if (!p.hasMore) break
+                // 服务端说还有却给了空页：防御性退出，避免原地打转。
+                if (p.messages.isEmpty()) break
             }
             _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, after))
+        }
+    }
+
+    /**
+     * 0.1.15 及以前把「预加载后的本地最大 seq」当成同步游标，历史缺口无法自愈。
+     * 0.1.16 首次运行做一次从 0 开始的全量补扫；消息按 serverId 去重，重复拉取不会重复插入。
+     */
+    private suspend fun ensureSyncPolicy() {
+        val s = c.settings.flow.first()
+        if (SyncPolicy.needsHistoryReset(s.syncPolicyVersion)) {
+            c.settings.resetSyncCursorForBackfill()
         }
     }
 

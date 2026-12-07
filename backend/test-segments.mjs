@@ -3,7 +3,7 @@
  * 跑：node myclaw/test-segments.mjs
  */
 import assert from "node:assert/strict";
-import { splitAgentReply } from "./segments.mjs";
+import { splitAgentReply, MAX_SEGMENT_CHARS } from "./segments.mjs";
 
 let pass = 0;
 const ok = (name, cond) => { assert.ok(cond, name); pass++; console.log("  ✓", name); };
@@ -27,6 +27,45 @@ eq("未闭合代码块也整块",
 eq("表格整块一条",
     splitAgentReply("| 项 | 值 |\n| --- | --- |\n| a | 1 |\n看完说"),
     ["| 项 | 值 |\n| --- | --- |\n| a | 1 |", "看完说"]);
+
+console.log("== 更多 Markdown 结构 ==");
+eq("~~~ 代码块整块一条",
+    splitAgentReply("看：\n~~~python\nprint(1)\n~~~\n好了"),
+    ["看：", "~~~python\nprint(1)\n~~~", "好了"]);
+eq("未闭合 ~~~ 代码块也整块",
+    splitAgentReply("看：\n~~~\nprint(1)"),
+    ["看：", "~~~\nprint(1)"]);
+eq("缩进代码块保留缩进",
+    splitAgentReply("看：\n    const a = 1\n    const b = 2\n好了"),
+    ["看：", "    const a = 1\n    const b = 2", "好了"]);
+eq("多行引用整块一条",
+    splitAgentReply("> 第一行\n> 第二行\n普通段落"),
+    ["> 第一行\n> 第二行", "普通段落"]);
+eq("以表格结尾不产生空消息",
+    splitAgentReply("| a | b |\n| - | - |\n| 1 | 2 |"),
+    ["| a | b |\n| - | - |\n| 1 | 2 |"]);
+eq("以代码块结尾不产生空消息",
+    splitAgentReply("```\nx\n```"),
+    ["```\nx\n```"]);
+eq("emoji/中英混排不丢",
+    splitAgentReply("Hello 👋\n你好，世界 🌏\n— 结束"),
+    ["Hello 👋", "你好，世界 🌏", "— 结束"]);
+
+console.log("== 超长内容 ==");
+const longLine = "字".repeat(MAX_SEGMENT_CHARS + 25);
+const longParts = splitAgentReply(longLine);
+ok("超长单行切成多段", longParts.length === 2 && longParts[0].length === MAX_SEGMENT_CHARS);
+ok("超长单行内容不丢", longParts.join("") === longLine);
+const bigCode = "```\n" + "x".repeat(MAX_SEGMENT_CHARS + 100) + "\n```";
+eq("超长代码块保持完整", splitAgentReply(bigCode), [bigCode]);
+
+console.log("== 内容完整性 ==");
+const doc = "开场\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n> 引用一\n> 引用二\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n    indented\n    code\n\n结尾 👋";
+const docParts = splitAgentReply(doc);
+const norm = (s) => s.split("\n").map((l) => l.replace(/\s+$/, "")).filter((l) => l.trim()).join("\n");
+ok("混合文本内容不丢", norm(docParts.join("\n")) === norm(doc));
+ok("混合文本顺序正确", docParts[0] === "开场" && docParts.at(-1) === "结尾 👋");
+ok("缩进块出现在结果里且缩进未丢", docParts.some((p) => p.startsWith("    indented\n    code")));
 
 console.log("== 上限 ==");
 const many = Array.from({ length: 60 }, (_, i) => `第${i + 1}行`).join("\n");

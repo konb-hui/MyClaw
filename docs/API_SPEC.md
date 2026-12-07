@@ -259,11 +259,13 @@ skill 目录按 `.codebuddy/skills` → `.qoder/skills` → `.mcode-home/skills`
 
 离线回来的标准流程：
 
-1. 读本地 `last_seq`；
-2. `GET /api/sync?after_seq=last_seq` 循环直到 `has_more=false`；
-3. 按 `seq` 落入 Room（`seq` 做主键冲突策略 `IGNORE` → 天然去重）；
-4. 更新 `last_seq = 响应.latest_seq`；
+1. 读本地 `last_synced_seq`（只表示「从 0 开始连续分页确认完成」的位置，不能拿 Room 的 `MAX(seq)` 反推）；
+2. `GET /api/sync?after_seq=last_synced_seq` 循环直到 `has_more=false`；
+3. 每页成功后按 `seq` 落入 Room（`seq` 做主键冲突策略 `IGNORE` → 天然去重），再把游标推进到该页最后一条 `seq`；整页写库失败时不推进，重试会重拉该页；
+4. 循环结束后再用 `latest_seq` 做 UI 提示，不要把它当跨页游标；
 5. 再连 `/ws/v2` 进入实时模式。
+
+> 0.1.16 起：旧客户端的游标可能被本地最大序号污染，首次启动会把游标归零做一次全量补扫；重复拉取由 `seq`/`id` 幂等吸收，不会产生重复消息。
 
 ---
 

@@ -190,16 +190,48 @@ export function insertMessage(db, msg, { notify = null } = {}) {
                 .get(msg.conversationId, msg.clientMsgId);
             if (dup) return { message: rowToMessage(dup), duplicated: true };
         }
-        const id = msg.id || newId();
-        db.prepare(`INSERT INTO messages (id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-            .run(id, msg.conversationId, msg.agentId || "fairy-a", msg.sender, msg.messageType || "text",
-                msg.content ?? "", msg.metadata ? JSON.stringify(msg.metadata) : null, msg.clientMsgId || null,
-                msg.status || "accepted", at);
-        db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(at, msg.conversationId);
-        const row = db.prepare(`SELECT ${MSG_COLS} FROM messages WHERE id = ?`).get(id);
-        if (notify) enqueueNotification(db, { messageId: id, ...notify });
-        return { message: rowToMessage(row), duplicated: false };
+        const message = insertMessageRow(db, msg, at);
+        if (notify) enqueueNotification(db, { messageId: message.id, ...notify });
+        return { message, duplicated: false };
+    });
+}
+
+/** 不带事务的单条插入；只允许在事务内部复用。 */
+function insertMessageRow(db, msg, at = now()) {
+    const id = msg.id || newId();
+    db.prepare(`INSERT INTO messages (id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, msg.conversationId, msg.agentId || "fairy-a", msg.sender, msg.messageType || "text",
+            msg.content ?? "", msg.metadata ? JSON.stringify(msg.metadata) : null, msg.clientMsgId || null,
+            msg.status || "accepted", at);
+    db.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?").run(at, msg.conversationId);
+    const row = db.prepare(`SELECT ${MSG_COLS} FROM messages WHERE id = ?`).get(id);
+    return rowToMessage(row);
+}
+
+/**
+ * 一轮 AI 回复的整体提交（0.1.16）。
+ * 消息、任务状态、状态事件、通知在同一事务内完成；
+ * 任一步失败整轮回滚，调用方只能在返回后广播，避免客户端收到半轮内容。
+ */
+export function commitTurnEnd(db, {
+    conversationId,
+    messages = [],
+    taskId = null,
+    taskPatch = null,
+    taskEvent = null,
+    notify = null,
+    extraNotifications = [],
+} = {}) {
+    return tx(db, () => {
+        const at = now();
+        const rows = messages.map((m) => insertMessageRow(db, { conversationId, ...m }, m.createdAt ?? at));
+        let task = null;
+        if (taskId && taskPatch) task = updateTask(db, taskId, taskPatch);
+        if (taskId && taskEvent) appendTaskEventNoTx(db, taskId, taskEvent);
+        if (notify) enqueueNotification(db, { messageId: rows.at(-1)?.id ?? null, ...notify });
+        for (const n of extraNotifications) enqueueNotification(db, n);
+        return { messages: rows, task };
     });
 }
 
@@ -210,6 +242,13 @@ export function getMessage(db, id) {
 export function getMessageByClientId(db, conversationId, clientMsgId) {
     return rowToMessage(db.prepare(`SELECT ${MSG_COLS} FROM messages
                                     WHERE conversation_id = ? AND client_msg_id = ?`).get(conversationId, clientMsgId));
+}
+
+/** 同一份媒体（稳定 media_id）是否已经作为消息落过库。 */
+export function getMessageByMediaId(db, conversationId, mediaId) {
+    return rowToMessage(db.prepare(`SELECT ${MSG_COLS} FROM messages
+                                    WHERE conversation_id = ? AND json_extract(metadata, '$.media_id') = ?
+                                    ORDER BY seq ASC LIMIT 1`).get(conversationId, String(mediaId)));
 }
 
 /** 消息发送状态：pending（抢占中）→ accepted / failed。返回最新行。 */
@@ -340,13 +379,15 @@ export function updateTask(db, id, patch) {
 export function appendTaskEvent(db, taskId, { kind = "tool", payload = null }) {
     // 事务包裹：MAX(seq)+1 与 INSERT 之间不留给别的写入插队；
     // (task_id, seq) 另有唯一索引兜底。
-    return tx(db, () => {
-        const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM task_events WHERE task_id = ?").get(taskId);
-        const seq = (row?.s ?? 0) + 1;
-        db.prepare("INSERT INTO task_events (task_id, seq, kind, payload, at) VALUES (?, ?, ?, ?, ?)")
-            .run(taskId, seq, kind, payload ? JSON.stringify(payload) : null, now());
-        return seq;
-    });
+    return tx(db, () => appendTaskEventNoTx(db, taskId, { kind, payload }));
+}
+
+function appendTaskEventNoTx(db, taskId, { kind = "tool", payload = null }) {
+    const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS s FROM task_events WHERE task_id = ?").get(taskId);
+    const seq = (row?.s ?? 0) + 1;
+    db.prepare("INSERT INTO task_events (task_id, seq, kind, payload, at) VALUES (?, ?, ?, ?, ?)")
+        .run(taskId, seq, kind, payload ? JSON.stringify(payload) : null, now());
+    return seq;
 }
 
 /**

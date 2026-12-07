@@ -28,6 +28,8 @@ data class AppSettings(
     val lastNotifyAt: Long = 0,
     /** 已确认写入本地的同步游标：只有消息落库成功后才推进。 */
     val lastSyncedSeq: Long = 0,
+    /** 同步策略版本；低于 SyncPolicy.CURRENT 时一次性从 seq=0 补齐历史。 */
+    val syncPolicyVersion: Int = 0,
 )
 
 class SettingsStore(private val context: Context) {
@@ -45,6 +47,7 @@ class SettingsStore(private val context: Context) {
                 theme = p[THEME] ?: "ember",
                 lastNotifyAt = p[LAST_NOTIFY_AT] ?: 0L,
                 lastSyncedSeq = p[LAST_SYNCED_SEQ] ?: 0L,
+                syncPolicyVersion = p[SYNC_POLICY_VERSION] ?: 0,
             )
         }
 
@@ -67,6 +70,14 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[LAST_SYNCED_SEQ] = seq }
     }
 
+    /** 0.1.15 及以前游标可能被本地最大序号污染：一次性清回 0，并按新策略重扫历史。 */
+    suspend fun resetSyncCursorForBackfill() {
+        context.dataStore.edit {
+            it[LAST_SYNCED_SEQ] = 0L
+            it[SYNC_POLICY_VERSION] = SyncPolicy.CURRENT
+        }
+    }
+
     private suspend fun put(key: androidx.datastore.preferences.core.Preferences.Key<Boolean>, v: Boolean) {
         context.dataStore.edit { it[key] = v }
     }
@@ -81,5 +92,6 @@ class SettingsStore(private val context: Context) {
         val THEME = stringPreferencesKey("theme")
         val LAST_NOTIFY_AT = longPreferencesKey("last_notify_at")
         val LAST_SYNCED_SEQ = longPreferencesKey("last_synced_seq")
+        val SYNC_POLICY_VERSION = androidx.datastore.preferences.core.intPreferencesKey("sync_policy_version")
     }
 }

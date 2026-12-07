@@ -149,50 +149,76 @@ export function createService(ctx) {
         const reply = String(text ?? a.buffer ?? "").trim();
         const base = { conversationId: a.conversationId, agentId: AGENT_ID, sender: "agent" };
         const meta = { stream_id: a.streamId, task_id: a.taskId, thought: String(thought || "").slice(-1200) };
+        const finishedAt = Date.now();
 
-        let task;
-        let message = null;
-        let alreadyBroadcast = false;
+        // 先把整轮消息和任务状态都准备好，再交给一个事务统一落库。
+        // 只要事务没提交，下面的 broadcast 一条都不会执行。
+        let status;
+        let taskPatch;
+        let notify = null;
+        let extraNotifications = [];
+        let messages = [];
         if (cancelled) {
-            task = store.updateTask(db, a.taskId, { status: "cancelled", result: reply.slice(0, 500) || null, finishedAt: Date.now() });
-            const r = store.insertMessage(db, {
+            status = "cancelled";
+            taskPatch = { status, result: reply.slice(0, 500) || null, finishedAt };
+            messages = [{
                 ...base, messageType: "notice",
                 content: reply ? `（已停止这一轮）\n${reply.slice(0, 300)}` : "（已停止这一轮）",
                 metadata: meta,
-            }, { notify: { priority: "NORMAL", category: "agent_message" } });
-            message = r.message;
+            }];
+            notify = { priority: "NORMAL", category: "agent_message" };
         } else if (isError) {
-            task = store.updateTask(db, a.taskId, { status: "failed", error: reply.slice(0, 500), finishedAt: Date.now() });
-            const r = store.insertMessage(db, {
+            status = "failed";
+            taskPatch = { status, error: reply.slice(0, 500), finishedAt };
+            messages = [{
                 ...base, messageType: "notice",
                 content: `（这一轮出错了）${reply.slice(0, 300)}`,
                 metadata: meta,
-            }, { notify: { priority: "HIGH", category: "task_error" } });
-            message = r.message;
+            }];
+            notify = { priority: "HIGH", category: "task_error" };
         } else {
-            task = store.updateTask(db, a.taskId, { status: "done", result: reply.slice(0, 2000), finishedAt: Date.now() });
+            status = "done";
+            taskPatch = { status, result: reply.slice(0, 2000), finishedAt };
             // 她的换行就是消息边界：一行一条，内容多长都不再加工。
             // 先发出去的那几条不推通知，免得一轮连震好几次。
             const segs = reply ? splitAgentReply(reply) : [];
-            if (segs.length) {
-                const total = segs.length;
-                segs.forEach((seg, idx) => {
-                    const segMeta = total > 1 ? { ...meta, burst_index: idx, burst_total: total } : meta;
-                    const r = store.insertMessage(db,
-                        { ...base, messageType: "text", content: seg, metadata: segMeta },
-                        idx === total - 1
-                            ? { notify: { priority: "NORMAL", category: "agent_message" } }
-                            : {});
-                    message = r.message;
-                    broadcast({ type: "message", message });
-                });
-                alreadyBroadcast = true;
-            }
-            store.enqueueNotification(db, { priority: "HIGH", category: "task_done" });
+            const total = segs.length;
+            messages = segs.map((seg, idx) => ({
+                ...base, messageType: "text", content: seg,
+                metadata: total > 1 ? { ...meta, burst_index: idx, burst_total: total } : meta,
+            }));
+            if (total) notify = { priority: "NORMAL", category: "agent_message" };
+            extraNotifications = [{ priority: "HIGH", category: "task_done" }];
         }
-        store.appendTaskEvent(db, a.taskId, { kind: "status", payload: { status: task.status, stopReason: String(stopReason || "") } });
 
-        if (message && !alreadyBroadcast) broadcast({ type: "message", message });
+        let committed;
+        try {
+            committed = store.commitTurnEnd(db, {
+                conversationId: a.conversationId,
+                messages,
+                taskId: a.taskId,
+                taskPatch,
+                taskEvent: { kind: "status", payload: { status, stopReason: String(stopReason || "") } },
+                notify,
+                extraNotifications,
+            });
+        } catch (err) {
+            // 整轮已回滚：没有消息、没有通知、任务也不算完成。
+            log(`[myclaw] 回复落库失败，整轮回滚：${err?.message || err}`);
+            let task = null;
+            try {
+                task = store.updateTask(db, a.taskId, { status: "failed", error: "回复落库失败", finishedAt: Date.now() });
+                store.appendTaskEvent(db, a.taskId, { kind: "status", payload: { status: "failed", reason: "commit_failed" } });
+            } catch { /* 数据库不可用时连状态也写不进去，保持可诊断日志 */ }
+            broadcast({ type: "task", task });
+            broadcast({ type: "agent.status", ...agentStatus() });
+            return { task, message: null };
+        }
+
+        const task = committed.task;
+        const message = committed.messages.at(-1) ?? null;
+        // 提交成功后才允许广播；广播失败时消息已在库里，客户端重连走 sync 补齐。
+        for (const m of committed.messages) broadcast({ type: "message", message: m });
         broadcast({ type: "task", task });
         broadcast({ type: "agent.status", ...agentStatus() });
         return { task, message };
@@ -201,6 +227,13 @@ export function createService(ctx) {
     /** 她产出的图/文件（scanImages、桥归档）也要成为消息，否则 App 里看不到。 */
     function onMedia({ kind = "image", mediaId, name = "", mime = "", who = "her", ts = "" }) {
         if (!mediaId) return null;
+        // 同一个 media_id 已经落过消息就不再插：scanImages 扫到旧路径、媒体日志重放历史行时，
+        // 都不会把几天前的图当成新消息顶到聊天末尾。
+        const existed = store.getMessageByMediaId(db, DEFAULT_CONVERSATION, mediaId);
+        if (existed) {
+            log(`[myclaw] 跳过重复媒体 ${mediaId.slice(0, 8)} ${name || ""}`);
+            return existed;
+        }
         const r = store.insertMessage(db, {
             conversationId: DEFAULT_CONVERSATION, agentId: AGENT_ID,
             sender: who === "user" ? "user" : "agent",

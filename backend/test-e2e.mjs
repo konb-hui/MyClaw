@@ -268,6 +268,17 @@ try {
     ok("无凭证下载 401", (await fetch(`${base}/api/files/${upJson.id}`)).status === 401);
     ok("老 /media?k= 仍可用", (await fetch(`${base}/media/${upJson.id}?k=${encodeURIComponent(TOKEN)}`)).status === 200);
 
+    console.log("== 媒体重放去重 ==");
+    const replayFile = path.join(tmp, "replay.png");
+    fs.writeFileSync(replayFile, png);
+    const mediaLine = JSON.stringify({ p: replayFile, n: "重放图.png", w: "her", t: "12-07 11:36" }) + "\n";
+    // 同一行追加两次，模拟 scanImages / 媒体日志把旧路径重放一遍
+    fs.appendFileSync(path.join(tmp, "wechat-media.jsonl"), mediaLine + mediaLine);
+    await sleep(3200);
+    const replayed = await api("GET", `/api/sync?after_seq=${push.json.message.seq}`, { token: A });
+    const replayCount = replayed.json.messages.filter((m) => m.content === "重放图.png").length;
+    ok("旧图重放只落一条消息", replayCount === 1, `实际 ${replayCount} 条`);
+
     console.log("== 设备管理 ==");
     ok("设备列表 1 台", (await api("GET", "/api/devices", { token: A })).json.devices.length === 1);
     const reg = await api("POST", "/api/devices/register", { token: A, body: { push_provider: "mipush", push_token: "tok-abc" } });
@@ -307,6 +318,105 @@ try {
     const wsDenied = await waitFor(vOther.events, (e) => e.type === "error", 3000, "跨用户 read 被拒");
     ok("WS 跨用户 read 被拒", wsDenied.code === "not_found");
     vOther.ws.close();
+
+    console.log("== 同步可靠性：分页 / 重放 / 多设备 / 断线 ==");
+    const syncPages = async (after, { limit = 100, token = A } = {}) => {
+        const out = [];
+        let cursor = after;
+        for (let i = 0; i < 60; i++) {
+            const r = await api("GET", `/api/sync?after_seq=${cursor}&limit=${limit}`, { token });
+            if (r.status !== 200) throw new Error(`sync ${r.status}: ${r.text.slice(0, 200)}`);
+            out.push(...r.json.messages);
+            if (!r.json.messages.length || !r.json.has_more) break;
+            cursor = r.json.messages.at(-1).seq;
+        }
+        return out;
+    };
+
+    const conv2R = await api("POST", "/api/conversations", { token: A, body: { title: "分页测试" } });
+    const conv2 = conv2R.json.conversation.id;
+    const pageBase = (await api("GET", "/api/health")).json.latest_seq;
+    const sdb = new DatabaseSync(dbFile);
+    const insMsg = sdb.prepare(`INSERT INTO messages
+        (id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (let i = 0; i < 500; i++) {
+        insMsg.run(`pg-${Date.now()}-${i}`, i % 2 ? conv2 : "conv-main", "fairy-a", "agent", "text",
+            `分页-${i}`, null, null, "accepted", Date.now() + i);
+    }
+    sdb.close();
+
+    const allPaged = await syncPages(0, { limit: 100 });
+    ok("500 条历史分页同步完整", allPaged.filter((m) => m.content?.startsWith("分页-")).length === 500);
+    ok("跨会话交错不漏", allPaged.some((m) => m.conversation_id === conv2) &&
+        allPaged.some((m) => m.conversation_id === "conv-main"));
+    ok("同步结果按 seq 升序", allPaged.every((m, i) => i === 0 || m.seq > allPaged[i - 1].seq));
+    ok("同步结果 id 无重复", new Set(allPaged.map((m) => m.id)).size === allPaged.length);
+
+    const pageA = await api("GET", `/api/sync?after_seq=${pageBase}&limit=100`, { token: A });
+    const pageB = await api("GET", `/api/sync?after_seq=${pageBase}&limit=100`, { token: A });
+    ok("重复拉同一页返回同一批", JSON.stringify(pageA.json.messages.map((m) => m.id)) ===
+        JSON.stringify(pageB.json.messages.map((m) => m.id)));
+
+    // 第一页成功后模拟断网；服务端在分页途中又产生 3 条，恢复后必须从游标续上
+    const firstPage = pageA.json.messages;
+    const resumeFrom = firstPage.at(-1).seq;
+    const edb = new DatabaseSync(dbFile);
+    const insExtra = edb.prepare(`INSERT INTO messages
+        (id, conversation_id, agent_id, sender, message_type, content, metadata, client_msg_id, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    for (let i = 0; i < 3; i++) {
+        insExtra.run(`pg-extra-${Date.now()}-${i}`, conv2, "fairy-a", "agent", "text",
+            `分页-新增-${i}`, null, null, "accepted", Date.now() + i);
+    }
+    edb.close();
+    const resumed = await syncPages(resumeFrom, { limit: 100 });
+    ok("中断后从游标续传不漏页", resumed.length >= 403 && resumed.every((m) => m.seq > resumeFrom));
+    ok("分页期间新增消息也能收到", [0, 1, 2].every((i) => resumed.some((m) => m.content === `分页-新增-${i}`)));
+    ok("续传不会重复第一页", resumed.every((m) => !firstPage.some((f) => f.id === m.id)));
+
+    v2.ws.send(JSON.stringify({ type: "sync", after_seq: 0, limit: 500 }));
+    const wsSync = await waitFor(v2.events, (e) => e.type === "sync", 10000, "ws sync");
+    const httpPage = await api("GET", "/api/sync?after_seq=0&limit=500", { token: A });
+    ok("WS sync 与 HTTP sync 返回同一批",
+        JSON.stringify(wsSync.messages.map((m) => m.id)) === JSON.stringify(httpPage.json.messages.map((m) => m.id)));
+
+    const devB = await api("POST", "/api/auth/login", { body: { passphrase: TOKEN, device_name: "第二台手机" } });
+    const B = devB.json.access_token;
+    const aAll = await syncPages(0, { limit: 200, token: A });
+    const bAll = await syncPages(0, { limit: 200, token: B });
+    ok("两台设备各自从 0 同步拿到同一批",
+        aAll.length === bAll.length && new Set(aAll.map((m) => m.id)).size === new Set(bAll.map((m) => m.id)).size);
+
+    // 手机断网：关掉 WS，期间产生她的回复 + 电脑端主动消息
+    v2.ws.close();
+    await sleep(300);
+    const beforeOffline = (await api("GET", "/api/health")).json.latest_seq;
+    const offlineSent = await api("POST", `/api/conversations/${conv2}/messages`, {
+        token: A, body: { content: "断线期间发的一条" },
+    });
+    ok("断线期间发消息被接受", offlineSent.status === 201 && !!offlineSent.json.task_id);
+    await api("POST", "/api/agent/push", {
+        body: { text: "电脑端补一条", priority: "NORMAL", category: "agent_message" },
+    });
+    let offTask = null;
+    for (let i = 0; i < 240 && !offTask; i++) {
+        const r = await api("GET", `/api/tasks/${offlineSent.json.task_id}`, { token: A });
+        if (r.json?.task && r.json.task.status !== "running") offTask = r.json.task;
+        else await sleep(150);
+    }
+    ok("断线期间的任务最终完成", offTask?.status === "done", offTask?.status);
+    const v2b = await wsOpen(`ws://127.0.0.1:${PORT}/ws/v2`, { token: A });
+    await waitFor(v2b.events, (e) => e.type === "hello", 5000, "reconnect hello");
+    const recovered = await syncPages(beforeOffline, { limit: 50 });
+    ok("重连补齐断线期间她的回复",
+        recovered.some((m) => m.conversation_id === conv2 && m.sender === "agent" && m.seq > offlineSent.json.message.seq));
+    ok("重连补齐电脑端主动消息", recovered.some((m) => m.content === "电脑端补一条"));
+    const tasksNow = (await api("GET", "/api/tasks", { token: A })).json.tasks;
+    ok("已完成任务不会因重连重复执行",
+        tasksNow.filter((t) => t.id === offlineSent.json.task_id).length === 1 &&
+        tasksNow.find((t) => t.id === offlineSent.json.task_id).steps === offTask.steps);
+    v2b.ws.close();
 
     console.log("== refresh / logout ==");
     const rf = await api("POST", "/api/auth/refresh", { body: { refresh_token: login.json.refresh_token } });

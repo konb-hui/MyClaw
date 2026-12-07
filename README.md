@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.15-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.16-orange)](docs/BUILD.md)
 
 MyClaw 由两部分组成：
 
@@ -354,17 +354,20 @@ MyClaw/
 
 ```bash
 cd backend
-node test-store.mjs     # 存储层：57 项
-node test-e2e.mjs       # 端到端：77 项（认证/权限/同步/WS/看板降级/老协议回归）
-node test-brain.mjs     # 大脑切换与适配器状态
+node test-store.mjs        # 存储层：57 项
+node test-segments.mjs     # 分段器边界：25 项（围栏/缩进代码/引用/超长行）
+node test-reliability.mjs  # 一轮回复原子性：16 项（回滚/通知/广播失败）
+node test-e2e.mjs          # 端到端：93 项（认证/权限/同步/断线/多设备/老协议回归）
+node test-brain.mjs        # 大脑切换与适配器状态
 ```
 
 Android：
 
 ```bash
 cd android
+./gradlew testDebugUnitTest   # 同步游标策略单测
 ./gradlew assembleDebug
-./gradlew lintDebug     # 0 error
+./gradlew lintDebug           # 0 error
 ```
 
 ---
@@ -421,6 +424,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.16 | 可靠性修复：冷启动历史同步补扫（游标不再被本地最大 seq 污染）；一轮回复整轮原子落库后再广播；分段器补 ~~~/缩进代码/多行引用/超长行保护；补齐分页、断线、多设备回归测试 |
 | 0.1.15 | 她的换行就是消息边界：服务端一行落一条，App 不再拆句；一轮只推一次通知 |
 | 0.1.14 | 发送后收键盘；思考在正文流式期间不再消失；长回复按段落拆泡（已在 0.1.15 撤掉） |
 | 0.1.13 | 修 lint 的 MissingPermission；「最近提醒」只在通知真弹出后更新；设定备份同秒不覆盖 |
