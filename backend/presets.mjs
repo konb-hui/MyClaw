@@ -61,7 +61,28 @@ const CODEBUDDY_MODELS = [
     "deepseek-v4-pro",
 ];
 
-const QODER_MODELS = ["Qwen3.8-Flash", "DeepSeek-Flash"];
+const QODER_MODELS = [
+    "Auto",
+    "Ultimate",
+    "Fast",
+    "Efficient",
+    "Sonus",
+    "Cantus",
+    "Qwen4-Max",
+    "Qwen3.8-Max",
+    "Qwen3.8-Flash",
+    "MiniMax-M4",
+    "Step-5",
+    "Kimi-K3.1-Pro",
+    "Kimi-K2.8-Preview",
+    "GLM-5.4",
+    "GLM-5.3",
+    "GLM-5.3-Flash",
+    "DeepSeek-V4-Pro",
+    "DeepSeek-Flash",
+    "MiniMax-M3.1-Flash",
+    "MiMo-V2.6-Pro",
+];
 
 const OPENCODE_FALLBACK_MODELS = [
     "opencode/big-pickle",
@@ -126,6 +147,9 @@ export function readCliPresets() {
             // 但把本机可用模型列出来，手机端点选即可，不用手敲 provider/model。
             model: want.key === "opencode" ? "" : modelOf(args),
             models: want.models(command),
+            // Qoder 的 CLI 需要从文件读 PAT；只保存路径和环境变量名，不读凭据内容。
+            tokenFile: String(env.ADAPTER_TOKEN_FILE || "").trim(),
+            tokenEnv: String(env.ADAPTER_TOKEN_ENV || "").trim(),
             preset: true,
         });
     }

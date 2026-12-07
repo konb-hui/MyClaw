@@ -218,6 +218,9 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
             model: clip(input.model, 120),
             // 编辑命令/参数时保留预设带进来的可选模型列表
             models: Array.isArray(previous?.models) ? previous.models : [],
+            // 预设自带的凭据文件路径（Qoder 的 PAT）；只存路径，不读内容。
+            tokenFile: clip(input.tokenFile ?? input.token_file, 400) || previous?.tokenFile || "",
+            tokenEnv: clip(input.tokenEnv ?? input.token_env, 80) || previous?.tokenEnv || "",
         };
         if (item.id === RUNTIME_ID) throw new Error("不能覆盖当前进程的 CLI，请新增一个");
         const saved = (read(K_CLIS, []) || []).filter((c) => c && c.id && c.id !== item.id);
@@ -246,6 +249,15 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
                     existed.models = models;
                     changed++;
                 }
+                // 凭据文件是系统路径，不是用户编辑项；桥接配置变了就跟着更新。
+                if (p.tokenFile && existed.tokenFile !== p.tokenFile) {
+                    existed.tokenFile = String(p.tokenFile).slice(0, 400);
+                    changed++;
+                }
+                if (p.tokenEnv && existed.tokenEnv !== p.tokenEnv) {
+                    existed.tokenEnv = String(p.tokenEnv).slice(0, 80);
+                    changed++;
+                }
                 continue;
             }
             saved.push({
@@ -255,6 +267,8 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
                 args: Array.isArray(p.args) ? p.args.slice(0, 30).map(String) : [],
                 model: String(p.model || "").slice(0, 120),
                 models,
+                tokenFile: String(p.tokenFile || "").slice(0, 400),
+                tokenEnv: String(p.tokenEnv || "").slice(0, 80),
             });
             changed++;
         }
@@ -376,6 +390,10 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
         if (cli.command) env.ADAPTER_CLI = cli.command;
         env.ADAPTER_ARGS = JSON.stringify(kept);
         if (model) env.ADAPTER_SAFE_MODEL = model;
+        // Qoder 这类 CLI 需要 PAT 文件；adapter 会从文件读并注入到子进程，
+        // 这里只传路径和环境变量名，token 内容不经过 MyClaw。
+        if (cli.tokenFile) env.ADAPTER_TOKEN_FILE = cli.tokenFile;
+        if (cli.tokenEnv) env.ADAPTER_TOKEN_ENV = cli.tokenEnv;
         if (model && opencode) {
             let base = {};
             try { base = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || "{}") || {}; } catch { /* 忽略坏值 */ }

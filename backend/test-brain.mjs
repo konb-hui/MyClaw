@@ -66,6 +66,18 @@ ok("OpenCode 模型走配置注入", JSON.parse(ocEnv.ADAPTER_ARGS).join(" ") ==
 ok("OpenCode 不再往 acp 后塞 --model", !JSON.parse(ocEnv.ADAPTER_ARGS).includes("--model"));
 ok("OpenCode 注入 OPENCODE_CONFIG_CONTENT", JSON.parse(ocEnv.OPENCODE_CONFIG_CONTENT).model === "opencode/deepseek-v4.1-flash-free");
 
+console.log("== Qoder 凭据路径 ==");
+st = brain.seedPresets([
+    { id: "preset-qoder", name: "Qoder", command: "C:/tools/qoder.cmd", args: ["--acp", "-m", "Qwen3.8-Flash"], model: "Qwen3.8-Flash", models: ["Qwen3.8-Flash", "DeepSeek-Flash"], tokenFile: "D:/secret/qoder.pat", tokenEnv: "QODER_PERSONAL_ACCESS_TOKEN" },
+]);
+const qd = st.clis.find((c) => c.id === "preset-qoder");
+ok("Qoder 预设保存 token 文件路径", qd?.tokenFile === "D:/secret/qoder.pat");
+st = brain.setActive({ type: "cli", cliId: "preset-qoder", model: "Qwen3.8-Flash" });
+const qEnv = brain.cliEnv();
+ok("Qoder 注入 token 文件", qEnv.ADAPTER_TOKEN_FILE === "D:/secret/qoder.pat");
+ok("Qoder 注入 token 环境变量", qEnv.ADAPTER_TOKEN_ENV === "QODER_PERSONAL_ACCESS_TOKEN");
+ok("Qoder 模型参数正确", JSON.parse(qEnv.ADAPTER_ARGS).join(" ") === "--acp --model Qwen3.8-Flash");
+
 const beforeSwitch = switchCount;
 st = brain.setActive({ type: "cli", cliId: cli.id, model: "foo" });
 ok("别的 CLI 不带 OpenCode 配置", !("OPENCODE_CONFIG_CONTENT" in brain.cliEnv()));
