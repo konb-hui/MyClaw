@@ -368,11 +368,19 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
             if (/^(-m|--model)$/i.test(args[i])) { i++; continue; }
             kept.push(args[i]);
         }
-        if (model) kept.push("--model", model);
+        // OpenCode 的 `acp` 子命令不认 --model，跟着 acp 传会直接打印 help 退出；
+        // 它的 ACP 模型只能从配置读，所以用 OPENCODE_CONFIG_CONTENT 注入，参数保持原样。
+        const opencode = /opencode/i.test(path.basename(cli.command));
+        if (model && !opencode) kept.push("--model", model);
         const env = {};
         if (cli.command) env.ADAPTER_CLI = cli.command;
         env.ADAPTER_ARGS = JSON.stringify(kept);
         if (model) env.ADAPTER_SAFE_MODEL = model;
+        if (model && opencode) {
+            let base = {};
+            try { base = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || "{}") || {}; } catch { /* 忽略坏值 */ }
+            env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...base, model });
+        }
         return env;
     }
 

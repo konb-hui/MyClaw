@@ -60,9 +60,17 @@ ok("老预设会合并新模型", JSON.stringify(oc2.models) === JSON.stringify(
 st = brain.upsertCli({ id: "preset-opencode", name: "OpenCode", command: "C:/tools/opencode.exe", args: "acp --model opencode/a", model: "opencode/a" });
 ok("编辑预设保留可选模型", st.clis.find((c) => c.id === "preset-opencode")?.models?.length === 2);
 
+st = brain.setActive({ type: "cli", cliId: "preset-opencode", model: "opencode/deepseek-v4.1-flash-free" });
+const ocEnv = brain.cliEnv();
+ok("OpenCode 模型走配置注入", JSON.parse(ocEnv.ADAPTER_ARGS).join(" ") === "acp");
+ok("OpenCode 不再往 acp 后塞 --model", !JSON.parse(ocEnv.ADAPTER_ARGS).includes("--model"));
+ok("OpenCode 注入 OPENCODE_CONFIG_CONTENT", JSON.parse(ocEnv.OPENCODE_CONFIG_CONTENT).model === "opencode/deepseek-v4.1-flash-free");
+
+const beforeSwitch = switchCount;
 st = brain.setActive({ type: "cli", cliId: cli.id, model: "foo" });
+ok("别的 CLI 不带 OpenCode 配置", !("OPENCODE_CONFIG_CONTENT" in brain.cliEnv()));
 ok("切 CLI 后提示需重启", st.apply.needs_restart === true);
-ok("切换会通知 live server", switchCount === 1);
+ok("切换会通知 live server", switchCount === beforeSwitch + 1);
 let env = brain.cliEnv();
 ok("cliEnv 给出新 CLI 命令", env.ADAPTER_CLI === "C:/tools/other.exe");
 ok("cliEnv 的模型参数只保留选中的", JSON.parse(env.ADAPTER_ARGS).join(" ") === "--acp --model foo");
