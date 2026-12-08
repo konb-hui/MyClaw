@@ -453,7 +453,9 @@ fun ChatScreen(vm: AppViewModel) {
                     ) {
                         item(key = "thinking") { ThinkingCard(session) }
                     }
-                    if (!searching && session.streamText.isNotBlank()) {
+                    // 草稿只在干活时显示：这一轮结束后草稿一律收起，否则定稿消息和
+                    // 残留草稿会同时挂在列表末尾，看起来像重复了一截。
+                    if (!searching && session.busy && session.streamText.isNotBlank()) {
                         item(key = "stream") { StreamingBubble(session) }
                     }
                     item(key = "tail") { Spacer(Modifier.height(4.dp)) }

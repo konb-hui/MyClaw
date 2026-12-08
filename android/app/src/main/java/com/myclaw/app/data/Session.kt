@@ -11,6 +11,8 @@ data class SessionState(
     val tools: List<SessionTool> = emptyList(),
     val cancelling: Boolean = false,
     val streamConvId: String? = null,
+    /** 当前流式回复的 stream_id：换了一轮就整段重来，避免把上一轮的残句拼进来。 */
+    val streamId: String? = null,
     val streamText: String = "",
     val latestSeq: Long = 0,
     val lastError: String? = null,

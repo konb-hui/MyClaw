@@ -326,10 +326,10 @@ class ChatRepository(private val c: AppContainer) {
                 scope.launch { runCatching { syncAll() } }
             }
         }
-        if (msgs.any { it.sender != "user" }) {
+        if (msgs.any { it.sender != "user" && it.messageType != "image" && it.messageType != "file" }) {
             val convId = _activeConversation.value
             if (convId != null && _session.value.streamConvId == convId) {
-                _session.value = _session.value.copy(streamConvId = null, streamText = "")
+                _session.value = _session.value.copy(streamConvId = null, streamId = null, streamText = "")
             }
         }
     }
@@ -468,7 +468,8 @@ class ChatRepository(private val c: AppContainer) {
 
     /** 只有拿到服务端 prompt.accepted / message.status=accepted 才算送达。 */
     private suspend fun sendPrompt(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
-        _session.value = _session.value.copy(lastError = null)
+        // 新一轮开始：清掉上一轮残留的草稿，避免旧残句挂在新回复前面。
+        _session.value = _session.value.copy(lastError = null, streamConvId = null, streamId = null, streamText = "")
         if (_session.value.ws == WsState.ONLINE) {
             val ack = CompletableDeferred<SendAck>()
             pendingAcks[clientMsgId] = ack
@@ -744,9 +745,12 @@ class ChatRepository(private val c: AppContainer) {
             "message.delta" -> {
                 val conv = frame["conversation_id"]?.jsonPrimitive?.contentOrNull ?: return
                 val delta = frame["delta"]?.jsonPrimitive?.contentOrNull ?: return
+                val sid = frame["stream_id"]?.jsonPrimitive?.contentOrNull
                 val cur = _session.value
-                val next = if (cur.streamConvId == conv) cur.streamText + delta else delta
-                _session.value = cur.copy(streamConvId = conv, streamText = next)
+                // stream_id 变了说明是新一轮：旧草稿整段丢掉，别拼成「半截 + 新句」。
+                val same = cur.streamConvId == conv && (sid == null || cur.streamId == sid)
+                val next = if (same) cur.streamText + delta else delta
+                _session.value = cur.copy(streamConvId = conv, streamId = sid, streamText = next)
             }
             "message.read" -> {
                 val at = frame["read_at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: System.currentTimeMillis()
@@ -796,7 +800,7 @@ class ChatRepository(private val c: AppContainer) {
                     scope.launch {
                         delay(1500)
                         if (!_session.value.busy) {
-                            _session.value = _session.value.copy(streamConvId = null, streamText = "", cancelling = false)
+                            _session.value = _session.value.copy(streamConvId = null, streamId = null, streamText = "", cancelling = false)
                         }
                     }
                 }
@@ -872,8 +876,12 @@ class ChatRepository(private val c: AppContainer) {
             convDao.markRead(dto.conversationId)
             runCatching { c.api().readConversation(dto.conversationId, ReadRequest(dto.seq)) }
         }
-        if (isAgent && _session.value.streamConvId == dto.conversationId) {
-            _session.value = _session.value.copy(streamConvId = null, streamText = "")
+        // 只有定稿的文字/提示消息才收起草稿；她干活途中发来的图或文件不能把草稿清掉，
+        // 否则后续增量会从半截开始拼，定稿前后对不上。
+        if (isAgent && dto.messageType != "image" && dto.messageType != "file" &&
+            _session.value.streamConvId == dto.conversationId
+        ) {
+            _session.value = _session.value.copy(streamConvId = null, streamId = null, streamText = "")
         }
         if (realtime && isAgent) maybeNotifyAgent(dto)
     }
