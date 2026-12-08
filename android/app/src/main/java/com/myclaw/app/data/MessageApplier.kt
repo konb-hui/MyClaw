@@ -32,8 +32,9 @@ class ServerMessageApplier(
      */
     suspend fun applyPage(msgs: List<MessageDto>) {
         val cmids = msgs.mapNotNull { it.clientMsgId?.takeIf { id -> id.isNotBlank() } }
-        if (cmids.isNotEmpty()) msgDao.deleteByClientMsgIds(cmids)
-        msgDao.insertAllIgnore(msgs.map { it.toEntity(clock()) })
+        // 删除 pending 与插入正式消息在 DAO 的同一个 @Transaction 里完成：
+        // 插入失败时 pending 不会丢，也不会出现「只删不插」的中间状态。
+        msgDao.reconcilePage(cmids, msgs.map { it.toEntity(clock()) })
 
         msgs.groupBy { it.conversationId }.forEach { (convId, list) ->
             val maxSeq = list.maxOf { it.seq }

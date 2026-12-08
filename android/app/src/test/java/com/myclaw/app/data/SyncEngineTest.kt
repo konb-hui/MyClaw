@@ -1,9 +1,11 @@
 package com.myclaw.app.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 /**
  * 同步流程集成测试：Fake API → SyncEngine → 消息落库（Fake DAO 实现的是生产 Room 接口）
@@ -185,5 +187,50 @@ class SyncEngineTest {
         assertEquals(3, h.msgDao.rows.size)
         assertEquals(3L, h.cursor.state.lastSyncedSeq)
         assertEquals(SyncPolicy.CURRENT, h.cursor.state.syncPolicyVersion)
+    }
+
+    /* ───────── 0.1.22：runCatching 不再吞掉 CancellationException ───────── */
+
+    @Test
+    fun `syncLatest 遇到取消异常时向上传播且不再处理后续会话`() = runBlocking {
+        val h = Harness()
+        h.remote.conversations += listOf(conv("A", 1), conv("B", 1))
+        h.remote.all += listOf(msg("a1", "A", seq = 1), msg("b1", "B", seq = 2))
+        h.remote.latestFailure = { convId -> if (convId == "A") CancellationException("用户取消刷新") else null }
+
+        val r = runCatching { h.engine.syncLatest() }
+
+        assertTrue(r.exceptionOrNull() is CancellationException)
+        // 取消后不能继续处理 B
+        assertEquals(listOf("A"), h.remote.latestCalls.map { it.first })
+        assertEquals(0, h.msgDao.rows.size)
+    }
+
+    @Test
+    fun `syncAll 冷启动遇到取消异常时同样向上传播`() = runBlocking {
+        val h = Harness()
+        h.remote.conversations += listOf(conv("A", 1), conv("B", 1))
+        h.remote.all += listOf(msg("a1", "A", seq = 1), msg("b1", "B", seq = 2))
+        h.remote.latestFailure = { convId -> if (convId == "A") CancellationException("页面销毁") else null }
+
+        val r = runCatching { h.engine.syncAll() }
+
+        assertTrue(r.exceptionOrNull() is CancellationException)
+        assertEquals(listOf("A"), h.remote.latestCalls.map { it.first })
+    }
+
+    @Test
+    fun `单个会话普通异常仍按既有策略跳过并继续同步`() = runBlocking {
+        val h = Harness()
+        h.remote.conversations += listOf(conv("A", 1), conv("B", 1))
+        h.remote.all += listOf(msg("a1", "A", seq = 1), msg("b1", "B", seq = 2))
+        h.remote.latestFailure = { convId -> if (convId == "A") IOException("模拟网络中断") else null }
+
+        h.engine.syncLatest()
+
+        // 普通失败不扩散：B 仍然被同步到
+        assertEquals(listOf("A", "B"), h.remote.latestCalls.map { it.first })
+        assertEquals(1, h.msgDao.rows.size)
+        assertTrue(h.msgDao.rows.containsKey("b1"))
     }
 }

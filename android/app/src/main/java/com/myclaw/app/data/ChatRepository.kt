@@ -737,10 +737,14 @@ class ChatRepository(private val c: AppContainer) {
                     cancelling = cancelling,
                 )
                 if (!busy) {
-                    // 定稿帧可能先到；若 1.5 秒后草稿还在，说明 message 没来（比如内容为空），清掉
-                    scope.launch {
-                        delay(1500)
-                        _session.value = StreamDraft.clearIfIdle(_session.value)
+                    // 定稿帧可能先到；若 1.5 秒后草稿还在，说明 message 没来（比如内容为空），清掉。
+                    // 必须带着「哪个会话 + 哪一轮」的凭据：用户很快发起下一轮时，旧定时器不能清新草稿。
+                    val ticket = StreamDraft.clearTicket(_session.value)
+                    if (ticket != null) {
+                        scope.launch {
+                            delay(1500)
+                            _session.value = StreamDraft.runDelayedClear(_session.value, ticket)
+                        }
                     }
                 }
             }

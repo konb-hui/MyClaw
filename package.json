@@ -1,7 +1,7 @@
 {
   "name": "myclaw",
   "private": true,
-  "version": "0.1.21",
+  "version": "0.1.22",
   "description": "MyClaw backend (embedded in acp-ws) — 仅测试需要的依赖",
   "type": "module",
   "scripts": {

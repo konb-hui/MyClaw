@@ -20,11 +20,13 @@ object StreamDraft {
         return if (same) {
             state.copy(streamText = state.streamText + delta)
         } else {
+            // 新的一轮：轮次号必须递增。agent.status(false) 的旧延迟任务靠它识别自己已过期。
             state.copy(
                 streamConvId = conversationId,
                 streamId = streamId,
                 streamText = delta,
                 streamStartedAt = now,
+                streamGeneration = state.streamGeneration + 1,
             )
         }
     }
@@ -50,6 +52,39 @@ object StreamDraft {
             return message.createdAt >= state.streamStartedAt
         }
         return true
+    }
+
+    /**
+     * agent.status(false) 时的清理凭据：会话 + 本地轮次号 + stream_id。
+     * 1.5 秒后只有凭据与当前状态完全一致、且仍然空闲，才允许清理。
+     */
+    data class StreamClearTicket(
+        val conversationId: String,
+        val generation: Long,
+        val streamId: String?,
+    )
+
+    /** 没有草稿（streamConvId 为空）时不需要安排延迟清理。 */
+    fun clearTicket(state: SessionState): StreamClearTicket? = state.streamConvId?.let { conv ->
+        StreamClearTicket(conv, state.streamGeneration, state.streamId)
+    }
+
+    /**
+     * 延迟清理的唯一判定入口（纯函数）。
+     *
+     * 任意一项不匹配都直接原样返回：
+     * - 会话已切换；
+     * - 已经开始了新一轮（generation 变了，即使旧协议的 stream_id 都是 null 也挡得住）；
+     * - 协议给了 stream_id 但对不上；
+     * - 她还在干活（busy）。
+     */
+    fun runDelayedClear(state: SessionState, ticket: StreamClearTicket?): SessionState {
+        if (ticket == null) return state
+        if (state.streamConvId != ticket.conversationId) return state
+        if (state.streamGeneration != ticket.generation) return state
+        if (state.streamId != ticket.streamId) return state
+        if (state.busy) return state
+        return clear(state).copy(cancelling = false)
     }
 
     fun clear(state: SessionState): SessionState = state.copy(

@@ -45,6 +45,9 @@ class FakeMessageDao : MessageDao {
 
     val rows = LinkedHashMap<String, MessageEntity>()
     var failWrites = false
+
+    /** 指定 key（serverId 或 uid）的插入抛错，用来验证 reconcile 事务回滚。 */
+    var failInsertOf: String? = null
     private var inserted = 0L
 
     private fun keyOf(m: MessageEntity): String = m.serverId ?: m.uid
@@ -73,8 +76,25 @@ class FakeMessageDao : MessageDao {
 
     override suspend fun insertAllIgnore(messages: List<MessageEntity>) {
         if (failWrites) throw IOException("模拟事务写入失败")
-        // 先检查冲突再统一写入，模拟单事务：失败时一条都不落。
-        for (m in messages) if (!rows.containsKey(keyOf(m))) rows[keyOf(m)] = m
+        // 逐条插入（冲突忽略）；reconcilePage 外面有快照回滚，模拟 Room 单事务。
+        for (m in messages) {
+            if (failInsertOf != null && keyOf(m) == failInsertOf) throw IOException("模拟插入失败")
+            if (!rows.containsKey(keyOf(m))) rows[keyOf(m)] = m
+        }
+    }
+
+    override suspend fun reconcilePage(clientMsgIds: List<String>, messages: List<MessageEntity>) {
+        if (failWrites) throw IOException("模拟事务写入失败")
+        // 快照 + 失败回滚：和 Room @Transaction 一样，删除/插入要么全成要么全不成。
+        val backup = LinkedHashMap(rows)
+        try {
+            if (clientMsgIds.isNotEmpty()) deleteByClientMsgIds(clientMsgIds)
+            insertAllIgnore(messages)
+        } catch (t: Throwable) {
+            rows.clear()
+            rows.putAll(backup)
+            throw t
+        }
     }
 
     override suspend fun deleteByClientMsgId(clientMsgId: String) {
@@ -185,6 +205,8 @@ class FakeSyncRemote(
 ) : SyncRemote {
 
     val latestCalls = mutableListOf<Pair<String, Int>>()
+    /** 按会话注入异常：返回非空即抛（用来模拟取消/网络失败）。 */
+    var latestFailure: ((String) -> Throwable?)? = null
     var syncCalls = 0
     var failSyncAtCall: Int? = null
 
@@ -201,6 +223,7 @@ class FakeSyncRemote(
 
     override suspend fun latestMessages(conversationId: String, limit: Int): MessagesPage {
         latestCalls += conversationId to limit
+        latestFailure?.invoke(conversationId)?.let { throw it }
         val page = all.filter { it.conversationId == conversationId }
             .sortedByDescending { it.seq }.take(limit).sortedBy { it.seq }
         return MessagesPage(page, latestSeq(), hasMore = false)

@@ -116,4 +116,98 @@ class StreamDraftTest {
         val working = state.copy(busy = true)
         assertEquals("半句", StreamDraft.clearIfIdle(working).streamText)
     }
+
+    /* ───────── 0.1.22：agent.status(false) 延迟清理的轮次保护 ───────── */
+
+    @Test
+    fun `A 轮旧延迟清理不会清掉 B 轮草稿`() {
+        // A 轮出字
+        val aState = StreamDraft.applyDelta(SessionState(), "A", "s-a", "A 半句", now = 100L)
+        val aTicket = StreamDraft.clearTicket(aState)!!
+        // A 轮结束（busy=false），A 的延迟任务启动
+        var state = aState.copy(busy = false)
+        // 用户马上发起 B 轮：sendPrompt 先清草稿，B 开始出字
+        state = StreamDraft.clear(state)
+        state = StreamDraft.applyDelta(state, "A", "s-b", "B 半句", now = 200L)
+        val bTicket = StreamDraft.clearTicket(state)!!
+        // B 轮也结束，但正式消息还没到
+        state = state.copy(busy = false)
+
+        // A 的旧定时器先触发：必须原样保留 B 的草稿
+        state = StreamDraft.runDelayedClear(state, aTicket)
+        assertEquals("B 半句", state.streamText)
+        assertEquals("s-b", state.streamId)
+
+        // B 自己的定时器触发后才允许清理
+        state = StreamDraft.runDelayedClear(state, bTicket)
+        assertEquals("", state.streamText)
+        assertEquals(null, state.streamConvId)
+        assertEquals(null, state.streamId)
+    }
+
+    @Test
+    fun `旧清理触发时 B 仍处于 busy_不能清理`() {
+        val aState = StreamDraft.applyDelta(SessionState(), "A", "s-a", "A 半句", now = 100L)
+        val aTicket = StreamDraft.clearTicket(aState)!!
+        var state = StreamDraft.clear(aState.copy(busy = false))
+        state = StreamDraft.applyDelta(state, "A", "s-b", "B 半句", now = 200L)
+        state = state.copy(busy = true)
+
+        // 不管是 A 的旧凭据还是 B 自己的凭据，忙的时候都不能清
+        assertEquals("B 半句", StreamDraft.runDelayedClear(state, aTicket).streamText)
+        assertEquals("B 半句", StreamDraft.runDelayedClear(state, StreamDraft.clearTicket(state)).streamText)
+    }
+
+    @Test
+    fun `会话切换后旧定时器不能清新会话草稿`() {
+        val aState = StreamDraft.applyDelta(SessionState(), "A", "same", "A 半句", now = 100L)
+        val aTicket = StreamDraft.clearTicket(aState)!!
+        var state = StreamDraft.clear(aState.copy(busy = false))
+        // 即使用户切到 B 且 B 的 stream_id 恰好与 A 相同，会话不同也不能清
+        state = StreamDraft.applyDelta(state, "B", "same", "B 半句", now = 200L)
+        state = state.copy(busy = false)
+
+        assertEquals("B 半句", StreamDraft.runDelayedClear(state, aTicket).streamText)
+        assertEquals("B", StreamDraft.clearTicket(state)?.conversationId)
+    }
+
+    @Test
+    fun `stream_id 与凭据不一致时不清草稿`() {
+        val state = streaming(sid = "s1")
+        val ticket = StreamDraft.clearTicket(state)!!
+        // 模拟：轮次号被硬改回旧值（极端情况），但 stream_id 已经换成 s2
+        val newer = state.copy(streamId = "s2", streamText = "新内容", busy = false)
+        assertEquals("新内容", StreamDraft.runDelayedClear(newer, ticket).streamText)
+    }
+
+    @Test
+    fun `旧协议没有 stream_id 时 generation 仍然挡住旧定时器`() {
+        // A 轮（旧协议：无 stream_id）
+        val aState = StreamDraft.applyDelta(SessionState(), "A", null, "A 半句", now = 100L)
+        val aTicket = StreamDraft.clearTicket(aState)!!
+        var state = aState.copy(busy = false)
+        // 发起 B 轮：sendPrompt 清草稿后 B 出字
+        state = StreamDraft.clear(state)
+        state = StreamDraft.applyDelta(state, "A", null, "B 半句", now = 200L)
+        val bTicket = StreamDraft.clearTicket(state)!!
+        state = state.copy(busy = false)
+
+        // 两轮都没有 stream_id，只能靠 generation：A 的凭据必须失效
+        assertTrue(bTicket.generation > aTicket.generation)
+        assertEquals("B 半句", StreamDraft.runDelayedClear(state, aTicket).streamText)
+        assertEquals("", StreamDraft.runDelayedClear(state, bTicket).streamText)
+    }
+
+    @Test
+    fun `新的流式轮次会递增 generation`() {
+        val first = StreamDraft.applyDelta(SessionState(), "A", "s1", "一", now = 100L)
+        val second = StreamDraft.applyDelta(first, "A", "s2", "二", now = 200L)
+        val append = StreamDraft.applyDelta(second, "A", "s2", "半句", now = 300L)
+        assertEquals(1L, first.streamGeneration)
+        assertEquals(2L, second.streamGeneration)
+        // 同一轮追加不递增
+        assertEquals(2L, append.streamGeneration)
+        // 清理草稿不能把 generation 退回，否则旧凭据可能重新匹配
+        assertEquals(2L, StreamDraft.clear(append).streamGeneration)
+    }
 }

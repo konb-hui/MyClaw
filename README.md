@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.21-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.22-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -430,6 +430,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.22 | 流式收尾可靠性：延迟清理带轮次 generation，旧轮次定时器不再误清下一轮草稿；整页消息 reconcile 改为 Room `@Transaction` 原子替换 pending；补 Room In-Memory 集成测试；同步不再吞掉 `CancellationException` |
 | 0.1.21 | 聊天状态一致性：流式草稿统一判定（同一会话 + 同一 `stream_id` + 旧回合延迟消息保护），多会话同步不再误清草稿；补同步/落库集成测试、前后端共用分段样例；刷新按会话取真正最新 N 条；新增 GitHub Actions |
 | 0.1.20 | 修复「完成时出现重复消息」：残留的流式草稿只在干活时显示、按 `stream_id` 整段重置，她中途发图/文件不再把草稿截断 |
 | 0.1.19 | 流式回复实时按换行分气泡，规则与定稿分段一致，不再「干活时挤成一坨、干完才拆开」 |

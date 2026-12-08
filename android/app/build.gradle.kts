@@ -14,8 +14,8 @@ android {
         applicationId = "com.myclaw.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.1.21"
+        versionCode = 23
+        versionName = "0.1.22"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -38,6 +38,10 @@ android {
     }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+    testOptions {
+        // Robolectric 需要拿到合并后的资源/Manifest 才能跑 Room 的真实 SQLite。
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
@@ -71,4 +75,7 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
 
     testImplementation("junit:junit:4.13.2")
+    // Room In-Memory 集成测试：在 JVM 上跑真实 SQLite（不是 Fake DAO）。
+    testImplementation("androidx.test:core:1.6.1")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }

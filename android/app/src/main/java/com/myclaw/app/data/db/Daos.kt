@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -68,6 +69,18 @@ interface MessageDao {
     /** 批量同步时一次性清掉与本地 pending 行重复的 cmid，避免逐条查库。 */
     @Query("DELETE FROM messages WHERE clientMsgId IN (:clientMsgIds)")
     suspend fun deleteByClientMsgIds(clientMsgIds: List<String>)
+
+    /**
+     * 整页 reconcile：删除被正式消息替换的本地 pending + 插入服务端消息，同一 Room 事务。
+     *
+     * 插入用 IGNORE 处理 serverId 唯一索引/重复下发；删除或插入任一步抛错，整个事务回滚，
+     * 不会出现「pending 已删、正式消息没进来」的中间状态。
+     */
+    @Transaction
+    suspend fun reconcilePage(clientMsgIds: List<String>, messages: List<MessageEntity>) {
+        if (clientMsgIds.isNotEmpty()) deleteByClientMsgIds(clientMsgIds)
+        insertAllIgnore(messages)
+    }
 
     @Query("SELECT * FROM messages WHERE clientMsgId = :clientMsgId LIMIT 1")
     suspend fun findByClientMsgId(clientMsgId: String): MessageEntity?

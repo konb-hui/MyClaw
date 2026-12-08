@@ -1,7 +1,9 @@
 package com.myclaw.app.data
 
+import com.myclaw.app.data.db.MessageEntity
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -117,5 +119,92 @@ class ServerMessageApplierTest {
         h.applier.applyPage(listOf(msg("x", "new-conv", seq = 40, createdAt = 1_234L)))
         assertEquals("new-conv", h.convDao.rows["new-conv"]?.id)
         assertEquals(1, h.missingConversation)
+    }
+
+    /* ───────── 0.1.22：整页 reconcile 的事务原子性（Fake DAO 覆写为快照回滚） ───────── */
+
+    private fun pendingRow(clientMsgId: String, content: String = "本地待发") = MessageEntity(
+        uid = "l:$clientMsgId",
+        serverId = null,
+        seq = 0,
+        conversationId = "A",
+        agentId = "fairy-a",
+        sender = "user",
+        messageType = "text",
+        content = content,
+        metadataJson = null,
+        clientMsgId = clientMsgId,
+        createdAt = 900L,
+        readAt = null,
+        sendStatus = "pending",
+        pending = true,
+    )
+
+    @Test
+    fun `正常 reconcile_pending 被服务端正式消息替换`() = runBlocking {
+        val h = harness()
+        h.msgDao.rows["l:c1"] = pendingRow("c1")
+        h.applier.applyPage(
+            listOf(msg("u1", "A", seq = 5, sender = "user", clientMsgId = "c1", content = "本地待发", createdAt = 1_000L)),
+        )
+        assertEquals(1, h.msgDao.rows.size)
+        assertEquals("u1", h.msgDao.rows["u1"]?.serverId)
+        assertEquals(false, h.msgDao.rows["u1"]?.pending)
+        assertFalse(h.msgDao.rows.containsKey("l:c1"))
+    }
+
+    @Test
+    fun `同一页内重复的服务端消息不会产生重复记录`() = runBlocking {
+        val h = harness()
+        val dto = msg("dup", "A", seq = 1)
+        h.applier.applyPage(listOf(dto, dto))
+        assertEquals(1, h.msgDao.rows.size)
+
+        // 重复同步同一页（游标没前进时的重试）仍然只有一条
+        h.applier.applyPage(listOf(dto))
+        assertEquals(1, h.msgDao.rows.size)
+    }
+
+    @Test
+    fun `正式消息插入失败时原 pending 仍然存在`() = runBlocking {
+        val h = harness()
+        h.msgDao.rows["l:c1"] = pendingRow("c1")
+        h.msgDao.failInsertOf = "boom"
+
+        val r = runCatching {
+            h.applier.applyPage(
+                listOf(msg("boom", "A", seq = 6, sender = "user", clientMsgId = "c1", createdAt = 1_000L)),
+            )
+        }
+
+        assertTrue(r.isFailure)
+        // 没有出现「pending 已删、正式消息没进来」的中间状态
+        assertEquals(1, h.msgDao.rows.size)
+        assertEquals("pending", h.msgDao.rows["l:c1"]?.sendStatus)
+        assertFalse(h.msgDao.rows.containsKey("boom"))
+    }
+
+    @Test
+    fun `批量 reconcile 中途失败不会留下部分提交`() = runBlocking {
+        val h = harness()
+        h.msgDao.rows["l:c1"] = pendingRow("c1")
+        h.msgDao.failInsertOf = "m2"
+
+        val r = runCatching {
+            h.applier.applyPage(
+                listOf(
+                    msg("u1", "A", seq = 10, sender = "user", clientMsgId = "c1", createdAt = 1_000L),
+                    msg("m2", "A", seq = 11, createdAt = 1_001L),
+                    msg("m3", "A", seq = 12, createdAt = 1_002L),
+                ),
+            )
+        }
+
+        assertTrue(r.isFailure)
+        // 整批回滚：前面已插入的 m1 也不能留下
+        assertEquals(1, h.msgDao.rows.size)
+        assertEquals("pending", h.msgDao.rows["l:c1"]?.sendStatus)
+        assertFalse(h.msgDao.rows.containsKey("u1"))
+        assertFalse(h.msgDao.rows.containsKey("m3"))
     }
 }

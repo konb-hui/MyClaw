@@ -16,6 +16,11 @@ data class SessionState(
     val streamText: String = "",
     /** 本轮草稿开始时间（本机时钟），旧协议没有 stream_id 时用来挡住上一轮的延迟消息。 */
     val streamStartedAt: Long = 0,
+    /**
+     * 本地流式轮次标识：每开始新的一轮流式输出就递增，只增不减。
+     * agent.status(false) 的延迟清理必须带着它，旧轮次的定时器不能动新轮次的草稿。
+     */
+    val streamGeneration: Long = 0,
     val latestSeq: Long = 0,
     val lastError: String? = null,
 )

@@ -3,6 +3,7 @@ package com.myclaw.app.data
 import com.myclaw.app.data.db.ConversationDao
 import com.myclaw.app.data.db.ConversationEntity
 import com.myclaw.app.data.db.MessageDao
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -52,7 +53,15 @@ class SyncEngine(
         if (coldStart) {
             page.conversations.forEach { conv ->
                 if (conv.lastSeq > 0) {
-                    runCatching { applyPage(remote.latestMessages(conv.id, TAIL_LIMIT).messages) }
+                    // 单个会话失败不能拖垮整轮同步；但协程取消必须继续向上传播，
+                    // 否则用户取消刷新后还会继续处理后面的会话。
+                    try {
+                        applyPage(remote.latestMessages(conv.id, TAIL_LIMIT).messages)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // 网络/落库失败：保留现状，等下一次同步重试
+                    }
                 }
             }
         }
@@ -69,7 +78,14 @@ class SyncEngine(
         convDao.upsertAll(page.conversations.map { it.toEntity() })
         page.conversations.forEach { conv ->
             if (conv.lastSeq > 0) {
-                runCatching { applyPage(remote.latestMessages(conv.id, TAIL_LIMIT).messages) }
+                // 同上：普通异常按既有策略吞掉，CancellationException 必须重新抛出。
+                try {
+                    applyPage(remote.latestMessages(conv.id, TAIL_LIMIT).messages)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // 单个会话失败：继续处理下一个
+                }
             }
         }
         onLatestSeq(page.latestSeq)
