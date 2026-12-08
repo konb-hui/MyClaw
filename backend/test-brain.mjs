@@ -117,8 +117,10 @@ ok("选不存在的供应商会报错", (() => { try { brain.setActive({ type: "
 
 console.log("== 假 OpenAI 服务 ==");
 let mode = "sse";
+let lastAuth = "";
 const fake = http.createServer(async (req, res) => {
     if (req.url.endsWith("/models")) {
+        lastAuth = String(req.headers.authorization || "");
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify({ data: [{ id: "fake-small" }, { id: "fake-large" }] }));
         return;
@@ -153,6 +155,19 @@ st = brain.upsertProvider({ id: provider.id, name: "假 API", baseUrl: base, api
 ok("留空 Key 不清旧 Key", st.providers.find((p) => p.id === provider.id).has_key === true);
 st = await brain.refreshModels(provider.id);
 ok("加载模型", st.models.includes("fake-small") && st.models.includes("fake-large"));
+
+// Android 客户端实际发的字段是 base_url / api_key（@SerialName），这里按真实报文回归。
+console.log("== 客户端真实字段名（snake_case） ==");
+st = brain.upsertProvider({ name: "手机端 API", base_url: base, api_key: "sk-snake-9999" });
+const snake = st.providers.find((p) => p.name === "手机端 API");
+ok("api_key 能落库", snake?.has_key === true);
+ok("api_key 只回尾号", snake?.key_hint.endsWith("9999") && !JSON.stringify(st).includes("sk-snake-9999"));
+st = await brain.refreshModels(snake.id);
+ok("保存后能加载模型", st.models.includes("fake-small"));
+ok("加载模型时带上已保存的 Key", lastAuth === "Bearer sk-snake-9999");
+
+st = brain.upsertProvider({ id: snake.id, name: "手机端 API", base_url: base });
+ok("snake_case 编辑留空仍保留旧 Key", st.providers.find((p) => p.id === snake.id).has_key === true);
 
 st = brain.setActive({ type: "api", providerId: provider.id, apiModel: "fake-small" });
 ok("切 API 即时生效", st.apply.needs_restart === false && st.active.type === "api");

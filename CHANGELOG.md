@@ -9,6 +9,7 @@
 - **旧轮次的延迟清理不再误删下一轮草稿**：`SessionState` 新增本地流式轮次号 `streamGeneration`，每次开始新一轮流式输出递增；`agent.status(false)` 时捕获（会话 + generation + stream_id）凭据，1.5 秒后由纯函数 `StreamDraft.runDelayedClear` 校验「仍是同一会话、同一轮次、stream_id 一致、当前空闲」才清理，任一项不匹配直接放弃。旧协议没有 `stream_id` 时同样靠 generation 保护。
 - **整页消息 reconcile 具备 Room 事务原子性**：`MessageDao.reconcilePage` 用 `@Transaction` 把「按 `client_msg_id` 删除 pending」和「批量插入服务端正式消息」放进同一事务；插入失败时 pending 不会丢，也不会出现只删不插的中间状态。`ServerMessageApplier.applyPage` 只调用该原子方法。
 - **同步不再吞掉协程取消**：`SyncEngine.syncAll` / `syncLatest` 的逐会话兜底改为 `catch (CancellationException) { throw }` + `catch (Exception)`，用户取消刷新/页面销毁后立即停止，不再继续处理后续会话；普通网络/数据库异常仍按原策略跳过。
+- **OpenAI 协议 API Key 保存失败**：Android 客户端实际发送 `api_key`（`@SerialName`），后端只读 `apiKey`，导致 Key 被丢弃——保存后仍显示未填、加载模型报「先填 API Key」。后端现在同时接受 `api_key` / `apiKey`（与 `base_url` 一致），编辑时留空仍然保留旧 Key。
 
 ### 测试
 

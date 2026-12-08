@@ -295,8 +295,10 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
         const id = clip(input.id, 64) || crypto.randomUUID();
         const saved = providerList();
         const existing = saved.find((p) => p.id === id);
-        const apiKey = typeof input.apiKey === "string" && input.apiKey.trim()
-            ? input.apiKey.trim().slice(0, 400)
+        // 客户端（Kotlin @SerialName）发的是 api_key；老调用方用 apiKey，两种都认。
+        const rawKey = input.apiKey ?? input.api_key;
+        const apiKey = typeof rawKey === "string" && rawKey.trim()
+            ? rawKey.trim().slice(0, 400)
             : existing?.apiKey || "";
         const item = {
             id,
