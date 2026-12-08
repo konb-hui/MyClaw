@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.17-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.20-orange)](docs/BUILD.md)
 
 MyClaw 由两部分组成：
 
@@ -47,6 +47,7 @@ MyClaw 由两部分组成：
 ### 聊天
 
 - [x] 原生聊天界面，WebSocket 实时流式回复，支持思考过程与工具调用卡片
+- [x] 流式阶段就按她的换行分气泡，定稿前后显示一致；回答支持 Markdown（表格、代码块、链接、嵌套列表、任务清单）
 - [x] 多会话 = 多个 UI 分组，**共享同一个 Agent 大脑**（不会把上下文翻倍烧 token）
 - [x] 图片/文件发送、下载、图片双指缩放；APK 下载后可直接调起系统安装器
 - [x] 离线游标同步：服务端全局 `seq` 做游标，Room 去重落库，断线重连补齐
@@ -424,6 +425,9 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.20 | 修复「完成时出现重复消息」：残留的流式草稿只在干活时显示、按 `stream_id` 整段重置，她中途发图/文件不再把草稿截断 |
+| 0.1.19 | 流式回复实时按换行分气泡，规则与定稿分段一致，不再「干活时挤成一坨、干完才拆开」 |
+| 0.1.18 | 刷新只拉最新一批、去掉消息总数；Markdown 渲染增强（表格横向滚动、可点击链接、嵌套列表、任务清单、删除线等） |
 | 0.1.17 | CLI 预设直接带可选模型：CodeBuddy 8 档、Qoder 2 档、OpenCode 启动时跑 `opencode models`（本机 44 个），App 设置里点选即可；新增 Qoder 预设 |
 | 0.1.16 | 可靠性修复：冷启动历史同步补扫（游标不再被本地最大 seq 污染）；一轮回复整轮原子落库后再广播；分段器补 ~~~/缩进代码/多行引用/超长行保护；补齐分页、断线、多设备回归测试 |
 | 0.1.15 | 她的换行就是消息边界：服务端一行落一条，App 不再拆句；一轮只推一次通知 |
