@@ -1071,31 +1071,145 @@ private fun ThinkingCard(session: SessionState) {
 
 @Composable
 private fun StreamingBubble(session: SessionState) {
-    // 流式阶段只画一条草稿；定稿后由后端按她的换行落成多条独立消息。
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(
-            modifier = Modifier
-                .size(28.dp)
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-        }
-        Surface(
-            color = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
-            tonalElevation = 1.dp,
-        ) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 320.dp)) {
-                com.myclaw.app.ui.MarkdownText(session.streamText)
-                Text(
-                    "▍",
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold,
-                )
+    // 流式草稿按她自己的换行实时切气泡，和后端 splitAgentReply 的落库规则一致；
+    // 否则干活时一大坨挤在一个气泡里，定稿后才忽然拆成多条。
+    val segments = remember(session.streamText) { splitStreamSegments(session.streamText) }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        segments.forEachIndexed { idx, seg ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("她", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
+                    tonalElevation = 1.dp,
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 320.dp)) {
+                        com.myclaw.app.ui.MarkdownText(seg)
+                        if (idx == segments.lastIndex) {
+                            Text(
+                                "▍",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+/* ───────────── 流式分段（对齐 myclaw/segments.mjs） ───────────── */
+
+private const val MAX_STREAM_SEGMENTS = 40
+private const val MAX_STREAM_SEGMENT_CHARS = 8000
+
+private val FENCE_RE = Regex("^(?:`{3,}|~{3,})")
+private val INDENT_RE = Regex("^(?: {4}|\\t)")
+
+private fun indentRunLength(lines: List<String>, start: Int): Int {
+    var n = 0
+    var i = start
+    while (i < lines.size && INDENT_RE.containsMatchIn(lines[i])) { n++; i++ }
+    return n
+}
+
+private fun isClosingFence(line: String, ch: Char, len: Int): Boolean {
+    val t = line.trim()
+    if (t.length < len || t.isEmpty() || t[0] != ch) return false
+    return t.all { it == ch }
+}
+
+/** 与后端一致的切法：空行跳过，每行一条；代码块/表格/引用/缩进块整块保留，超长行硬切。 */
+private fun splitStreamSegments(raw: String): List<String> {
+    val text = raw.replace("\r\n", "\n").replace('\r', '\n')
+    if (text.isBlank()) return emptyList()
+    val lines = text.split('\n')
+    val out = ArrayList<String>()
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        val t = line.trim()
+        if (t.isEmpty()) { i++; continue }
+
+        if (FENCE_RE.containsMatchIn(t)) {
+            val marker = FENCE_RE.find(t)!!.value
+            val ch = marker[0]
+            val len = marker.length
+            val block = ArrayList<String>()
+            block.add(line)
+            i++
+            while (i < lines.size) {
+                val cur = lines[i]
+                block.add(cur)
+                i++
+                if (isClosingFence(cur, ch, len)) break
+            }
+            out.add(block.joinToString("\n").trimEnd('\n'))
+            continue
+        }
+
+        if (t.startsWith("|")) {
+            val block = ArrayList<String>()
+            block.add(line)
+            i++
+            while (i < lines.size && lines[i].trim().startsWith("|")) { block.add(lines[i]); i++ }
+            out.add(block.joinToString("\n").trimEnd('\n'))
+            continue
+        }
+
+        if (t.startsWith(">")) {
+            val block = ArrayList<String>()
+            block.add(line)
+            i++
+            while (i < lines.size && lines[i].trim().startsWith(">")) { block.add(lines[i]); i++ }
+            out.add(block.joinToString("\n").trimEnd('\n'))
+            continue
+        }
+
+        if (INDENT_RE.containsMatchIn(line) &&
+            ((i == 0 || lines[i - 1].trim().isEmpty()) || indentRunLength(lines, i) >= 2)
+        ) {
+            val block = ArrayList<String>()
+            block.add(line)
+            i++
+            while (i < lines.size) {
+                if (INDENT_RE.containsMatchIn(lines[i])) { block.add(lines[i]); i++; continue }
+                if (lines[i].trim().isEmpty()) {
+                    var j = i
+                    while (j < lines.size && lines[j].trim().isEmpty()) j++
+                    if (j < lines.size && INDENT_RE.containsMatchIn(lines[j])) {
+                        for (k in i until j) block.add(lines[k])
+                        i = j
+                        continue
+                    }
+                }
+                break
+            }
+            out.add(block.joinToString("\n").trimEnd('\n'))
+            continue
+        }
+
+        if (t.length > MAX_STREAM_SEGMENT_CHARS) {
+            var p = 0
+            while (p < t.length) {
+                out.add(t.substring(p, minOf(p + MAX_STREAM_SEGMENT_CHARS, t.length)))
+                p += MAX_STREAM_SEGMENT_CHARS
+            }
+        } else {
+            out.add(t)
+        }
+        i++
+    }
+    if (out.size <= MAX_STREAM_SEGMENTS) return out
+    return out.take(MAX_STREAM_SEGMENTS - 1) + out.drop(MAX_STREAM_SEGMENTS - 1).joinToString("\n")
 }
 
 /* ───────────── 输入栏 ───────────── */
