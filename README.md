@@ -7,7 +7,8 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.20-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.21-orange)](docs/BUILD.md)
+[![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
 
@@ -366,10 +367,14 @@ Android：
 
 ```bash
 cd android
-./gradlew testDebugUnitTest   # 同步游标策略单测
+./gradlew testDebugUnitTest   # 同步/草稿状态机/分段一致性单测
 ./gradlew assembleDebug
 ./gradlew lintDebug           # 0 error
 ```
+
+CI：`.github/workflows/ci.yml` 在每次 push 和 PR 上跑 Node 24 后端全部自测 + JDK 21 的
+`testDebugUnitTest` / `lintDebug` / `assembleDebug`；不需要真实 Agent、API Key 或线上服务，
+也不会发布 APK。
 
 ---
 
@@ -425,6 +430,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.21 | 聊天状态一致性：流式草稿统一判定（同一会话 + 同一 `stream_id` + 旧回合延迟消息保护），多会话同步不再误清草稿；补同步/落库集成测试、前后端共用分段样例；刷新按会话取真正最新 N 条；新增 GitHub Actions |
 | 0.1.20 | 修复「完成时出现重复消息」：残留的流式草稿只在干活时显示、按 `stream_id` 整段重置，她中途发图/文件不再把草稿截断 |
 | 0.1.19 | 流式回复实时按换行分气泡，规则与定稿分段一致，不再「干活时挤成一坨、干完才拆开」 |
 | 0.1.18 | 刷新只拉最新一批、去掉消息总数；Markdown 渲染增强（表格横向滚动、可点击链接、嵌套列表、任务清单、删除线等） |

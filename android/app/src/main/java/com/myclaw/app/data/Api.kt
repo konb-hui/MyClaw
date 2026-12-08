@@ -39,6 +39,8 @@ interface Api {
         @Path("id") id: String,
         @Query("after_seq") afterSeq: Long = 0,
         @Query("limit") limit: Int = 100,
+        /** 传了 latest 就按会话取最近 N 条（seq 倒序取再正序返回）；不传仍是旧的 after_seq 语义。 */
+        @Query("latest") latest: Int? = null,
     ): MessagesPage
 
     /** 按 client_msg_id 查一条消息：ACK 超时/掉线后确认到底进没进服务端。 */

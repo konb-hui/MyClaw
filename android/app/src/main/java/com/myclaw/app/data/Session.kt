@@ -14,6 +14,8 @@ data class SessionState(
     /** 当前流式回复的 stream_id：换了一轮就整段重来，避免把上一轮的残句拼进来。 */
     val streamId: String? = null,
     val streamText: String = "",
+    /** 本轮草稿开始时间（本机时钟），旧协议没有 stream_id 时用来挡住上一轮的延迟消息。 */
+    val streamStartedAt: Long = 0,
     val latestSeq: Long = 0,
     val lastError: String? = null,
 )

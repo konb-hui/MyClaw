@@ -27,7 +27,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -82,6 +81,47 @@ class ChatRepository(private val c: AppContainer) {
     private val _activeConversation = MutableStateFlow<String?>(null)
     val activeConversation: StateFlow<String?> = _activeConversation.asStateFlow()
 
+    /** hello 与启动会同时触发 syncDelta；串行化，避免两套全量同步抢游标、重复写库。 */
+    private val syncMutex = Mutex()
+
+    /** 消息落库 + 草稿收尾：整页同步和 WS 单条共用同一套规则。 */
+    private val applier = ServerMessageApplier(
+        msgDao = msgDao,
+        convDao = convDao,
+        session = _session,
+        activeConversation = { _activeConversation.value },
+        isForeground = { (c.appContext as? MyClawApp)?.foreground == true },
+        onMissingConversation = { scope.launch { runCatching { syncAll() } } },
+        onViewingAgentMessage = { dto ->
+            msgDao.markReadByConversation(dto.conversationId, System.currentTimeMillis())
+            convDao.markRead(dto.conversationId)
+            runCatching { c.api().readConversation(dto.conversationId, ReadRequest(dto.seq)) }
+        },
+        onRealtimeAgentMessage = { dto -> maybeNotifyAgent(dto) },
+    )
+
+    private val syncEngine = SyncEngine(
+        remote = object : SyncRemote {
+            override suspend fun conversations() = c.api().conversations()
+            override suspend fun sync(afterSeq: Long, limit: Int) = c.api().sync(afterSeq, limit)
+            override suspend fun latestMessages(conversationId: String, limit: Int) =
+                c.api().messages(conversationId, 0, limit, latest = limit)
+        },
+        cursor = object : SyncCursorStore {
+            override suspend fun settings() = c.settings.flow.first()
+            override suspend fun setLastSyncedSeq(seq: Long) = c.settings.setLastSyncedSeq(seq)
+            override suspend fun resetSyncCursorForBackfill() = c.settings.resetSyncCursorForBackfill()
+        },
+        msgDao = msgDao,
+        convDao = convDao,
+        applyPage = { msgs -> applier.applyPage(msgs) },
+        onCatchUp = { msgs, after -> notifyCatchUp(msgs, after) },
+        onLatestSeq = { seq ->
+            _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, seq))
+        },
+        mutex = syncMutex,
+    )
+
     private val _toasts = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toasts: SharedFlow<String> = _toasts.asSharedFlow()
 
@@ -103,9 +143,6 @@ class ChatRepository(private val c: AppContainer) {
     }
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<SendAck>>()
     private val ACK_TIMEOUT_MS = 10_000L
-
-    /** hello 与启动会同时触发 syncDelta；串行化，避免两套全量同步抢游标、重复写库。 */
-    private val syncMutex = Mutex()
 
     init {
         c.onAuthLost = {
@@ -226,112 +263,18 @@ class ChatRepository(private val c: AppContainer) {
 
     suspend fun syncAll() {
         if (!_loggedIn.value) return
-        val page = c.api().conversations()
-        convDao.upsertAll(page.conversations.map { it.toEntity() })
-        // 冷启动/清库后：先把每个会话的尾巴拉下来，界面立刻能看到最新几条，
-        // 再从 0 全量补齐历史（批量去重，不会重复）。
-        val coldStart = c.settings.flow.first().lastSyncedSeq <= 0 && (msgDao.maxSeq() ?: 0L) == 0L
-        if (coldStart) {
-            page.conversations.forEach { conv ->
-                if (conv.lastSeq > 0) {
-                    runCatching {
-                        val tail = c.api().messages(conv.id, maxOf(0L, conv.lastSeq - 120), 120)
-                        applyServerPage(tail.messages)
-                    }
-                }
-            }
-        }
-        syncDelta()
-        _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, page.latestSeq))
+        syncEngine.syncAll()
     }
 
-    /**
-     * 手动刷新专用：只拉每个会话最近 120 条，不推进全量同步游标。
-     * 历史补齐留给冷启动/升级后的 syncAll()，避免点一次刷新等半天。
-     */
+    /** 手动刷新：拉每个会话真正最新的 N 条（按会话查询），不推进全量同步游标。 */
     suspend fun syncLatest() {
         if (!_loggedIn.value) return
-        val page = c.api().conversations()
-        convDao.upsertAll(page.conversations.map { it.toEntity() })
-        page.conversations.forEach { conv ->
-            if (conv.lastSeq > 0) {
-                runCatching {
-                    val tail = c.api().messages(conv.id, maxOf(0L, conv.lastSeq - 120), 120)
-                    applyServerPage(tail.messages)
-                }
-            }
-        }
-        _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, page.latestSeq))
+        syncEngine.syncLatest()
     }
 
     suspend fun syncDelta() {
         if (!_loggedIn.value) return
-        syncMutex.withLock {
-            ensureSyncPolicy()
-            // 游标单独存 DataStore，且只认「从 0 开始连续分页确认完成」的值。
-            // 本地 MAX(seq) 只代表缓存里有哪些消息，不能拿来推进游标：
-            // 冷启动预加载的尾巴会让它虚高，直接把中间历史永久跳过。
-            var after = SyncPolicy.cursorForSync(
-                lastSyncedSeq = c.settings.flow.first().lastSyncedSeq,
-                localMaxSeq = msgDao.maxSeq() ?: 0L,
-            )
-            var guard = 0
-            while (guard++ < 2000) {
-                val p = c.api().sync(after)
-                if (p.messages.isNotEmpty()) {
-                    // 整页批量写库（单事务）；写库抛错时游标不前进，下次会重拉这一段。
-                    applyServerPage(p.messages)
-                    // 进程被冻结/杀掉期间收不到 WS 帧，这里按游标补一次提醒
-                    notifyCatchUp(p.messages, after)
-                    val last = SyncPolicy.advanceCursor(after, p.messages.last().seq)
-                    if (last != after) {
-                        c.settings.setLastSyncedSeq(last)
-                        after = last
-                    }
-                }
-                if (!p.hasMore) break
-                // 服务端说还有却给了空页：防御性退出，避免原地打转。
-                if (p.messages.isEmpty()) break
-            }
-            _session.value = _session.value.copy(latestSeq = maxOf(_session.value.latestSeq, after))
-        }
-    }
-
-    /**
-     * 0.1.15 及以前把「预加载后的本地最大 seq」当成同步游标，历史缺口无法自愈。
-     * 0.1.16 首次运行做一次从 0 开始的全量补扫；消息按 serverId 去重，重复拉取不会重复插入。
-     */
-    private suspend fun ensureSyncPolicy() {
-        val s = c.settings.flow.first()
-        if (SyncPolicy.needsHistoryReset(s.syncPolicyVersion)) {
-            c.settings.resetSyncCursorForBackfill()
-        }
-    }
-
-    /**
-     * 增量同步的整页快路径：只做批量去重 + 批量插入 + 一次会话摘要更新。
-     * 历史页不走逐条的已读回执（否则一万条历史会发上千个 HTTP 请求，尾巴永远追不上）。
-     */
-    private suspend fun applyServerPage(msgs: List<MessageDto>) {
-        val cmids = msgs.mapNotNull { it.clientMsgId?.takeIf { id -> id.isNotBlank() } }
-        if (cmids.isNotEmpty()) msgDao.deleteByClientMsgIds(cmids)
-        msgDao.insertAllIgnore(msgs.map { it.toEntity() })
-
-        msgs.groupBy { it.conversationId }.forEach { (convId, list) ->
-            val maxSeq = list.maxOf { it.seq }
-            val maxAt = list.maxOf { it.createdAt }
-            convDao.bump(convId, maxAt, 0, maxSeq)
-            if (convDao.get(convId) == null) {
-                convDao.upsert(ConversationEntity(convId, "fairy-a", "新会话", maxAt, 0, maxSeq))
-                scope.launch { runCatching { syncAll() } }
-            }
-        }
-        if (msgs.any { it.sender != "user" && it.messageType != "image" && it.messageType != "file" }) {
-            val convId = _activeConversation.value
-            if (convId != null && _session.value.streamConvId == convId) {
-                _session.value = _session.value.copy(streamConvId = null, streamId = null, streamText = "")
-            }
-        }
+        syncEngine.syncDelta()
     }
 
     suspend fun refreshTasks() {
@@ -469,7 +412,7 @@ class ChatRepository(private val c: AppContainer) {
     /** 只有拿到服务端 prompt.accepted / message.status=accepted 才算送达。 */
     private suspend fun sendPrompt(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
         // 新一轮开始：清掉上一轮残留的草稿，避免旧残句挂在新回复前面。
-        _session.value = _session.value.copy(lastError = null, streamConvId = null, streamId = null, streamText = "")
+        _session.value = StreamDraft.clear(_session.value).copy(lastError = null)
         if (_session.value.ws == WsState.ONLINE) {
             val ack = CompletableDeferred<SendAck>()
             pendingAcks[clientMsgId] = ack
@@ -748,9 +691,7 @@ class ChatRepository(private val c: AppContainer) {
                 val sid = frame["stream_id"]?.jsonPrimitive?.contentOrNull
                 val cur = _session.value
                 // stream_id 变了说明是新一轮：旧草稿整段丢掉，别拼成「半截 + 新句」。
-                val same = cur.streamConvId == conv && (sid == null || cur.streamId == sid)
-                val next = if (same) cur.streamText + delta else delta
-                _session.value = cur.copy(streamConvId = conv, streamId = sid, streamText = next)
+                _session.value = StreamDraft.applyDelta(cur, conv, sid, delta, System.currentTimeMillis())
             }
             "message.read" -> {
                 val at = frame["read_at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: System.currentTimeMillis()
@@ -799,9 +740,7 @@ class ChatRepository(private val c: AppContainer) {
                     // 定稿帧可能先到；若 1.5 秒后草稿还在，说明 message 没来（比如内容为空），清掉
                     scope.launch {
                         delay(1500)
-                        if (!_session.value.busy) {
-                            _session.value = _session.value.copy(streamConvId = null, streamId = null, streamText = "", cancelling = false)
-                        }
+                        _session.value = StreamDraft.clearIfIdle(_session.value)
                     }
                 }
             }
@@ -846,44 +785,7 @@ class ChatRepository(private val c: AppContainer) {
     }
 
     private suspend fun applyServerMessage(dto: MessageDto, realtime: Boolean) {
-        if (msgDao.existsByServerId(dto.id) > 0) {
-            // 同一条消息的状态推进（pending → accepted/failed）要更新，不能直接丢掉。
-            if (dto.sender == "user") {
-                msgDao.setServerMessageStatus(dto.id, dto.status, dto.status != "accepted")
-            }
-            return
-        }
-        if (dto.clientMsgId != null) msgDao.deleteByClientMsgId(dto.clientMsgId)
-
-        val added = msgDao.insertIgnore(dto.toEntity())
-        if (added == -1L) return
-
-        var conv = convDao.get(dto.conversationId)
-        if (conv == null) {
-            conv = ConversationEntity(dto.conversationId, "fairy-a", "新会话", dto.createdAt, 0, 0)
-            convDao.upsert(conv)
-            scope.launch { runCatching { syncAll() } }
-        }
-
-        val appVisible = (c.appContext as? MyClawApp)?.foreground == true
-        val viewing = appVisible && _activeConversation.value == dto.conversationId
-        val isAgent = dto.sender != "user"
-        val delta = if (realtime && isAgent && !viewing) 1 else 0
-        convDao.bump(dto.conversationId, dto.createdAt, delta, dto.seq)
-
-        if (viewing && isAgent) {
-            msgDao.markReadByConversation(dto.conversationId, System.currentTimeMillis())
-            convDao.markRead(dto.conversationId)
-            runCatching { c.api().readConversation(dto.conversationId, ReadRequest(dto.seq)) }
-        }
-        // 只有定稿的文字/提示消息才收起草稿；她干活途中发来的图或文件不能把草稿清掉，
-        // 否则后续增量会从半截开始拼，定稿前后对不上。
-        if (isAgent && dto.messageType != "image" && dto.messageType != "file" &&
-            _session.value.streamConvId == dto.conversationId
-        ) {
-            _session.value = _session.value.copy(streamConvId = null, streamId = null, streamText = "")
-        }
-        if (realtime && isAgent) maybeNotifyAgent(dto)
+        applier.applyMessage(dto, realtime)
     }
 
     /** App 在后台时来消息才提醒；前台/免打扰/开关关掉都不打扰。 */
@@ -1102,27 +1004,6 @@ class ChatRepository(private val c: AppContainer) {
         unread = unread,
         lastSeq = lastSeq,
     )
-
-    private fun MessageDto.toEntity(): MessageEntity {
-        return MessageEntity(
-            uid = uidOf(),
-            serverId = id,
-            seq = seq,
-            conversationId = conversationId,
-            agentId = agentId,
-            sender = sender,
-            messageType = messageType,
-            content = content,
-            metadataJson = metadata?.toString(),
-            clientMsgId = clientMsgId,
-            createdAt = if (createdAt > 0) createdAt else System.currentTimeMillis(),
-            readAt = readAt,
-            sendStatus = status,
-            pending = status != "accepted",
-        )
-    }
-
-    private fun MessageDto.uidOf(): String = "s:$id"
 
     private fun TaskDto.toEntity() = TaskEntity(
         id = id,

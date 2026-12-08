@@ -3,6 +3,9 @@
  * 跑：node myclaw/test-segments.mjs
  */
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { splitAgentReply, MAX_SEGMENT_CHARS } from "./segments.mjs";
 
 let pass = 0;
@@ -73,5 +76,17 @@ const capped = splitAgentReply(many);
 ok("60 行压到 40 条", capped.length === 40);
 ok("前 39 条原样", capped[0] === "第1行" && capped[38] === "第39行");
 ok("剩下的并进最后一条", capped[39].startsWith("第40行") && capped[39].includes("第60行"));
+
+console.log("== 前后端共用样例 ==");
+const fixturePath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "fixtures", "segment-cases.json");
+if (fs.existsSync(fixturePath)) {
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
+    ok("样例文件非空", Array.isArray(fixture.cases) && fixture.cases.length > 0);
+    for (const c of fixture.cases) {
+        eq(`共用样例：${c.name}`, splitAgentReply(c.input), c.expected);
+    }
+} else {
+    console.log("  （跳过共用样例：部署目录没有 docs/fixtures/segment-cases.json）");
+}
 
 console.log(`\n全部通过：${pass} 项`);

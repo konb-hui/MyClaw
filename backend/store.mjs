@@ -264,6 +264,17 @@ export function listMessages(db, conversationId, { afterSeq = 0, limit = 100 } =
     return rows.map(rowToMessage);
 }
 
+/**
+ * 按会话取真正最新的 N 条：seq 是全局递增的，不能再用 lastSeq-120 的全局窗口估算。
+ * 先按 seq 倒序取 N 条，再翻成正序返回，保持和 after_seq 接口一样的输出顺序。
+ */
+export function latestMessages(db, conversationId, limit = 120) {
+    const rows = db.prepare(`SELECT ${MSG_COLS} FROM messages
+                             WHERE conversation_id = ?
+                             ORDER BY seq DESC LIMIT ?`).all(conversationId, Math.max(1, limit));
+    return rows.reverse().map(rowToMessage);
+}
+
 export function syncMessages(db, { afterSeq = 0, limit = 200, userId = null } = {}) {    if (userId) {
         const rows = db.prepare(`SELECT m.seq, m.id, m.conversation_id, m.agent_id, m.sender, m.message_type, m.content,
                                         m.metadata, m.client_msg_id, m.status, m.created_at, m.read_at

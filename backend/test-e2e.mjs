@@ -14,6 +14,13 @@ import WebSocket from "ws";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
+// 宿主 server.mjs 属于 acp-ws，不在本仓库：CI 里没有时明确跳过；
+// 本地/部署环境用 ACP_WS_SERVER 或把 myclaw 放进 acp-ws 目录即可真实执行。
+const SERVER = process.env.ACP_WS_SERVER || path.join(ROOT, "server.mjs");
+if (!fs.existsSync(SERVER)) {
+    console.log("SKIP: 未找到 acp-ws 宿主 server.mjs（e2e 需在部署目录运行，或用 ACP_WS_SERVER 指定）");
+    process.exit(0);
+}
 const PORT = 7399;
 const base = `http://127.0.0.1:${PORT}`;
 const TOKEN = "test-口令-" + Math.random().toString(36).slice(2, 10);
@@ -52,7 +59,7 @@ const env = {
 };
 
 const logBuf = [];
-const child = spawn(process.execPath, [path.join(ROOT, "server.mjs")], {
+const child = spawn(process.execPath, [SERVER], {
     cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
 });
 child.stdout.on("data", (d) => logBuf.push(d.toString()));

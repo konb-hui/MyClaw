@@ -208,6 +208,7 @@ skill 目录按 `.codebuddy/skills` → `.qoder/skills` → `.mcode-home/skills`
 
 - `limit` 默认 100，范围 1–500；`has_more = 返回条数 === limit`。
 - 首屏建议：先拿最新一页（`after_seq` 取 `max(0, latest_seq-200)`），之后一律增量。
+- 需要「该会话真正最新的 N 条」时用 `latest=N`（1–500）：服务端按 `conversation_id` 限定、`seq` 倒序取 N 条后翻成正序返回；不传 `latest` 时保持原有 `after_seq` 语义，老客户端不受影响。
 
 ### 4.2 发消息 `POST /api/conversations/{id}/messages`
 

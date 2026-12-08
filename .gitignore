@@ -8,6 +8,7 @@ android/.kotlin/
 
 # 本地产物
 dist/
+node_modules/
 
 # IDE
 .idea/

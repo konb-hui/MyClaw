@@ -267,10 +267,16 @@ export function createHttpRoutes(svc, ctx) {
                     }
                     const afterSeq = int(url.searchParams.get("after_seq"), 0, 0, Number.MAX_SAFE_INTEGER);
                     const limit = int(url.searchParams.get("limit"), 100, 1, 500);
-                    const messages = store.listMessages(db, convId, { afterSeq, limit });
+                    // latest=N：按会话取最近 N 条（倒序取再翻正），给客户端刷新用；
+                    // 不传则完全保持旧的 after_seq 增量语义，老客户端不受影响。
+                    const latest = int(url.searchParams.get("latest"), 0, 1, 500);
+                    const pageLimit = latest > 0 ? latest : limit;
+                    const messages = latest > 0
+                        ? store.latestMessages(db, convId, latest)
+                        : store.listMessages(db, convId, { afterSeq, limit });
                     return send(res, 200, {
                         messages, latest_seq: store.latestSeq(db),
-                        has_more: messages.length === limit,
+                        has_more: messages.length === pageLimit,
                     }), true;
                 }
                 if (m === "POST") return await sendMessage(req, res, convId, device), true;

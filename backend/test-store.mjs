@@ -84,6 +84,19 @@ ok("标记已读", store.markRead(db, m2.message.id).changed === true);
 ok("已读后未读归零", store.countUnread(db, "conv-main") === 0);
 ok("重复已读不改变", store.markRead(db, m2.message.id).changed === false);
 
+console.log("== 按会话取最近 N 条 ==");
+store.ensureConversation(db, { id: "conv-b", title: "另一个会话" });
+for (let i = 0; i < 30; i++) {
+    store.insertMessage(db, { conversationId: "conv-b", sender: "agent", content: `B-${i}` });
+}
+const aLatest = store.insertMessage(db, { conversationId: "conv-main", sender: "agent", content: "A-最新" });
+const newest = store.latestMessages(db, "conv-main", 2);
+ok("最近 N 条按会话取，不被其他会话刷屏挤掉",
+    newest.length === 2 && newest.at(-1).id === aLatest.message.id);
+ok("最近 N 条仍按 seq 正序返回", newest[0].seq < newest[1].seq);
+const allA = store.latestMessages(db, "conv-main", 100);
+ok("会话消息不足 N 条时全部返回", allA.length >= 3 && allA.every((m) => m.conversation_id === "conv-main"));
+
 console.log("== 任务 ==");
 const task = store.createTask(db, { conversationId: "conv-main", title: "打开 Qoder CN" });
 ok("任务创建 running", task.status === "running" && task.steps === 0);
