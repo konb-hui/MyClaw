@@ -50,15 +50,26 @@ const exists = (p) => {
     try { return !!p && fs.statSync(p).isFile(); } catch { return false; }
 };
 
+// 与 `codebuddy --help` 的 "Currently supported" 保持一致；free 档在前，付费档在后。
 const CODEBUDDY_MODELS = [
     "hy4flash-free",
+    "hy4flash",
+    "hy4std",
     "deepseek-v4.1-flash",
     "glm-5.4",
     "glm-5.3-flash",
+    "glm-5.3",
+    "glm-5.2",
     "minimax-m4",
+    "minimax-m3.1-flash",
+    "minimax-m2.7",
     "kimi-k3.1-pro",
-    "step-5",
+    "kimi-k3-1",
+    "kimi-k2.8-preview",
     "deepseek-v4-pro",
+    "step-5",
+    "mimo-v2.6-pro",
+    "space-bunny",
 ];
 
 const QODER_MODELS = [

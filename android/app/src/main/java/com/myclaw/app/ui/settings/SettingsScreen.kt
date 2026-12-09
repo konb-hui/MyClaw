@@ -1187,13 +1187,23 @@ private fun CliModelDialog(
         if (codebuddy) {
             listOf(
                 "hy4flash-free",
+                "hy4flash",
+                "hy4std",
                 "deepseek-v4.1-flash",
                 "glm-5.4",
                 "glm-5.3-flash",
+                "glm-5.3",
+                "glm-5.2",
                 "minimax-m4",
+                "minimax-m3.1-flash",
+                "minimax-m2.7",
                 "kimi-k3.1-pro",
-                "step-5",
+                "kimi-k3-1",
+                "kimi-k2.8-preview",
                 "deepseek-v4-pro",
+                "step-5",
+                "mimo-v2.6-pro",
+                "space-bunny",
             )
         } else {
             emptyList()
@@ -1221,7 +1231,7 @@ private fun CliModelDialog(
                     }
                     Text(
                         if (codebuddy) {
-                            "hy4flash-free 是免费额度；hy4 / hy4free 这种简写不认，填了会报错。"
+                            "hy4flash-free 是免费额度；hy4flash / hy4std 等是付费档，按账号额度计费；hy4、hy4free 这种简写不认。"
                         } else {
                             "列表来自这个 CLI 在本机可用的模型；选一个即可，也可以手填。"
                         },

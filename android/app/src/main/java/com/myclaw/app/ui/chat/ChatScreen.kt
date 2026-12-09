@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.speech.RecognizerIntent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -802,12 +803,22 @@ private fun MediaImage(vm: AppViewModel, mediaId: String) {
 @Composable
 private fun ImagePreviewDialog(vm: AppViewModel, mediaId: String, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
-    val request = remember(mediaId) {
+    // 缩略图沿用聊天里的同一 URL，点开时磁盘缓存已就绪，先铺底避免黑屏干等
+    val thumbRequest = remember(mediaId) {
         ImageRequest.Builder(ctx)
-            .data(vm.repo.mediaUrl(mediaId))
+            .data(vm.repo.mediaUrl(mediaId, 800))
             .addHeader("Authorization", "Bearer ${vm.repo.tokenForMedia().orEmpty()}")
             .build()
     }
+    // 预览默认取服务端 1200px 高清版：比原图小 5~20 倍，手机上放大看也够清晰
+    val previewRequest = remember(mediaId) {
+        ImageRequest.Builder(ctx)
+            .data(vm.repo.mediaUrl(mediaId, 1200))
+            .addHeader("Authorization", "Bearer ${vm.repo.tokenForMedia().orEmpty()}")
+            .build()
+    }
+    var hdReady by remember(mediaId) { mutableStateOf(false) }
+    val hdAlpha by animateFloatAsState(if (hdReady) 1f else 0f, label = "previewHdAlpha")
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var box by remember { mutableStateOf(IntSize.Zero) }
@@ -851,10 +862,7 @@ private fun ImagePreviewDialog(vm: AppViewModel, mediaId: String, onDismiss: () 
                 .transformable(gesture),
             contentAlignment = Alignment.Center,
         ) {
-            AsyncImage(
-                model = request,
-                contentDescription = "查看大图",
-                contentScale = ContentScale.Fit,
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
@@ -863,7 +871,23 @@ private fun ImagePreviewDialog(vm: AppViewModel, mediaId: String, onDismiss: () 
                         translationX = offset.x
                         translationY = offset.y
                     },
-            )
+            ) {
+                AsyncImage(
+                    model = thumbRequest,
+                    contentDescription = "预览缩略图",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                AsyncImage(
+                    model = previewRequest,
+                    contentDescription = "查看大图",
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { hdReady = true },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(hdAlpha),
+                )
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier
