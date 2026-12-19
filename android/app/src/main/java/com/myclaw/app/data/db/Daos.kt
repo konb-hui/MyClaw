@@ -57,6 +57,14 @@ interface MessageDao {
     @Query("SELECT COUNT(*) FROM messages WHERE serverId = :serverId")
     suspend fun existsByServerId(serverId: String): Int
 
+    /** 撤回：按服务端 id 删除屏幕上已显示的消息。 */
+    @Query("DELETE FROM messages WHERE serverId IN (:serverIds)")
+    suspend fun deleteByServerIds(serverIds: List<String>)
+
+    /** 撤回兜底：按全局 seq 范围删除（某些消息没落到 serverId 时用）。 */
+    @Query("DELETE FROM messages WHERE conversationId IN (:conversationIds) AND seq BETWEEN :fromSeq AND :toSeq")
+    suspend fun deleteBySeqRange(conversationIds: List<String>, fromSeq: Long, toSeq: Long)
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(message: MessageEntity): Long
 

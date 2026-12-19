@@ -27,8 +27,14 @@ class LocalStore(context: Context) {
     val deviceName: String? get() = prefs.getString("device_name", null)
     val deviceModel: String? get() = prefs.getString("device_model", null)
 
+    /** 固定域名锚：开机用它问当前直连地址。明文无妨，就是个地址。 */
+    var anchorUrl: String?
+        get() = prefs.getString("anchor_url", null)
+        set(value) { prefs.edit().putString("anchor_url", value).apply() }
+
     @Volatile private var accessCache: String? = null
     @Volatile private var refreshCache: String? = null
+    @Volatile private var passphraseCache: String? = null
     @Volatile private var loaded = false
 
     fun accessToken(): String? {
@@ -39,6 +45,19 @@ class LocalStore(context: Context) {
     fun refreshToken(): String? {
         if (!loaded) loadTokens()
         return refreshCache
+    }
+
+    /** 记住的登录口令，同样用 Keystore 加密落盘。 */
+    fun passphrase(): String? {
+        if (!loaded) loadTokens()
+        return passphraseCache
+    }
+
+    fun savePassphrase(value: String): Boolean {
+        val enc = runCatching { encrypt(value) }.getOrNull() ?: return false
+        val ok = prefs.edit().putString("passphrase_enc", enc).commit()
+        if (ok) passphraseCache = value
+        return ok
     }
 
     val isLoggedIn: Boolean get() = !serverUrl.isNullOrBlank() && accessToken() != null
@@ -88,10 +107,17 @@ class LocalStore(context: Context) {
     }
 
     fun clear() {
-        // 保留服务器地址：退出后登录页还能直接带出来，换账号也少打一遍。
+        // 保留服务器地址和锚域名：退出后登录页还能直接带出来，换账号也少打一遍。
+        // 口令也保留——用户明确要「记住 key，不用每次重输」。
         val base = prefs.getString("server_url", null)
+        val anchor = prefs.getString("anchor_url", null)
+        val passEnc = prefs.getString("passphrase_enc", null)
         prefs.edit().clear().apply()
-        if (base != null) prefs.edit().putString("server_url", base).apply()
+        prefs.edit().apply {
+            if (base != null) putString("server_url", base)
+            if (anchor != null) putString("anchor_url", anchor)
+            if (passEnc != null) putString("passphrase_enc", passEnc)
+        }.apply()
         accessCache = null
         refreshCache = null
         loaded = true
@@ -100,6 +126,7 @@ class LocalStore(context: Context) {
     private fun loadTokens() {
         accessCache = prefs.getString("access_enc", null)?.let { decrypt(it) }
         refreshCache = prefs.getString("refresh_enc", null)?.let { decrypt(it) }
+        passphraseCache = prefs.getString("passphrase_enc", null)?.let { decrypt(it) }
         loaded = true
     }
 

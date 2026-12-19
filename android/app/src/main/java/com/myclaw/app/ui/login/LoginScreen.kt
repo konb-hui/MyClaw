@@ -55,7 +55,7 @@ import com.myclaw.app.AppViewModel
 fun LoginScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
     val ui by vm.loginUi.collectAsStateWithLifecycle()
     var server by rememberSaveable { mutableStateOf(vm.defaultServer) }
-    var passphrase by rememberSaveable { mutableStateOf("") }
+    var passphrase by rememberSaveable { mutableStateOf(vm.savedPassphrase) }
     var deviceName by rememberSaveable { mutableStateOf(vm.deviceHint) }
     var showPass by remember { mutableStateOf(false) }
 

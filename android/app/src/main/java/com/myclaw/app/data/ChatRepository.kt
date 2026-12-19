@@ -1,7 +1,9 @@
 package com.myclaw.app.data
 
+import android.content.ContentResolver
 import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import com.myclaw.app.AppContainer
 import com.myclaw.app.MyClawApp
 import com.myclaw.app.Notify
@@ -38,9 +40,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
+import okio.source
 import retrofit2.HttpException
 import java.io.File
 import java.net.URLEncoder
@@ -49,19 +54,39 @@ import java.util.concurrent.ConcurrentHashMap
 
 class RepoException(message: String) : Exception(message)
 
-/** 地址规范化：允许只填域名/IP；局域网走 http，公网默认 https；去掉多余路径。 */
+/** 单文件上传上限；Cloudflare 隧道对单请求的硬上限是 100MB。 */
+private const val MAX_UPLOAD_BYTES = 100L * 1024 * 1024
+
+/** 固定锚域名：开机用它问当前直连地址，本身走隧道但只传几个字节，慢一点无所谓。 */
+private const val DEFAULT_ANCHOR = "https://live.konb.dpdns.org/"
+
+/** 地址规范化：允许只填域名/IP；局域网与 IPv6 走 http，公网默认 https；去掉多余路径。 */
 fun normalizeBaseUrl(raw: String): String {
     var s = raw.trim()
     if (s.isEmpty()) throw RepoException("服务器地址不能空")
     if (!s.startsWith("http://") && !s.startsWith("https://")) {
-        val host = s.substringBefore('/')
-        val isLocal = host == "localhost" ||
-            Regex("^\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?$").matches(host)
-        s = (if (isLocal) "http://" else "https://") + s
+        val slash = s.indexOf('/')
+        val hostPart = if (slash >= 0) s.substring(0, slash) else s
+        val tail = if (slash >= 0) s.substring(slash) else ""
+        var fixedHost = hostPart
+        // 裸 IPv6（没带方括号）：8 组地址，末尾若有第 9 段就当端口
+        if (!hostPart.startsWith("[") && hostPart.count { it == ':' } >= 2 && !hostPart.contains("::")) {
+            val parts = hostPart.split(':')
+            if (parts.size == 9) {
+                fixedHost = "[" + parts.take(8).joinToString(":") + "]:" + parts[8]
+            } else if (parts.size == 8) {
+                fixedHost = "[$hostPart]"
+            }
+        }
+        val isLocal = fixedHost == "localhost" ||
+            Regex("^\\d{1,3}(\\.\\d{1,3}){3}(:\\d+)?$").matches(fixedHost) ||
+            Regex("^\\[[0-9a-fA-F:]+\\](:\\d+)?$").matches(fixedHost)
+        s = (if (isLocal) "http://" else "https://") + fixedHost + tail
     }
     val url = runCatching { s.toHttpUrl() }.getOrNull()
         ?: throw RepoException("地址格式不对：$raw")
-    return "${url.scheme}://${url.host}:${url.port}/"
+    val hostPart = if (url.host.contains(':') && !url.host.startsWith("[")) "[${url.host}]" else url.host
+    return "${url.scheme}://$hostPart:${url.port}/"
 }
 
 class ChatRepository(private val c: AppContainer) {
@@ -149,8 +174,11 @@ class ChatRepository(private val c: AppContainer) {
             scope.launch { forceLogout("登录已失效，请重新登录") }
         }
         if (_loggedIn.value) {
-            startRealtime()
+            // 先问一次锚域名，把地址跟到最新直连（IPv6 换了也能自动跟上），再连。
+            // 这一步失败不影响：refreshAddressFromAnchor 内部会保留已存地址。
             scope.launch {
+                runCatching { refreshAddressFromAnchor() }
+                startRealtime()
                 runCatching { syncAll() }.onFailure { /* 离线启动不打扰 */ }
             }
         }
@@ -206,6 +234,12 @@ class ChatRepository(private val c: AppContainer) {
             // 加密/落盘失败：这次登录不算成功，别让 UI 以为已经登录。
             throw RepoException("无法安全保存凭证（系统密钥不可用），请重试或检查设备安全设置")
         }
+        // 记住口令（加密存 Keystore），下次登录页自动带出，不用重输。
+        runCatching { c.local.savePassphrase(passphrase) }
+        // 填的是域名就当锚记住；纯 IP（IPv6 含 a-f 字母，IPv4 是数字点）会变，不当锚。
+        val host = runCatching { base.toHttpUrl().host }.getOrDefault("")
+        val isIp = host.contains(":") || host.matches(Regex("\\d+(\\.\\d+){3}"))
+        if (host.isNotBlank() && !isIp) runCatching { c.local.anchorUrl = base }
         c.settings.setLastSyncedSeq(0)
         _loggedIn.value = true
         _session.value = SessionState(ws = WsState.CONNECTING)
@@ -622,6 +656,29 @@ class ChatRepository(private val c: AppContainer) {
         }
     }
 
+    /**
+     * 开机/重连时问一次固定锚域名，拿当前直连地址（公网 IPv6 / 局域网 IPv4），
+     * 逐个测活后切到第一个能用的。这样 IPv6 重拨号换了地址也能自动跟上，
+     * 不用手动改。失败就保留已存地址，绝不因问路失败把人踢下线。
+     */
+    suspend fun refreshAddressFromAnchor(): String? {
+        val anchor = c.local.anchorUrl?.takeIf { it.isNotBlank() } ?: DEFAULT_ANCHOR
+        val ep = runCatching { c.tempApi(normalizeBaseUrl(anchor)).endpoint() }.getOrNull()
+            ?: return null
+        if (!ep.ok || ep.service != "myclaw") return null
+        // 公网 IPv6 优先（外网/同网都能用），局域网 IPv4 兜底。
+        val candidates = (ep.direct + ep.lan).map { it.trim() }.filter { it.isNotBlank() }
+        for (candidate in candidates) {
+            val base = runCatching { normalizeBaseUrl(candidate) }.getOrNull() ?: continue
+            val healthy = runCatching { c.tempApi(base).health() }.getOrNull()
+            if (healthy?.ok == true && healthy.service == "myclaw") {
+                if (base != c.baseUrl()) c.setServer(base)
+                return base
+            }
+        }
+        return null
+    }
+
     fun startRealtime() {
         realtimeJob?.cancel()
         realtimeJob = scope.launch {
@@ -640,6 +697,9 @@ class ChatRepository(private val c: AppContainer) {
                 }
                 if (!_loggedIn.value) break
                 _session.value = _session.value.copy(ws = WsState.OFFLINE, cancelling = false)
+                // 连不上多半是直连地址变了（IPv6 重拨号）：退避到 4 秒后问一次锚域名，
+                // 拿到新地址就换过去，下一轮用新地址连。问路失败则沿用旧地址继续退避。
+                if (backoff >= 4_000L) runCatching { refreshAddressFromAnchor() }
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(30_000L)
             }
@@ -703,6 +763,25 @@ class ChatRepository(private val c: AppContainer) {
                     if (upTo != null) msgDao.markReadUpTo(convId, upTo, at)
                     convDao.markRead(convId)
                 }
+            }
+            "message.recall" -> {
+                // 服务端撤回了消息：把屏幕上/本地库里已显示的那批移除。
+                // 主键用 message_ids；seq 范围兜底，防止个别消息本地没存 serverId。
+                val ids = frame["message_ids"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?: emptyList()
+                val convIds = frame["conversation_ids"]?.jsonArray
+                    ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    ?.filter { it.isNotBlank() }
+                    ?: emptyList()
+                val fromSeq = frame["min_seq"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                val toSeq = frame["max_seq"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                if (ids.isNotEmpty()) msgDao.deleteByServerIds(ids)
+                if (convIds.isNotEmpty() && fromSeq != null && toSeq != null && toSeq >= fromSeq) {
+                    msgDao.deleteBySeqRange(convIds, fromSeq, toSeq)
+                }
+                // 撤回落在当前正在流的草稿里时，草稿引用到的消息可能已被删；不要因此卡住。
             }
             "task" -> {
                 val dto = frame["task"]?.let { runCatching { json.decodeFromJsonElement(TaskDto.serializer(), it) }.getOrNull() }
@@ -875,15 +954,20 @@ class ChatRepository(private val c: AppContainer) {
     fun mediaUrl(id: String, thumbWidth: Int? = null): String = c.fileUrl(id, thumbWidth)
 
     suspend fun upload(uri: Uri, name: String, mime: String): UploadResponse = withContext(Dispatchers.IO) {
-        val bytes = c.appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            ?: throw RepoException("读不到这个文件")
-        if (bytes.size > 40 * 1024 * 1024) throw RepoException("文件太大（上限 40MB）")
+        val resolver = c.appContext.contentResolver
+        val size = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cur ->
+            val idx = cur.getColumnIndex(OpenableColumns.SIZE)
+            if (idx >= 0 && cur.moveToFirst() && !cur.isNull(idx)) cur.getLong(idx) else -1L
+        } ?: -1L
+        if (size > MAX_UPLOAD_BYTES) {
+            throw RepoException("文件太大（上限 ${MAX_UPLOAD_BYTES / 1024 / 1024}MB）")
+        }
         val req = Request.Builder()
             .url(c.baseUrl().trimEnd('/') + "/api/files/upload")
             .header("Authorization", "Bearer ${c.local.accessToken().orEmpty()}")
             .header("X-File-Name", URLEncoder.encode(name, "UTF-8"))
             .header("Content-Type", mime)
-            .post(bytes.toRequestBody(mime.toMediaTypeOrNull()))
+            .post(UriRequestBody(resolver, uri, mime.toMediaTypeOrNull(), size))
             .build()
         c.http.newCall(req).execute().use { res ->
             val text = res.body?.string().orEmpty()
@@ -1023,4 +1107,19 @@ class ChatRepository(private val c: AppContainer) {
         finishedAt = finishedAt,
         durationMs = durationMs ?: 0,
     )
+}
+
+/** 直接把 ContentResolver 的流写进请求体，避免把上百 MB 的文件整个读进内存。 */
+private class UriRequestBody(
+    private val resolver: ContentResolver,
+    private val uri: Uri,
+    private val type: MediaType?,
+    private val length: Long,
+) : RequestBody() {
+    override fun contentType(): MediaType? = type
+    override fun contentLength(): Long = length
+    override fun writeTo(sink: BufferedSink) {
+        val input = resolver.openInputStream(uri) ?: throw java.io.IOException("读不到这个文件")
+        input.use { sink.writeAll(it.source()) }
+    }
 }

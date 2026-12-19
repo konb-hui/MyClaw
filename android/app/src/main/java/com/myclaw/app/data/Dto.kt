@@ -68,6 +68,16 @@ data class HealthResponse(
     @SerialName("latest_seq") val latestSeq: Long = 0,
 )
 
+/** 后端报上来的当前直连地址（公网 IPv6 + 局域网 IPv4）。 */
+@Serializable
+data class EndpointResponse(
+    val ok: Boolean = false,
+    val service: String = "",
+    val port: Int = 0,
+    val direct: List<String> = emptyList(),
+    val lan: List<String> = emptyList(),
+)
+
 @Serializable
 data class AgentStatusResponse(
     val busy: Boolean = false,

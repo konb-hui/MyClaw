@@ -188,6 +188,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val loginUi: StateFlow<LoginUi> = _loginUi.asStateFlow()
 
     val defaultServer: String get() = container.local.serverUrl ?: ""
+    /** 记住的口令，登录页自动带出；没存过就是空。 */
+    val savedPassphrase: String get() = container.local.passphrase() ?: ""
     val deviceHint: String get() = android.os.Build.MODEL ?: "安卓设备"
 
     fun login(server: String, passphrase: String, deviceName: String) {

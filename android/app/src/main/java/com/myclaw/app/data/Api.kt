@@ -16,6 +16,10 @@ interface Api {
     @GET("api/health")
     suspend fun health(): HealthResponse
 
+    /** 问固定域名要当前直连地址；不需要凭证。 */
+    @GET("api/endpoint")
+    suspend fun endpoint(): EndpointResponse
+
     @POST("api/auth/login")
     suspend fun login(@Body body: LoginRequest): TokenResponse
 
