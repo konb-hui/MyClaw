@@ -2,6 +2,8 @@
  * MyClaw REST 接口（/api/*）。
  * 约定：成功 2xx + JSON；失败 {error, code?}。所有写接口都做输入校验。
  */
+import os from "node:os";
+import fs from "node:fs";
 import * as store from "./store.mjs";
 import { PROTOCOL } from "./service.mjs";
 
@@ -139,6 +141,40 @@ export function createHttpRoutes(svc, ctx) {
         }
     }
 
+    /* ───────────── 生图任务代理 ───────────── */
+
+    // 生图服务配置路径：部署时用环境变量 IMAGE_API_CONFIG 指向本机 config.json，不把本机路径写进仓库。
+    const IMAGE_CFG = process.env.IMAGE_API_CONFIG || "image_api/config.json";
+    function imageApiCfg() {
+        try {
+            const c = JSON.parse(fs.readFileSync(IMAGE_CFG, "utf8"));
+            return { base: `http://127.0.0.1:${c.port || 8190}`, key: c.apiKey || "" };
+        } catch { return null; }
+    }
+    async function proxyImageApi(res, pathname, { method = "GET", body = null } = {}) {
+        const cfg = imageApiCfg();
+        if (!cfg) return fail(res, 503, "生图服务未配置", { code: "image_off" });
+        try {
+            const headers = { "x-api-key": cfg.key };
+            const init = { method, headers };
+            if (body !== null) {
+                headers["content-type"] = "application/json";
+                init.body = JSON.stringify(body);
+            }
+            const up = await fetch(cfg.base + pathname, init);
+            const buf = Buffer.from(await up.arrayBuffer());
+            res.writeHead(up.status, {
+                "Content-Type": up.headers.get("content-type") || "application/json; charset=utf-8",
+                "Cache-Control": "no-store",
+                "Content-Length": buf.length,
+            });
+            res.end(buf);
+        } catch (err) {
+            log(`[myclaw] 生图代理失败 ${pathname}: ${err.message}`);
+            fail(res, 502, "生图服务连不上", { code: "image_unreachable" });
+        }
+    }
+
     /* ───────────── 路由 ───────────── */
 
     return async function handleHttp(req, res, url) {
@@ -152,6 +188,29 @@ export function createHttpRoutes(svc, ctx) {
                 return send(res, 200, {
                     ok: true, service: "myclaw", protocol: PROTOCOL,
                     server_time: Date.now(), latest_seq: store.latestSeq(db),
+                }), true;
+            }
+
+            /* 报当前直连地址：App 用固定域名当「问路的」，开机先问这里拿最新的
+               公网 IPv6 / 局域网 IPv4，再自己切过去直连。不需要凭证（还没登录）。 */
+            if (m === "GET" && p === "/api/endpoint") {
+                const port = Number(process.env.ACP_WS_PORT ?? 7317);
+                const direct = [];   // 公网 IPv6 直连（外网/同网都用得上）
+                const lan = [];      // 局域网 IPv4（同 WiFi 用）
+                for (const addrs of Object.values(os.networkInterfaces())) {
+                    for (const a of addrs || []) {
+                        if (a.family === "IPv6" && !a.internal && !/^fe80/i.test(a.address)) {
+                            direct.push(`http://[${a.address}]:${port}`);
+                        } else if (a.family === "IPv4" && !a.internal) {
+                            lan.push(`http://${a.address}:${port}`);
+                        }
+                    }
+                }
+                // 去重，且把 IPv6 里更稳定的全局单播排前面（临时地址也保留兜底）
+                const uniq = (arr) => [...new Set(arr)];
+                return send(res, 200, {
+                    ok: true, service: "myclaw", protocol: PROTOCOL, port,
+                    direct: uniq(direct), lan: uniq(lan),
                 }), true;
             }
 
@@ -195,6 +254,21 @@ export function createHttpRoutes(svc, ctx) {
                         metadata: body.metadata && typeof body.metadata === "object" ? body.metadata : null,
                     });
                     return send(res, 201, { ok: true, message }), true;
+                } catch (e) { return fail(res, 400, e.message), true; }
+            }
+
+            if (m === "POST" && p === "/api/agent/recall") {
+                const okToken = ctx.sharedToken && req.headers["x-agent-token"] === ctx.sharedToken;
+                if (!okToken && !isLoopback(req.socket.remoteAddress || "")) return fail(res, 403, "只允许本机调用"), true;
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                try {
+                    const r = svc.agentRecall({
+                        ids: body.ids, taskId: str(body.task_id, 80) || null,
+                        streamId: str(body.stream_id, 80) || null,
+                        seqRange: body.seq_range && typeof body.seq_range === "object" ? body.seq_range : null,
+                        reason: str(body.reason, 120),
+                    });
+                    return send(res, 200, { ok: true, removed: r.removed.length, recall: r.recall }), true;
                 } catch (e) { return fail(res, 400, e.message), true; }
             }
 
@@ -317,6 +391,50 @@ export function createHttpRoutes(svc, ctx) {
                 return send(res, 200, {
                     messages, latest_seq: store.latestSeq(db), has_more: messages.length === limit,
                 }), true;
+            }
+
+            /* 生图任务：代理到本地 8190 生图服务（提交/列表/详情/停止），复用 App 登录凭证 */
+            /* 手动生图：App 自己填提示词/模型/参数提交，后端补 8190 key */
+            if (m === "POST" && p === "/api/image/jobs") {
+                let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                if (!body || typeof body.prompt !== "string" || !body.prompt.trim()) return fail(res, 400, "缺少提示词"), true;
+                const clean = {
+                    prompt: str(body.prompt, 4000),
+                    negative: typeof body.negative === "string" ? str(body.negative, 4000) : "",
+                    model: str(body.model, 80) || "anima",
+                    source: "myclaw",
+                };
+                for (const k of ["size", "sampler", "scheduler", "lora"]) {
+                    if (typeof body[k] === "string" && body[k]) clean[k] = str(body[k], 120);
+                }
+                for (const k of ["steps", "cfg", "seed", "n", "batch"]) {
+                    if (body[k] !== undefined && body[k] !== null) clean[k] = Number(body[k]);
+                }
+                return proxyImageApi(res, "/v1/images/jobs", { method: "POST", body: clean }), true;
+            }
+            /* 可选模型列表：给手动生图页选模型 */
+            if (m === "GET" && p === "/api/image/models") {
+                return proxyImageApi(res, "/v1/models"), true;
+            }
+            if (m === "GET" && p === "/api/image/jobs") {
+                return proxyImageApi(res, "/v1/images/jobs"), true;
+            }
+            mm = /^\/api\/image\/jobs\/([^/]+)\/cancel$/.exec(p);
+            if (mm && m === "POST") {
+                return proxyImageApi(res, `/v1/images/jobs/${encodeURIComponent(decodeURIComponent(mm[1]))}/cancel`, { method: "POST" }), true;
+            }
+            mm = /^\/api\/image\/jobs\/([^/]+)\/regenerate$/.exec(p);
+            if (mm && m === "POST") {
+                return proxyImageApi(res, `/v1/images/jobs/${encodeURIComponent(decodeURIComponent(mm[1]))}/regenerate`, { method: "POST" }), true;
+            }
+            mm = /^\/api\/image\/jobs\/([^/]+)$/.exec(p);
+            if (mm && m === "GET") {
+                return proxyImageApi(res, `/v1/images/jobs/${encodeURIComponent(decodeURIComponent(mm[1]))}`), true;
+            }
+            // 生成的图片：代理到 8190 的 /image/{name}，后端补 key，App 带自己的登录 token 即可加载。
+            mm = /^\/api\/image\/([^/]+)$/.exec(p);
+            if (mm && m === "GET") {
+                return proxyImageApi(res, `/image/${encodeURIComponent(decodeURIComponent(mm[1]))}`), true;
             }
 
             /* 任务 */
