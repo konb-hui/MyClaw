@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.22-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.30-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -430,6 +430,13 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.30 | 生图任务分「我的生图 / 其他来源」两栏可切换；MyClaw 建的图可「重新生成」（同 id 覆盖、换新种子）。后端加生图代理路由（列表/详情/停止/重新生成/提交/模型），配置路径走 `IMAGE_API_CONFIG` 环境变量，不写死本机路径 |
+| 0.1.29 | 新建生图弹窗：模型按画质排序、改为下拉选择、记住上次所选模型 |
+| 0.1.28 | 手动新建生图入口（自定义提示词/负面词/模型/尺寸等），进度、看图、下载齐；生图任务记录改为永久保存 |
+| 0.1.27 | 生图页卡片与详情显示成图，可查看/下载 |
+| 0.1.26 | 新增「生图」页签：任务提示词、阶段、实时进度、模型、尺寸；进行中可一键停止 |
+| 0.1.25 | 锚域名自动发现直连地址；记住口令；消息撤回；大文件流式上传 |
+| 0.1.23 | 大图预览改用 1200px 高清并先铺缩略图；补齐 CodeBuddy 18 个模型；兼容客户端 `api_key` 字段 |
 | 0.1.22 | 流式收尾可靠性：延迟清理带轮次 generation，旧轮次定时器不再误清下一轮草稿；整页消息 reconcile 改为 Room `@Transaction` 原子替换 pending；补 Room In-Memory 集成测试；同步不再吞掉 `CancellationException`；修复 OpenAI 协议 API Key 保存（兼容客户端 `api_key` 字段） |
 | 0.1.21 | 聊天状态一致性：流式草稿统一判定（同一会话 + 同一 `stream_id` + 旧回合延迟消息保护），多会话同步不再误清草稿；补同步/落库集成测试、前后端共用分段样例；刷新按会话取真正最新 N 条；新增 GitHub Actions |
 | 0.1.20 | 修复「完成时出现重复消息」：残留的流式草稿只在干活时显示、按 `stream_id` 整段重置，她中途发图/文件不再把草稿截断 |
