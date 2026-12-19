@@ -155,6 +155,11 @@ class ChatRepository(private val c: AppContainer) {
     val tasks: Flow<List<TaskEntity>> = taskDao.observeAll()
     val agentMessages: Flow<List<MessageEntity>> = msgDao.observeAgentMessages()
 
+    private val _imageJobs = MutableStateFlow<List<ImageJobDto>>(emptyList())
+    val imageJobs: StateFlow<List<ImageJobDto>> = _imageJobs.asStateFlow()
+    private val _imageRunning = MutableStateFlow(0)
+    val imageRunning: StateFlow<Int> = _imageRunning.asStateFlow()
+
     private var realtimeJob: Job? = null
 
     /** 已在后台提醒过的服务端消息 id：WS 实时帧和补同步可能碰到同一条，别响两次。 */
@@ -338,6 +343,93 @@ class ChatRepository(private val c: AppContainer) {
         } catch (e: HttpException) {
             throw RepoException(httpErrorText(e))
         }
+    }
+
+    /** 刷新生图任务（列表，不含 base64 大图）。 */
+    suspend fun refreshImageJobs() {
+        val res = c.api().imageJobs()
+        _imageJobs.value = res.jobs
+        _imageRunning.value = res.running
+    }
+
+    suspend fun cancelImageJob(id: String) {
+        try {
+            c.api().cancelImageJob(id)
+            toast("已停止这次生图")
+            refreshImageJobs()
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    /** 重新生成一张（换种子，覆盖原记录），提交后刷新列表。 */
+    suspend fun regenerateImageJob(id: String) {
+        try {
+            c.api().regenerateImageJob(id)
+            toast("已重新生成，稍后刷新看新图")
+            refreshImageJobs()
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    /** 手动提交一张生图任务，提交后刷新列表。 */
+    suspend fun createImageJob(req: ImageJobCreateRequest): ImageJobCreateResponse {
+        try {
+            val res = c.api().createImageJob(req)
+            toast("已提交生图")
+            refreshImageJobs()
+            return res
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
+    /** 可选模型 ID 列表（给手动生图页选模型）。效果好的排前面，未列入的排后面。 */
+    suspend fun imageModels(): List<String> {
+        return try {
+            val all = c.api().imageModels().data.map { it.id }.filter { it.isNotBlank() }
+            // 越靠前越好：新一代通用模型在前，老 SD1.5 垫底；未在表里的按原顺序排在这两组之间。
+            val priority = listOf(
+                "qwen-image-2.1", "krea2-turbo", "moss-image", "anima",
+                "Illustrious-XL-v1.0", "animagine-xl-4.0", "Counterfeit-V3.0_fp16",
+                "Juggernaut-XL_v9", "RealVisXL_V5.0_fp16", "v1-5-pruned-emaonly",
+            )
+            val rank = { id: String -> priority.indexOf(id).let { if (it < 0) priority.size else it } }
+            all.sortedBy(rank)
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** 记住新建生图上次选的模型。 */
+    suspend fun setLastImageModel(model: String) = c.settings.setLastImageModel(model)
+
+    /** 下载生图结果到缓存目录，返回本地文件，供查看详情/分享。 */
+    suspend fun downloadImage(path: String, nameHint: String = ""): File = withContext(Dispatchers.IO) {
+        val name = path.substringAfterLast('/')
+        val safe = nameHint.ifBlank { name }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val dir = File(c.appContext.cacheDir, "image_out").apply { mkdirs() }
+        val file = File(dir, safe.ifBlank { "image.png" })
+        if (file.exists() && file.length() > 0) return@withContext file
+        val body = c.api().downloadImage(name)
+        body.use { resp ->
+            val part = File(dir, "$safe.part")
+            java.io.FileOutputStream(part).use { out ->
+                resp.byteStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+            }
+            if (file.exists()) file.delete()
+            if (!part.renameTo(file)) { part.copyTo(file, overwrite = true); part.delete() }
+        }
+        file
     }
 
     suspend fun resumeTask(taskId: String) {
@@ -952,6 +1044,12 @@ class ChatRepository(private val c: AppContainer) {
     fun tokenForMedia(): String? = c.local.accessToken()
 
     fun mediaUrl(id: String, thumbWidth: Int? = null): String = c.fileUrl(id, thumbWidth)
+
+    /** 生图结果图片：8190 返回 /image/{name}，经后端代理成 /api/image/{name}，带 App 登录 token 加载。 */
+    fun imageJobImageUrl(path: String): String {
+        val name = path.substringAfterLast('/')
+        return c.baseUrl().trimEnd('/') + "/api/image/" + name
+    }
 
     suspend fun upload(uri: Uri, name: String, mime: String): UploadResponse = withContext(Dispatchers.IO) {
         val resolver = c.appContext.contentResolver

@@ -14,6 +14,8 @@ import com.myclaw.app.data.BrainState
 import com.myclaw.app.data.CliProfile
 import com.myclaw.app.data.CliSaveRequest
 import com.myclaw.app.data.FileRefDto
+import com.myclaw.app.data.ImageJobCreateRequest
+import com.myclaw.app.data.ImageJobCreateResponse
 import com.myclaw.app.data.ProviderSaveRequest
 import com.myclaw.app.data.RepoException
 import com.myclaw.app.data.SessionState
@@ -396,6 +398,98 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 _tasksRefreshing.value = false
             }
+        }
+    }
+
+    /* ───────────── 生图任务 ───────────── */
+
+    val imageJobs: StateFlow<List<com.myclaw.app.data.ImageJobDto>> = repo.imageJobs
+    val imageRunning: StateFlow<Int> = repo.imageRunning
+
+    private val _imageRefreshing = MutableStateFlow(false)
+    val imageRefreshing: StateFlow<Boolean> = _imageRefreshing.asStateFlow()
+
+    fun refreshImageJobs() {
+        if (_imageRefreshing.value) return
+        _imageRefreshing.value = true
+        viewModelScope.launch {
+            try {
+                runCatching { repo.refreshImageJobs() }
+                    .onFailure { repo.toast(it.message ?: "生图任务拉取失败") }
+            } finally {
+                _imageRefreshing.value = false
+            }
+        }
+    }
+
+    fun cancelImageJob(id: String) {
+        viewModelScope.launch {
+            runCatching { repo.cancelImageJob(id) }
+                .onFailure { repo.toast(it.message ?: "停止失败") }
+        }
+    }
+
+    private val _imageModels = MutableStateFlow<List<String>>(emptyList())
+    val imageModels: StateFlow<List<String>> = _imageModels.asStateFlow()
+
+    /** 新建生图上次选的模型，默认选中用。 */
+    val lastImageModel: StateFlow<String> = repo.settings
+        .map { it.lastImageModel }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
+    private val _imageSubmitting = MutableStateFlow(false)
+    val imageSubmitting: StateFlow<Boolean> = _imageSubmitting.asStateFlow()
+
+    private val _imageRegenerating = MutableStateFlow<String?>(null)
+    val imageRegenerating: StateFlow<String?> = _imageRegenerating.asStateFlow()
+
+    fun loadImageModels() {
+        viewModelScope.launch {
+            val models = repo.imageModels()
+            _imageModels.value = models
+        }
+    }
+
+    /** 记住新建生图选的模型。 */
+    fun saveLastImageModel(model: String) {
+        viewModelScope.launch { repo.setLastImageModel(model) }
+    }
+
+    /** 提交手动生图，返回任务号；失败返回 null。 */
+    suspend fun createImageJob(req: ImageJobCreateRequest): ImageJobCreateResponse? {
+        if (_imageSubmitting.value) return null
+        _imageSubmitting.value = true
+        return try {
+            val res = repo.createImageJob(req)
+            res
+        } catch (e: Exception) {
+            repo.toast(e.message ?: "提交失败")
+            null
+        } finally {
+            _imageSubmitting.value = false
+        }
+    }
+
+    /** 重新生成一条生图（换种子覆盖原记录）。 */
+    suspend fun regenerateImageJob(id: String) {
+        if (_imageRegenerating.value != null) return
+        _imageRegenerating.value = id
+        try {
+            repo.regenerateImageJob(id)
+        } catch (e: Exception) {
+            repo.toast(e.message ?: "重新生成失败")
+        } finally {
+            _imageRegenerating.value = null
+        }
+    }
+
+    /** 下载生图结果到本地缓存文件，供查看/分享。 */
+    suspend fun downloadImage(path: String, nameHint: String = ""): File? {
+        return try {
+            repo.downloadImage(path, nameHint)
+        } catch (e: Exception) {
+            repo.toast(e.message ?: "下载失败")
+            null
         }
     }
 

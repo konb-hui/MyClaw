@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
@@ -49,6 +50,7 @@ import com.myclaw.app.AppViewModel
 import com.myclaw.app.MyClawApp
 import com.myclaw.app.RealtimeService
 import com.myclaw.app.ui.chat.ChatScreen
+import com.myclaw.app.ui.imagejobs.ImageJobsScreen
 import com.myclaw.app.ui.login.LoginScreen
 import com.myclaw.app.ui.messages.MessagesScreen
 import com.myclaw.app.ui.settings.SettingsScreen
@@ -156,6 +158,7 @@ private data class Tab(val route: String, val label: String)
 private val tabs = listOf(
     Tab("chat", "聊天"),
     Tab("tasks", "任务"),
+    Tab("imagejobs", "生图"),
     Tab("messages", "消息"),
     Tab("settings", "设置"),
 )
@@ -210,6 +213,7 @@ private fun MainTabs(vm: AppViewModel) {
                             val icon = when (tab.route) {
                                 "chat" -> Icons.Filled.Chat
                                 "tasks" -> Icons.AutoMirrored.Filled.List
+                                "imagejobs" -> Icons.Filled.Image
                                 "messages" -> Icons.Filled.Notifications
                                 else -> Icons.Filled.Settings
                             }
@@ -234,6 +238,7 @@ private fun MainTabs(vm: AppViewModel) {
         ) {
             composable("chat") { ChatScreen(vm) }
             composable("tasks") { TasksScreen(vm) }
+            composable("imagejobs") { ImageJobsScreen(vm) }
             composable("messages") {
                 MessagesScreen(vm) { convId ->
                     vm.selectConversation(convId)

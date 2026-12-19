@@ -78,6 +78,31 @@ interface Api {
     @POST("api/tasks/{id}/resume")
     suspend fun resumeTask(@Path("id") id: String): SimpleOk
 
+    /* 生图任务 */
+    @GET("api/image/jobs")
+    suspend fun imageJobs(): ImageJobListResponse
+
+    @POST("api/image/jobs")
+    suspend fun createImageJob(@Body body: ImageJobCreateRequest): ImageJobCreateResponse
+
+    @GET("api/image/models")
+    suspend fun imageModels(): ImageModelsResponse
+
+    @GET("api/image/jobs/{id}")
+    suspend fun imageJob(@Path("id") id: String): ImageJobDto
+
+    @POST("api/image/jobs/{id}/cancel")
+    suspend fun cancelImageJob(@Path("id") id: String): SimpleOk
+
+    /** 重新生成：沿用这条任务的提示词换种子出一张，覆盖原记录。 */
+    @POST("api/image/jobs/{id}/regenerate")
+    suspend fun regenerateImageJob(@Path("id") id: String): ImageJobCreateResponse
+
+    /** 生图结果图：经后端代理 /api/image/{name}，后端补 8190 key。 */
+    @Streaming
+    @GET("api/image/{name}")
+    suspend fun downloadImage(@Path("name") name: String): ResponseBody
+
     @GET("api/agent/status")
     suspend fun agentStatus(): AgentStatusResponse
 

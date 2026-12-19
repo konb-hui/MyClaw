@@ -30,6 +30,8 @@ data class AppSettings(
     val lastSyncedSeq: Long = 0,
     /** 同步策略版本；低于 SyncPolicy.CURRENT 时一次性从 seq=0 补齐历史。 */
     val syncPolicyVersion: Int = 0,
+    /** 新建生图时上次选的模型 id，下次新建默认选中它。 */
+    val lastImageModel: String = "",
 )
 
 class SettingsStore(private val context: Context) {
@@ -48,6 +50,7 @@ class SettingsStore(private val context: Context) {
                 lastNotifyAt = p[LAST_NOTIFY_AT] ?: 0L,
                 lastSyncedSeq = p[LAST_SYNCED_SEQ] ?: 0L,
                 syncPolicyVersion = p[SYNC_POLICY_VERSION] ?: 0,
+                lastImageModel = p[LAST_IMAGE_MODEL] ?: "",
             )
         }
 
@@ -68,6 +71,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setLastSyncedSeq(seq: Long) {
         context.dataStore.edit { it[LAST_SYNCED_SEQ] = seq }
+    }
+
+    suspend fun setLastImageModel(model: String) {
+        context.dataStore.edit { it[LAST_IMAGE_MODEL] = model.take(80) }
     }
 
     /** 0.1.15 及以前游标可能被本地最大序号污染：一次性清回 0，并按新策略重扫历史。 */
@@ -93,5 +100,6 @@ class SettingsStore(private val context: Context) {
         val LAST_NOTIFY_AT = longPreferencesKey("last_notify_at")
         val LAST_SYNCED_SEQ = longPreferencesKey("last_synced_seq")
         val SYNC_POLICY_VERSION = androidx.datastore.preferences.core.intPreferencesKey("sync_policy_version")
+        val LAST_IMAGE_MODEL = stringPreferencesKey("last_image_model")
     }
 }

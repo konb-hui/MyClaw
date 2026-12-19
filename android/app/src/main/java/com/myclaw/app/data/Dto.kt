@@ -266,6 +266,76 @@ data class TaskDetailResponse(
 @Serializable
 data class SimpleOk(val ok: Boolean = true)
 
+/* ───────────── 生图任务 ───────────── */
+
+@Serializable
+data class ImageProgressDto(val step: Int = 0, val total: Int = 0)
+
+@Serializable
+data class ImageParamsDto(
+    val size: String = "",
+    val steps: Int = 0,
+    val cfg: Double = 0.0,
+    val sampler: String = "",
+    val scheduler: String = "",
+    val seed: Long = 0,
+    val lora: String = "",
+)
+
+@Serializable
+data class ImageJobDto(
+    val id: String = "",
+    val status: String = "",
+    val model: String = "",
+    /** 来源：myclaw=App 手动创建；other=角色卡/其他地方调用。 */
+    val source: String = "",
+    @SerialName("created_at") val createdAt: Long = 0,
+    @SerialName("started_at") val startedAt: Long? = null,
+    @SerialName("finished_at") val finishedAt: Long? = null,
+    val stage: String = "",
+    val progress: ImageProgressDto = ImageProgressDto(),
+    val prompt: String = "",
+    val negative: String = "",
+    val params: ImageParamsDto? = null,
+    val error: String? = null,
+    val count: Int = 0,
+    val images: List<String> = emptyList(),
+)
+
+@Serializable
+data class ImageJobListResponse(
+    val jobs: List<ImageJobDto> = emptyList(),
+    val running: Int = 0,
+)
+
+/** 手动生图提交参数。缺省交给接口按模型默认处理。 */
+@Serializable
+data class ImageJobCreateRequest(
+    val prompt: String,
+    val negative: String = "",
+    val model: String = "anima",
+    val size: String = "",
+    val steps: Int? = null,
+    val cfg: Double? = null,
+    val seed: Long? = null,
+    val sampler: String = "",
+    val scheduler: String = "",
+)
+
+@Serializable
+data class ImageJobCreateResponse(
+    val id: String = "",
+    val status: String = "",
+)
+
+@Serializable
+data class ImageModelsResponse(
+    val data: List<ImageModelDto> = emptyList(),
+)
+
+@Serializable
+data class ImageModelDto(val id: String = "")
+
 /* ───────────── 大脑配置 ───────────── */
 
 @Serializable
