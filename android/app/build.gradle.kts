@@ -14,8 +14,8 @@ android {
         applicationId = "com.myclaw.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 31
-        versionName = "0.1.30"
+        versionCode = 33
+        versionName = "0.1.32"
         vectorDrawables { useSupportLibrary = true }
     }
 

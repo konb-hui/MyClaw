@@ -2,6 +2,7 @@ package com.myclaw.app.data
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
 /* ───────────── 认证 / 设备 ───────────── */
@@ -82,7 +83,9 @@ data class EndpointResponse(
 data class AgentStatusResponse(
     val busy: Boolean = false,
     @SerialName("started_at") val startedAt: Long? = null,
-    @SerialName("turn_id") val turnId: String? = null,
+    // 服务端 turn_id 现在可能是数字（nextId++）也可能是字符串，用 JsonElement 兼容，
+    // 否则反序列化抛异常会让 /api/agent/status 整个拿不到。
+    @SerialName("turn_id") val turnId: JsonElement? = null,
     @SerialName("task_id") val taskId: String? = null,
     val thought: String = "",
     val tools: List<JsonObject> = emptyList(),

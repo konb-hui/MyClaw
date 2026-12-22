@@ -539,53 +539,17 @@ class ChatRepository(private val c: AppContainer) {
     private suspend fun sendPrompt(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
         // 新一轮开始：清掉上一轮残留的草稿，避免旧残句挂在新回复前面。
         _session.value = StreamDraft.clear(_session.value).copy(lastError = null)
-        if (_session.value.ws == WsState.ONLINE) {
-            val ack = CompletableDeferred<SendAck>()
-            pendingAcks[clientMsgId] = ack
-            try {
-                val sent = c.ws.send(buildJsonObject {
-                    put("type", "prompt")
-                    put("conversation_id", conversationId)
-                    put("text", text)
-                    put("client_msg_id", clientMsgId)
-                    put("files", buildJsonArray {
-                        files.forEach { f ->
-                            add(buildJsonObject {
-                                put("id", f.id)
-                                put("name", f.name)
-                                put("mime", f.mime)
-                            })
-                        }
-                    })
-                })
-                if (sent) {
-                    // WS.send()==true 只代表写进本地 socket，不代表服务端收到。
-                    val res = withTimeoutOrNull(ACK_TIMEOUT_MS) { ack.await() }
-                    when (res) {
-                        is SendAck.Accepted -> {
-                            res.message?.let { applyServerMessage(it, realtime = false) }
-                            return
-                        }
-                        is SendAck.Failed -> {
-                            markFailed(clientMsgId)
-                            _session.value = _session.value.copy(lastError = res.message)
-                            return
-                        }
-                        null -> { /* ACK 超时：走 REST 用同一 client_msg_id 查/补发 */ }
-                    }
-                }
-            } finally {
-                pendingAcks.remove(clientMsgId)
-            }
-        }
+        // 手机这条网络的 WS 只连不发（frames 到不了服务端）且几秒就断，
+        // 之前走 WS 发要白等 10 秒 ACK 超时再退回 REST，轮询兜底等不起。统一直接走 REST。
         sendViaRest(conversationId, text, files, clientMsgId)
+        // 确认消息被服务端收下（这一轮真的开始了）之后，再开始轮询状态/思考。
+        pollWhileBusy()
     }
 
     private suspend fun sendViaRest(conversationId: String, text: String, files: List<FileRefDto>, clientMsgId: String) {
         try {
             val res = c.api().sendMessage(conversationId, SendRequest(text, files, clientMsgId))
             res.message?.let { applyServerMessage(it, realtime = false) }
-            pollWhileBusy()
         } catch (e: HttpException) {
             val body = e.response()?.errorBody()?.string().orEmpty()
             val err = runCatching { json.decodeFromString(ErrorBody.serializer(), body) }.getOrNull()
@@ -690,11 +654,19 @@ class ChatRepository(private val c: AppContainer) {
         }
     }
 
-    /** WS 断线时发消息的兜底：每 3 秒拉一次增量与她的状态，直到这一轮结束。 */
+    /**
+     * 状态轮询兜底：WS 帧常收不到，靠它把 busy/思考补回来。
+     * 关键：轮询是在消息被服务端收下后才启动的，但 busy 也可能晚一两秒才变 true；
+     * 之前第一次拿到 busy=false 就直接 return，结果整个回合都没人刷新状态。
+     */
+    private var pollJob: Job? = null
+
     private fun pollWhileBusy() {
-        scope.launch {
-            repeat(60) {
-                delay(3000)
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            var sawBusy = false
+            repeat(70) { i ->
+                if (i > 0) delay(2000)
                 val s = runCatching { c.api().agentStatus() }.getOrNull() ?: return@launch
                 _session.value = _session.value.copy(
                     busy = s.busy,
@@ -702,7 +674,10 @@ class ChatRepository(private val c: AppContainer) {
                     tools = s.tools.map { toolOf(it) },
                 )
                 runCatching { syncDelta() }
-                if (!s.busy) return@launch
+                if (s.busy) sawBusy = true
+                if (sawBusy && !s.busy) return@launch
+                // 一直没见到忙：最多等 16 秒就收手（消息可能被拒/已在别处结束）。
+                if (!sawBusy && i >= 7) return@launch
             }
         }
     }
@@ -824,9 +799,13 @@ class ChatRepository(private val c: AppContainer) {
                 frame["latest_seq"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()?.let { seq ->
                     _session.value = _session.value.copy(latestSeq = seq)
                 }
-                syncDelta()
-                // 重连/启动时把没等到 ACK 的消息按 client_msg_id 查清楚，别静默丢。
-                recoverPendingSends()
+                // 同步和补发放到后台跑：之前在这里直接 suspend，一同步/网络慢就把
+                // 之后紧跟着的 agent.status / agent.thought 帧全堵在队列里，连接一断就全丢。
+                scope.launch {
+                    runCatching { syncDelta() }
+                    // 重连/启动时把没等到 ACK 的消息按 client_msg_id 查清楚，别静默丢。
+                    runCatching { recoverPendingSends() }
+                }
             }
             "message" -> {
                 val dto = frame["message"]?.let { runCatching { json.decodeFromJsonElement(MessageDto.serializer(), it) }.getOrNull() }
