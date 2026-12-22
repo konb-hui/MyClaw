@@ -2,7 +2,9 @@ package com.myclaw.app.ui.imagejobs
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,7 +13,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -20,6 +25,7 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -51,9 +57,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -214,9 +224,38 @@ private fun jobImageRequest(vm: AppViewModel, path: String): ImageRequest {
     }
 }
 
+/** 一键复制整段提示词；想挑一部分就长按文本拖选。 */
+@Composable
+private fun CopyTextButton(text: String, toast: String, iconSize: Dp) {
+    val ctx = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .clickable {
+                clipboard.setText(AnnotatedString(text))
+                android.widget.Toast.makeText(ctx, toast, android.widget.Toast.LENGTH_SHORT).show()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Filled.ContentCopy,
+            contentDescription = toast,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ImageJobCard(vm: AppViewModel, job: ImageJobDto, onClick: () -> Unit, onStop: () -> Unit) {
+private fun ImageJobCard(
+    vm: AppViewModel,
+    job: ImageJobDto,
+    onClick: () -> Unit,
+    onStop: () -> Unit,
+) {
     val active = job.status == "queued" || job.status == "running"
     Card(
         onClick = onClick,
@@ -228,13 +267,20 @@ private fun ImageJobCard(vm: AppViewModel, job: ImageJobDto, onClick: () -> Unit
                 Text(job.model.ifBlank { "生图" }, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                 StatusChip(imageStatusLabel(job.status), imageStatusColor(job.status))
             }
-            Text(
-                job.prompt.ifBlank { "（无提示词）" },
-                style = MaterialTheme.typography.bodyMedium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        job.prompt.ifBlank { "（无提示词）" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (job.prompt.isNotBlank()) {
+                    CopyTextButton(job.prompt, "已复制提示词", 14.dp)
+                }
+            }
             if (job.images.isNotEmpty()) {
                 AsyncImage(
                     model = jobImageRequest(vm, job.images.first()),
@@ -450,11 +496,21 @@ private fun ImageJobDetailDialog(vm: AppViewModel, job: ImageJobDto, onDismiss: 
             ) {
                 Text("模型", style = MaterialTheme.typography.labelMedium)
                 Text(job.model.ifBlank { "-" }, style = MaterialTheme.typography.bodyMedium)
-                Text("提示词", style = MaterialTheme.typography.labelMedium)
-                Text(job.prompt.ifBlank { "-" }, style = MaterialTheme.typography.bodyMedium)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("提示词", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                    if (job.prompt.isNotBlank()) CopyTextButton(job.prompt, "已复制提示词", 15.dp)
+                }
+                SelectionContainer {
+                    Text(job.prompt.ifBlank { "-" }, style = MaterialTheme.typography.bodyMedium)
+                }
                 job.negative.takeIf { it.isNotBlank() }?.let {
-                    Text("负面词", style = MaterialTheme.typography.labelMedium)
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("负面词", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        CopyTextButton(it, "已复制负面词", 15.dp)
+                    }
+                    SelectionContainer {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 job.params?.let { p ->
                     HorizontalDivider()
