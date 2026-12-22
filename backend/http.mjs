@@ -787,8 +787,10 @@ export function createHttpRoutes(svc, ctx) {
                     if (m === "PATCH") {
                         let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                         const status = str(body.status, 30);
-                        if (!["open", "applying", "applied", "rejected", "failed"].includes(status)) return fail(res, 400, "无效的批注状态"), true;
-                        const a = nv.updateAnnotation(id, aid, { status });
+                        if (!["open", "applying", "applied", "accepted", "rejected", "failed"].includes(status)) return fail(res, 400, "无效的批注状态"), true;
+                        const a = ["accepted", "rejected"].includes(status)
+                            ? nv.reviewAnnotation(id, aid, status)
+                            : nv.updateAnnotation(id, aid, { status });
                         if (!a) return fail(res, 404, "批注不存在"), true;
                         return send(res, 200, { annotation: a }), true;
                     }
@@ -905,7 +907,7 @@ export function createHttpRoutes(svc, ctx) {
                     catch (e) { return fail(res, e.status || 500, e.message), true; }
                 }
 
-                /* 研究中心 */
+                /* Phase 3：研究中心 / 技法卡库 / 反馈 / 持续学习 */
                 if (m === "GET" && /^\/api\/novels\/[^/]+\/research$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]);
                     if (!hasNovel(id)) return true;
@@ -915,8 +917,108 @@ export function createHttpRoutes(svc, ctx) {
                     const id = decodeURIComponent(p.split("/")[3]);
                     if (!hasNovel(id)) return true;
                     let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
-                    if (!str(body.name, 200)) return fail(res, 400, "资料名不能为空"), true;
-                    return send(res, 201, { source: nv.addResearch(id, body) }), true;
+                    try { return send(res, 201, { source: nv.addResearch(id, body) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/research\/([^/]+)$/.exec(p);
+                if (mm && m === "DELETE") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    const approved = url.searchParams.get("approved") === "1";
+                    try {
+                        if (!nv.deleteResearch(id, decodeURIComponent(mm[2]), approved)) return fail(res, 404, "资料不存在"), true;
+                        return send(res, 200, { ok: true }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/research\/[^/]+\/analyze$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), rid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    try { return send(res, 200, await nv.analyzeResearch(id, rid)), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/techniques$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { techniques: nv.techniques(id, url.searchParams.get("category")) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/techniques$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    try { return send(res, 201, { technique: nv.addTechnique(id, body) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/techniques\/([^/]+)$/.exec(p);
+                if (mm && m === "DELETE") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    const approved = url.searchParams.get("approved") === "1";
+                    try {
+                        if (!nv.deleteTechnique(id, decodeURIComponent(mm[2]), approved)) return fail(res, 404, "技法卡不存在"), true;
+                        return send(res, 200, { ok: true }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/feedback$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { feedback: nv.feedback(id, url.searchParams.get("kind")) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/feedback$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    const fb = nv.captureFeedback(id, body);
+                    if (!fb) return fail(res, 400, "反馈内容为空"), true;
+                    return send(res, 201, { feedback: fb }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/learning$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { logs: nv.learning(id, url.searchParams.get("category")), overview: nv.learningOverview(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/learning\/extract$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    try { return send(res, 200, await nv.extractLearning(id)), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/learning\/skill-draft$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    try { return send(res, 200, await nv.draftSkillImprovement(id)), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                if (m === "GET" && p === "/api/novel-learning/overview") {
+                    const id = url.searchParams.get("novel_id");
+                    if (!id || !hasNovel(id)) return fail(res, 404, "小说不存在"), true;
+                    return send(res, 200, { overview: nv.learningOverview(id) }), true;
+                }
+                if (m === "GET" && p === "/api/novel-learning/skill-tests") {
+                    return send(res, 200, { result: nv.runSkillTests(url.searchParams.get("skill") || "chapter-writer") }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/learning\/([^/]+)\/(status|rollback)$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]), lid = decodeURIComponent(mm[2]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        if (mm[3] === "rollback") {
+                            const l = nv.rollbackLearning(id, lid, body.reason || "");
+                            if (!l) return fail(res, 404, "学习记录不存在"), true;
+                            return send(res, 200, { log: l }), true;
+                        }
+                        const l = nv.setLearningStatus(id, lid, str(body.status, 20), body.approved === true);
+                        if (!l) return fail(res, 404, "学习记录不存在"), true;
+                        return send(res, 200, { log: l }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/learning\/([^/]+)\/apply$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try { return send(res, 200, nv.applySkillImprovement(id, decodeURIComponent(mm[2]), body.approved === true)), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
                 }
             }
 

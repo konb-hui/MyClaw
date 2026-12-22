@@ -10,6 +10,7 @@
  */
 import * as ns from "./novel-store.mjs";
 import * as nt from "./novel-tools.mjs";
+import * as nl from "./novel-learning.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
 
@@ -129,12 +130,18 @@ ${String(discussion || "").slice(0, 12000)}`;
         const ch = ns.getChapter(db, chapterId, novelId);
         if (!ch) return null;
         const cur = ch.current_version_id ? ns.getVersion(db, ch.current_version_id, novelId) : null;
-        return tx(db, () => ns.addVersion(db, novelId, chapterId, {
+        const v = tx(db, () => ns.addVersion(db, novelId, chapterId, {
             content: String(content ?? ""),
             source: "user_edit",
             reason: "用户手动编辑",
             parentVersionId: cur?.id || null,
         }));
+        nl.captureFeedback(db, novelId, {
+            kind: "manual_edit", chapter_id: chapterId,
+            content: `第 ${ch.chapter_no} 章手动改写：${String(content ?? "").slice(0, 300)}`,
+        });
+        emit("chapter.updated", novelId, { chapter_id: chapterId, version_no: v.version_no });
+        return v;
     }
 
     /** 恢复旧版本：不删除任何新版本，只生成一个 source='restore' 的新版本。 */
@@ -145,6 +152,10 @@ ${String(discussion || "").slice(0, 12000)}`;
             content: target.content, source: "restore", reason: `恢复自 v${target.version_no}`,
             parentVersionId: target.id, summary: target.summary,
         }));
+        nl.captureFeedback(db, novelId, {
+            kind: "rejected", chapter_id: chapterId,
+            content: `恢复第 ${(ns.getChapter(db, chapterId, novelId)?.chapter_no) || "?"} 章的 v${target.version_no}，相当于放弃后续版本`,
+        });
         emit("version.restored", novelId, { chapter_id: chapterId, version_no: v.version_no });
         return v;
     }
@@ -228,6 +239,7 @@ ${contextText(novelId, chapterId)}
             ns.updateChapter(db, chapterId, novelId, { status: "review" });
             ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: e.message || String(e) });
             emit("revision.failed", novelId, { chapter_id: chapterId, task_id: task.id, error: e.message });
+            nl.captureFeedback(db, novelId, { kind: "ai_failure", chapter_id: chapterId, content: `AI 写章失败：${e.message || String(e)}` });
             log(`[novel] 章节写作失败 ${novelId}/${chapterId}: ${e.message}`);
             return { ok: false, task: ns.getRevisionTask(db, task.id, novelId), error: e.message || String(e) };
         }
@@ -239,6 +251,19 @@ ${contextText(novelId, chapterId)}
     const createAnnotation = (novelId, input) => ns.createAnnotation(db, novelId, input);
     const updateAnnotation = (novelId, id, patch) => ns.updateAnnotation(db, id, novelId, patch);
     const deleteAnnotation = (novelId, id) => ns.deleteAnnotation(db, id, novelId);
+    /** 用户对 AI 修改结果的接受/拒绝，进入学习反馈，不把单次意见升为永久规则。 */
+    function reviewAnnotation(novelId, id, decision) {
+        const a = ns.updateAnnotation(db, id, novelId, { status: decision });
+        if (!a) return null;
+        if (decision === "accepted" || decision === "rejected") {
+            nl.captureFeedback(db, novelId, {
+                kind: decision, chapter_id: a.chapter_id,
+                content: `${decision === "accepted" ? "接受" : "拒绝"}了对「${a.quote.slice(0, 80)}」的修改：${a.opinion || ""}`,
+            });
+        }
+        emit("review.completed", novelId, { annotation_id: id, decision });
+        return a;
+    }
 
     /** 稳定锚点定位：优先版本+段落序号，其次原文片段，最后前后文夹逼。 */
     function locate(content, anno) {
@@ -347,6 +372,7 @@ ${target.content.slice(0, 12000)}
             ns.updateAnnotation(db, annoId, novelId, { status: "failed" });
             ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: e.message || String(e) });
             emit("revision.failed", novelId, { chapter_id: ch.id, task_id: task.id, error: e.message });
+            nl.captureFeedback(db, novelId, { kind: "ai_failure", chapter_id: ch.id, content: `批注修改失败：${e.message || String(e)}` });
             log(`[novel] 批注修改失败 ${novelId}/${annoId}: ${e.message}`);
             return { ok: false, error: e.message || String(e), task };
         }
@@ -368,9 +394,24 @@ ${target.content.slice(0, 12000)}
     const addTimelineEvent = (novelId, input) => nt.addTimelineEvent(db, novelId, input);
     const summarize = (novelId, chapterId) => nt.summarizeChapter(db, novelId, chapterId, ai);
 
-    /* ───────── Phase 3 数据面 ───────── */
-    const addResearch = (novelId, input) => ns.addResearchSource(db, novelId, input);
-    const researchList = (novelId) => ns.listResearchSources(db, novelId);
+    /* ───────── Phase 3：研究与学习 ───────── */
+    const researchList = (novelId) => nl.listResearch(db, novelId);
+    const addResearch = (novelId, input) => nl.addResearch(db, novelId, input);
+    const deleteResearch = (novelId, id, approved) => nl.deleteResearch(db, novelId, id, approved);
+    const analyzeResearch = (novelId, id) => nl.analyzeResearch(db, novelId, id, ai);
+    const techniques = (novelId, category) => nl.listTechniques(db, novelId, category);
+    const addTechnique = (novelId, input) => nl.addTechnique(db, novelId, input);
+    const deleteTechnique = (novelId, id, approved) => nl.deleteTechnique(db, novelId, id, approved);
+    const feedback = (novelId, kind) => nl.listFeedback(db, novelId, kind);
+    const captureFeedback = (novelId, input) => nl.captureFeedback(db, novelId, input);
+    const learning = (novelId, category) => nl.listLearning(db, novelId, category);
+    const extractLearning = (novelId) => nl.extractLearning(db, novelId, ai);
+    const setLearningStatus = (novelId, id, status, approved) => nl.setLearningStatus(db, novelId, id, status, approved);
+    const rollbackLearning = (novelId, id, reason) => nl.rollbackLearning(db, novelId, id, reason);
+    const draftSkillImprovement = (novelId) => nl.draftSkillImprovement(db, novelId, ai);
+    const applySkillImprovement = (novelId, id, approved) => nl.applySkillImprovement(db, novelId, id, approved);
+    const runSkillTests = (skillName) => nl.runSkillTests(db, skillName);
+    const learningOverview = (novelId) => nl.overview(db, novelId);
 
     return {
         ai, emit,
@@ -381,12 +422,15 @@ ${target.content.slice(0, 12000)}
         outlines, saveOutline, removeOutline,
         chapters, chapter, createChapter, updateChapter, editChapter, archiveChapter,
         versions, version, restoreVersion, writeChapter,
-        annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation,
+        annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation, reviewAnnotation,
         skills, recommendedSkills, installSkill, toggleSkill, uninstallSkill, upgradeSkill,
         consistencyReports, consistencyCheck,
         foreshadows, addForeshadow, setForeshadowStatus,
         timeline, addTimelineEvent, summarize,
-        addResearch, researchList,
+        researchList, addResearch, deleteResearch, analyzeResearch,
+        techniques, addTechnique, deleteTechnique,
+        feedback, captureFeedback, learning, extractLearning, setLearningStatus, rollbackLearning,
+        draftSkillImprovement, applySkillImprovement, runSkillTests, learningOverview,
         revisionTask: (novelId, id) => ns.getRevisionTask(db, id, novelId),
         events: (novelId, afterId) => ns.listNovelEvents(db, novelId, { afterId }),
     };

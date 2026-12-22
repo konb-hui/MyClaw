@@ -129,7 +129,7 @@ interface NovelApi {
     suspend fun research(@Path("id") id: String): ResearchSourcesResponse
 
     @POST("api/novels/{id}/research")
-    suspend fun addResearch(@Path("id") id: String, @Body body: ResearchAddRequest): ResearchSourceDto
+    suspend fun addResearch(@Path("id") id: String, @Body body: ResearchCreateRequest): com.myclaw.app.data.ResearchAddResponse
 
     /* Phase 2：连贯性 / 伏笔 / 时间线 / 摘要 */
     @GET("api/novels/{id}/consistency")
@@ -155,4 +155,47 @@ interface NovelApi {
 
     @POST("api/novels/{id}/chapters/{cid}/summarize")
     suspend fun summarize(@Path("id") id: String, @Path("cid") cid: String): SummaryResponse
+
+    /* Phase 3：研究 / 技法卡 / 反馈 / 学习 */
+    @POST("api/novels/{id}/research/{rid}/analyze")
+    suspend fun analyzeResearch(@Path("id") id: String, @Path("rid") rid: String): ResearchAnalyzeResponse
+
+    @DELETE("api/novels/{id}/research/{rid}")
+    suspend fun deleteResearch(@Path("id") id: String, @Path("rid") rid: String, @Query("approved") approved: Int? = null): SimpleNovelOk
+
+    @GET("api/novels/{id}/techniques")
+    suspend fun techniques(@Path("id") id: String): TechniquesResponse
+
+    @POST("api/novels/{id}/techniques")
+    suspend fun addTechnique(@Path("id") id: String, @Body body: TechniqueCreateRequest): com.myclaw.app.data.TechniqueCreateResponse
+
+    @DELETE("api/novels/{id}/techniques/{tid}")
+    suspend fun deleteTechnique(@Path("id") id: String, @Path("tid") tid: String, @Query("approved") approved: Int? = null): SimpleNovelOk
+
+    @GET("api/novels/{id}/feedback")
+    suspend fun feedback(@Path("id") id: String): FeedbacksResponse
+
+    @POST("api/novels/{id}/feedback")
+    suspend fun addFeedback(@Path("id") id: String, @Body body: FeedbackCreateRequest): com.myclaw.app.data.FeedbackCreateResponse
+
+    @GET("api/novels/{id}/learning")
+    suspend fun learning(@Path("id") id: String): LearningResponse
+
+    @POST("api/novels/{id}/learning/extract")
+    suspend fun extractLearning(@Path("id") id: String): LearningExtractResponse
+
+    @POST("api/novels/{id}/learning/skill-draft")
+    suspend fun skillDraft(@Path("id") id: String): SkillDraftResponse
+
+    @POST("api/novels/{id}/learning/{lid}/status")
+    suspend fun learningStatus(@Path("id") id: String, @Path("lid") lid: String, @Body body: LearningStatusRequest): LearningActionResponse
+
+    @POST("api/novels/{id}/learning/{lid}/rollback")
+    suspend fun learningRollback(@Path("id") id: String, @Path("lid") lid: String, @Body body: LearningRollbackRequest = LearningRollbackRequest()): LearningActionResponse
+
+    @POST("api/novels/{id}/learning/{lid}/apply")
+    suspend fun applySkillImprovement(@Path("id") id: String, @Path("lid") lid: String, @Body body: LearningStatusRequest): SkillApplyResponse
+
+    @GET("api/novel-learning/skill-tests")
+    suspend fun skillTests(@Query("skill") skill: String): com.myclaw.app.data.SkillTestsResponse
 }

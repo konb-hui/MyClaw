@@ -319,6 +319,7 @@ fun NovelReaderScreen(
                             ReaderPanel.ANNOTATIONS -> AnnotationsPanel(
                                 annotations, busy,
                                 onApply = { vm.applyAnnotation(novelId, it) { result = it }; panel = ReaderPanel.NONE },
+                                onAccept = { vm.patchAnnotation(novelId, it, "accepted") },
                                 onReject = { vm.patchAnnotation(novelId, it, "rejected") },
                                 onDelete = { vm.deleteAnnotation(novelId, it) },
                             )
@@ -471,6 +472,7 @@ private fun AnnotationsPanel(
     annotations: List<AnnotationDto>,
     busy: Boolean,
     onApply: (String) -> Unit,
+    onAccept: (String) -> Unit,
     onReject: (String) -> Unit,
     onDelete: (String) -> Unit,
 ) {
@@ -481,7 +483,15 @@ private fun AnnotationsPanel(
             Text("还没有批注。读的时候长按某一段，就能给这段文字提意见。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(annotations, key = { it.id }) { a -> AnnotationCard(a, busy, onApply = { onApply(a.id) }, onReject = { onReject(a.id) }, onDelete = { onDelete(a.id) }) }
+                items(annotations, key = { it.id }) { a ->
+                    AnnotationCard(
+                        a, busy,
+                        onApply = { onApply(a.id) },
+                        onAccept = { onAccept(a.id) },
+                        onReject = { onReject(a.id) },
+                        onDelete = { onDelete(a.id) },
+                    )
+                }
             }
         }
     }

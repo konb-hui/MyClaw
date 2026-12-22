@@ -90,6 +90,24 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun addTimeline(id: String, body: TimelineCreateRequest) = safe { api.addTimeline(id, body).event }
     suspend fun summarize(id: String, cid: String) = safe { api.summarize(id, cid) }
 
+    /* ───────── Phase 3 ───────── */
+    suspend fun researchList(id: String) = safe { api.research(id).sources }
+    suspend fun addResearch(id: String, body: ResearchCreateRequest) = safe { api.addResearch(id, body).source }
+    suspend fun analyzeResearch(id: String, rid: String) = safe { api.analyzeResearch(id, rid) }
+    suspend fun deleteResearch(id: String, rid: String, approved: Boolean) = safe { api.deleteResearch(id, rid, if (approved) 1 else 0).ok }
+    suspend fun techniques(id: String) = safe { api.techniques(id).techniques }
+    suspend fun addTechnique(id: String, body: TechniqueCreateRequest) = safe { api.addTechnique(id, body).technique }
+    suspend fun deleteTechnique(id: String, tid: String, approved: Boolean) = safe { api.deleteTechnique(id, tid, if (approved) 1 else 0).ok }
+    suspend fun feedback(id: String) = safe { api.feedback(id).feedback }
+    suspend fun addFeedback(id: String, body: FeedbackCreateRequest) = safe { api.addFeedback(id, body).feedback }
+    suspend fun learning(id: String) = safe { api.learning(id) }
+    suspend fun extractLearning(id: String) = safe { api.extractLearning(id) }
+    suspend fun skillDraft(id: String) = safe { api.skillDraft(id) }
+    suspend fun learningStatus(id: String, lid: String, status: String, approved: Boolean) = safe { api.learningStatus(id, lid, LearningStatusRequest(status, approved)).log }
+    suspend fun learningRollback(id: String, lid: String, reason: String? = null) = safe { api.learningRollback(id, lid, LearningRollbackRequest(reason)).log }
+    suspend fun applySkillImprovement(id: String, lid: String, approved: Boolean) = safe { api.applySkillImprovement(id, lid, LearningStatusRequest("applied", approved)) }
+    suspend fun skillTests(skill: String) = safe { api.skillTests(skill).result }
+
     /* ───────── 阅读器本地偏好与书签 ───────── */
 
     data class ReaderPrefs(val fontSize: Float = 18f, val lineHeight: Float = 1.7f, val background: String = "paper")

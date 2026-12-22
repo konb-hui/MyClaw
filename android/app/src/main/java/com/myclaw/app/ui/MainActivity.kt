@@ -57,6 +57,7 @@ import com.myclaw.app.ui.login.LoginScreen
 import com.myclaw.app.ui.messages.MessagesScreen
 import com.myclaw.app.ui.novel.NovelDetailScreen
 import com.myclaw.app.ui.novel.NovelReaderScreen
+import com.myclaw.app.ui.novel.NovelResearchScreen
 import com.myclaw.app.ui.novel.NovelShelfScreen
 import com.myclaw.app.ui.novel.NovelSkillLibraryScreen
 import com.myclaw.app.ui.settings.SettingsScreen
@@ -255,9 +256,11 @@ private fun MainTabs(vm: AppViewModel, novelVm: NovelViewModel) {
                     novelVm,
                     onOpen = { nav.navigate("novel/$it") },
                     onSkills = { nav.navigate("novel-skills") },
+                    onResearch = { nav.navigate("novel-research") },
                 )
             }
             composable("novel-skills") { NovelSkillLibraryScreen(novelVm, onBack = { nav.popBackStack() }) }
+            composable("novel-research") { NovelResearchScreen(novelVm, onBack = { nav.popBackStack() }) }
             composable("novel/{novelId}") { entry ->
                 val novelId = entry.arguments?.getString("novelId") ?: return@composable
                 NovelDetailScreen(

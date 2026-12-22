@@ -17,12 +17,21 @@ const events = [];
 let aiReply = "";
 const fakeAi = async ({ prompt }) => {
     if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");
-    if (prompt.includes("只输出 JSON 数组")) return JSON.stringify([
+    if (prompt.includes("连贯性审查员")) return JSON.stringify([
         { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
     ]);
     if (prompt.includes("结构化摘要")) return JSON.stringify({
         摘要: "两人初次相遇并交换信物", 重要剧情事件: ["初次相遇"], 新增伏笔: ["一枚旧戒指"], 时间线: ["雨夜"],
     });
+    if (prompt.includes("小说技法研究员")) return JSON.stringify([
+        { title: "雨夜开场", category: "开篇", content: "用天气与光线 establishing 情绪，再让人物入场", applicable: "悬疑/氛围向开篇" },
+    ]);
+    if (prompt.includes("小说创作学习引擎")) return JSON.stringify([
+        { category: "chapter_temp", content: "第 1 章希望语气更克制", evidence: "两次批注", confidence: "low" },
+    ]);
+    if (prompt.includes("小说 Skill 维护助手")) return JSON.stringify([
+        { skill_name: "chapter-writer", issue: "局部改写易漏段", suggestion: "增加目标段落校验步骤", test_case: "跑多段正文局部改写" },
+    ]);
     return aiReply;
 };
 
@@ -174,6 +183,43 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.equal(nv.versions(novelId, ch.id).length, beforeCheck);
     assert.equal(nv.consistencyReports(novelId).length, 1);
     console.log("  ok 连贯性检查分级报告 + 不修改正文");
+
+    // 9e. Phase 3：研究资料版权守卫 + 技法卡提炼
+    const src = nv.addResearch(novelId, {
+        name: "公版写作讲义", author: "某公版作者", source_url: "https://example.org/public-domain",
+        license_status: "public_domain", research_task: "开篇设计", excerpt: "合法范围内的一小段写作讲义摘录。",
+    });
+    assert.throws(() => nv.addResearch(novelId, { name: "超长摘录", excerpt: "字".repeat(3001) }), /3000/);
+    const analyzed = await nv.analyzeResearch(novelId, src.id);
+    assert.equal(analyzed.techniques.length, 1);
+    assert.equal(analyzed.techniques[0].source_id, src.id);
+    assert.equal(nv.techniques(novelId).length, 1);
+    assert.throws(() => nv.deleteResearch(novelId, src.id, false), /批准/);
+    assert.equal(nv.deleteResearch(novelId, src.id, true), true);
+    const afterDel = nv.techniques(novelId);
+    assert.equal(afterDel.length, 1);
+    assert.equal(afterDel[0].source_id, null); // 资料删除后技法卡保留并解除来源关联
+    assert.throws(() => nv.deleteTechnique(novelId, afterDel[0].id, false), /批准|重要资料/);
+    assert.equal(nv.deleteTechnique(novelId, afterDel[0].id, true), true);
+    console.log("  ok 研究资料授权追溯 + 版权守卫 + 技法卡提炼");
+
+    // 9f. Phase 3：反馈提取四类知识 + 审批/回滚 + Skill 改进草稿与自测
+    nv.captureFeedback(novelId, { kind: "rejected", chapter_id: ch.id, content: "不要太直白" });
+    nv.captureFeedback(novelId, { kind: "rejected", chapter_id: ch.id, content: "语气再克制" });
+    const extracted = await nv.extractLearning(novelId);
+    assert.ok(extracted.logs.length > 0);
+    assert.ok(extracted.logs.every((l) => l.status === "candidate"), "新归纳必须停在候选");
+    const lid = extracted.logs[0].id;
+    assert.throws(() => nv.setLearningStatus(novelId, lid, "applied", false), /批准/);
+    const rolled = nv.rollbackLearning(novelId, lid, "样本不足");
+    assert.equal(rolled.status, "rejected");
+    assert.ok(rolled.audit.history.some((h) => h.action === "rollback"));
+    const drafts = await nv.draftSkillImprovement(novelId);
+    assert.ok(drafts.logs.length > 0);
+    assert.throws(() => nv.applySkillImprovement(novelId, drafts.logs[0].id, false), /批准/);
+    assert.equal(nv.runSkillTests("chapter-writer").passed, true);
+    assert.ok(nv.learningOverview(novelId).feedback_total >= 2);
+    console.log("  ok 反馈提取/审批/回滚 + Skill 改进草稿 + 自测");
 
     // 10. 归档不永久删除
     assert.ok(nv.archive(novelId, uid).archived_at);

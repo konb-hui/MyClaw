@@ -15,7 +15,16 @@ import com.myclaw.app.data.NovelDto
 import com.myclaw.app.data.CheckRequest
 import com.myclaw.app.data.ConsistencyReportDto
 import com.myclaw.app.data.ForeshadowCreateRequest
+import com.myclaw.app.data.FeedbackCreateRequest
+import com.myclaw.app.data.FeedbackDto
 import com.myclaw.app.data.ForeshadowDto
+import com.myclaw.app.data.LearningLogDto
+import com.myclaw.app.data.LearningOverviewDto
+import com.myclaw.app.data.ResearchCreateRequest
+import com.myclaw.app.data.ResearchSourceDto
+import com.myclaw.app.data.SkillTestResultDto
+import com.myclaw.app.data.TechniqueCreateRequest
+import com.myclaw.app.data.TechniqueDto
 import com.myclaw.app.data.NovelPatchRequest
 import com.myclaw.app.data.NovelRepository
 import com.myclaw.app.data.NovelSkillDto
@@ -85,6 +94,18 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     val foreshadows: StateFlow<List<ForeshadowDto>> = _foreshadows.asStateFlow()
     val _timeline = MutableStateFlow<List<TimelineEventDto>>(emptyList())
     val timeline: StateFlow<List<TimelineEventDto>> = _timeline.asStateFlow()
+    val _research = MutableStateFlow<List<ResearchSourceDto>>(emptyList())
+    val research: StateFlow<List<ResearchSourceDto>> = _research.asStateFlow()
+    val _techniques = MutableStateFlow<List<TechniqueDto>>(emptyList())
+    val techniques: StateFlow<List<TechniqueDto>> = _techniques.asStateFlow()
+    val _feedback = MutableStateFlow<List<FeedbackDto>>(emptyList())
+    val feedback: StateFlow<List<FeedbackDto>> = _feedback.asStateFlow()
+    val _learning = MutableStateFlow<List<LearningLogDto>>(emptyList())
+    val learning: StateFlow<List<LearningLogDto>> = _learning.asStateFlow()
+    val _learningOverview = MutableStateFlow(LearningOverviewDto())
+    val learningOverview: StateFlow<LearningOverviewDto> = _learningOverview.asStateFlow()
+    val _skillTests = MutableStateFlow<SkillTestResultDto?>(null)
+    val skillTests: StateFlow<SkillTestResultDto?> = _skillTests.asStateFlow()
 
     val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -391,6 +412,127 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
             }
             .onFailure { fail(it, "摘要失败") }
         _busy.value = false
+    }
+
+    /* ───────── Phase 3 ───────── */
+
+    fun loadPhase3(novelId: String) = viewModelScope.launch {
+        repo.researchList(novelId).onSuccess { _research.value = it }
+        repo.techniques(novelId).onSuccess { _techniques.value = it }
+        repo.feedback(novelId).onSuccess { _feedback.value = it }
+        repo.learning(novelId).onSuccess { r ->
+            _learning.value = r.logs
+            _learningOverview.value = r.overview
+        }
+    }
+
+    fun addResearch(
+        novelId: String,
+        body: ResearchCreateRequest,
+        onDone: (() -> Unit)? = null,
+    ) = viewModelScope.launch {
+        _busy.value = true
+        repo.addResearch(novelId, body)
+            .onSuccess { _research.value = listOf(it) + _research.value; _toast.tryEmit("资料已记下"); onDone?.invoke() }
+            .onFailure { fail(it, "资料保存失败") }
+        _busy.value = false
+    }
+
+    fun analyzeResearch(novelId: String, rid: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.analyzeResearch(novelId, rid)
+            .onSuccess { r ->
+                _research.value = _research.value.map { if (it.id == rid) r.source else it }
+                loadPhase3(novelId)
+                _toast.tryEmit("提炼出 ${r.techniques.size} 张技法卡")
+            }
+            .onFailure { fail(it, "提炼失败") }
+        _busy.value = false
+    }
+
+    fun deleteResearch(novelId: String, rid: String, approved: Boolean) = viewModelScope.launch {
+        repo.deleteResearch(novelId, rid, approved)
+            .onSuccess { _research.value = _research.value.filter { it.id != rid }; loadPhase3(novelId); _toast.tryEmit("资料已删除") }
+            .onFailure { fail(it) }
+    }
+
+    fun addTechnique(novelId: String, body: TechniqueCreateRequest, onDone: (() -> Unit)? = null) = viewModelScope.launch {
+        repo.addTechnique(novelId, body)
+            .onSuccess { _techniques.value = listOf(it) + _techniques.value; _toast.tryEmit("技法卡已存"); onDone?.invoke() }
+            .onFailure { fail(it) }
+    }
+
+    fun deleteTechnique(novelId: String, tid: String, approved: Boolean) = viewModelScope.launch {
+        repo.deleteTechnique(novelId, tid, approved)
+            .onSuccess { _techniques.value = _techniques.value.filter { it.id != tid }; _toast.tryEmit("已删除") }
+            .onFailure { fail(it) }
+    }
+
+    fun addFeedback(novelId: String, kind: String, content: String) = viewModelScope.launch {
+        repo.addFeedback(novelId, FeedbackCreateRequest(kind = kind, content = content))
+            .onSuccess { _feedback.value = listOf(it) + _feedback.value; _toast.tryEmit("记下了") }
+            .onFailure { fail(it) }
+    }
+
+    fun extractLearning(novelId: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.extractLearning(novelId)
+            .onSuccess { r ->
+                loadPhase3(novelId)
+                _toast.tryEmit(if (r.logs.isEmpty()) (r.note ?: "暂时没有可提炼的反馈") else "归纳出 ${r.logs.size} 条候选经验，等你批准")
+            }
+            .onFailure { fail(it, "提炼失败") }
+        _busy.value = false
+    }
+
+    fun setLearningStatus(novelId: String, lid: String, status: String, approved: Boolean = false) = viewModelScope.launch {
+        repo.learningStatus(novelId, lid, status, approved)
+            .onSuccess { l ->
+                l?.let { x -> _learning.value = _learning.value.map { if (it.id == lid) x else it } }
+                loadPhase3(novelId)
+                _toast.tryEmit("已更新")
+            }
+            .onFailure { fail(it) }
+    }
+
+    fun rollbackLearning(novelId: String, lid: String) = viewModelScope.launch {
+        repo.learningRollback(novelId, lid)
+            .onSuccess { l ->
+                l?.let { x -> _learning.value = _learning.value.map { if (it.id == lid) x else it } }
+                loadPhase3(novelId)
+                _toast.tryEmit("已回滚，记录留着可查")
+            }
+            .onFailure { fail(it) }
+    }
+
+    fun skillDraft(novelId: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.skillDraft(novelId)
+            .onSuccess { r ->
+                r.baseline?.let { _skillTests.value = it }
+                loadPhase3(novelId)
+                _toast.tryEmit(if (r.logs.isEmpty()) (r.note ?: "还没足够反馈") else "生成 ${r.logs.size} 份 Skill 改进草稿")
+            }
+            .onFailure { fail(it) }
+        _busy.value = false
+    }
+
+    fun applySkillImprovement(novelId: String, lid: String, approved: Boolean = false) = viewModelScope.launch {
+        repo.applySkillImprovement(novelId, lid, approved)
+            .onSuccess { r ->
+                loadPhase3(novelId)
+                _toast.tryEmit(r.note ?: "已处理")
+            }
+            .onFailure { fail(it) }
+    }
+
+    fun runSkillTests(skill: String = "chapter-writer") = viewModelScope.launch {
+        repo.skillTests(skill)
+            .onSuccess { r ->
+                _skillTests.value = r
+                _toast.tryEmit(if (r.passed) "测试全过" else "有 ${r.checks.count { !it.ok }} 项没过")
+            }
+            .onFailure { fail(it) }
     }
 
     /** 提交批注给 AI 修改；结果返回给界面显示原文/修改稿/差异/理由。 */

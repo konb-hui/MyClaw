@@ -265,6 +265,7 @@ fun NovelDetailScreen(
                                 a = a,
                                 busy = busy,
                                 onApply = { vm.applyAnnotation(novelId, a.id) { resultDialog = it } },
+                                onAccept = { vm.patchAnnotation(novelId, a.id, "accepted") },
                                 onReject = { vm.patchAnnotation(novelId, a.id, "rejected") },
                                 onDelete = { vm.deleteAnnotation(novelId, a.id) },
                             )
@@ -331,6 +332,7 @@ internal fun AnnotationCard(
     a: AnnotationDto,
     busy: Boolean,
     onApply: () -> Unit,
+    onAccept: () -> Unit,
     onReject: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -347,7 +349,10 @@ internal fun AnnotationCard(
             if (a.status == "open" || a.status == "failed") {
                 TextButton(enabled = !busy, onClick = onApply) { Text("交给 AI") }
             }
-            if (a.status == "applied") TextButton(onClick = onReject) { Text("拒绝") }
+            if (a.status == "applied" || a.status == "accepted") {
+                TextButton(onClick = onAccept) { Text("接受") }
+                TextButton(onClick = onReject) { Text("拒绝") }
+            }
             IconButton(onClick = onDelete) { Icon(Icons.Filled.Delete, "删除批注", tint = MaterialTheme.colorScheme.error) }
         }
     }

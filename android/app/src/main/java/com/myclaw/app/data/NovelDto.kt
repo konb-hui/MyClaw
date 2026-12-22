@@ -317,6 +317,79 @@ data class TimelineEventDto(
 @Serializable data class TimelineCreateResponse(val event: TimelineEventDto)
 @Serializable data class SummaryResponse(val summary: String? = null, val meta: JsonElement? = null, val synced: JsonElement? = null)
 
+/* ───────────── Phase 3：研究 / 技法卡 / 反馈 / 学习 ───────────── */
+
+@Serializable data class ResearchCreateRequest(
+    val name: String,
+    val author: String? = null,
+    @SerialName("source_url") val sourceUrl: String? = null,
+    @SerialName("license_status") val licenseStatus: String = "unknown",
+    @SerialName("rights_note") val rightsNote: String? = null,
+    @SerialName("research_task") val researchTask: String? = null,
+    val excerpt: String? = null,
+)
+@Serializable data class ResearchAnalyzeResponse(val source: ResearchSourceDto, val techniques: List<TechniqueDto> = emptyList())
+
+@Serializable
+data class TechniqueDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("source_id") val sourceId: String? = null,
+    val title: String,
+    val category: String? = null,
+    val content: String,
+    val applicable: String? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class TechniquesResponse(val techniques: List<TechniqueDto> = emptyList())
+@Serializable data class TechniqueCreateRequest(val title: String, val category: String? = null, val content: String, val applicable: String? = null)
+
+@Serializable
+data class FeedbackDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("chapter_id") val chapterId: String? = null,
+    val kind: String,
+    val content: String,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class FeedbacksResponse(val feedback: List<FeedbackDto> = emptyList())
+@Serializable data class FeedbackCreateRequest(val kind: String = "rating", val content: String, @SerialName("chapter_id") val chapterId: String? = null)
+
+@Serializable
+data class LearningLogDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    val category: String,
+    val status: String,
+    val content: String,
+    val audit: JsonElement? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable
+data class LearningOverviewDto(
+    @SerialName("feedback_total") val feedbackTotal: Int = 0,
+    @SerialName("feedback_by_kind") val feedbackByKind: Map<String, Int> = emptyMap(),
+    @SerialName("learning_by_category") val learningByCategory: Map<String, Int> = emptyMap(),
+    @SerialName("learning_by_status") val learningByStatus: Map<String, Int> = emptyMap(),
+    @SerialName("research_total") val researchTotal: Int = 0,
+    @SerialName("techniques_total") val techniquesTotal: Int = 0,
+    @SerialName("pending_approvals") val pendingApprovals: Int = 0,
+    @SerialName("skill_drafts") val skillDrafts: Int = 0,
+)
+@Serializable data class LearningResponse(val logs: List<LearningLogDto> = emptyList(), val overview: LearningOverviewDto = LearningOverviewDto())
+@Serializable data class LearningExtractResponse(val logs: List<LearningLogDto> = emptyList(), val mode: String? = null, val note: String? = null)
+@Serializable data class LearningStatusRequest(val status: String, val approved: Boolean = false)
+@Serializable data class LearningRollbackRequest(val reason: String? = null)
+@Serializable data class LearningActionResponse(val log: LearningLogDto? = null)
+@Serializable data class SkillTestCheckDto(val name: String, val ok: Boolean, val detail: String? = null)
+@Serializable data class SkillTestResultDto(val skill: String, val passed: Boolean, val checks: List<SkillTestCheckDto> = emptyList())
+@Serializable data class SkillDraftResponse(val logs: List<LearningLogDto> = emptyList(), val baseline: SkillTestResultDto? = null, val note: String? = null)
+@Serializable data class SkillApplyResponse(val log: LearningLogDto? = null, val applied: Boolean = false, val note: String? = null)
+@Serializable data class TechniqueCreateResponse(val technique: TechniqueDto)
+@Serializable data class FeedbackCreateResponse(val feedback: FeedbackDto)
+@Serializable data class SkillTestsResponse(val result: SkillTestResultDto)
+
 @Serializable
 data class ResearchSourceDto(
     val id: String,
@@ -330,4 +403,4 @@ data class ResearchSourceDto(
     @SerialName("created_at") val createdAt: Long = 0,
 )
 @Serializable data class ResearchSourcesResponse(val sources: List<ResearchSourceDto> = emptyList())
-@Serializable data class ResearchAddRequest(val name: String, val author: String? = null, @SerialName("source_url") val sourceUrl: String? = null, @SerialName("license_status") val licenseStatus: String? = null, @SerialName("rights_note") val rightsNote: String? = null, val findings: JsonObject? = null)
+@Serializable data class ResearchAddResponse(val source: ResearchSourceDto)
