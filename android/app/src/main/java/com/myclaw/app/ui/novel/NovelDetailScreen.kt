@@ -46,24 +46,44 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.myclaw.app.NovelViewModel
 import com.myclaw.app.data.AnnotationCreateRequest
 import com.myclaw.app.data.AnnotationDto
 import com.myclaw.app.data.ChapterCreateRequest
 import com.myclaw.app.data.CharacterSaveRequest
+import com.myclaw.app.data.OutlineDto
 import com.myclaw.app.data.OutlineSaveRequest
 import com.myclaw.app.data.RelationSaveRequest
 import com.myclaw.app.data.RevisionResult
 import com.myclaw.app.ui.EmptyState
 import com.myclaw.app.ui.formatDayTime
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.encodeToString
 
 private val tabs = listOf("企划", "人物", "大纲", "章节", "批注", "工具")
 private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
+
+/** 把企划/人物档案里的 JsonElement 转成适合阅读的纯文本，避免直接显示花括号、引号和转义换行。 */
+private fun readableText(e: JsonElement): String = when (e) {
+    is JsonNull -> ""
+    is JsonPrimitive -> e.content.replace("\\n", "\n")
+    is JsonObject -> e.entries.joinToString("\n") { (k, v) ->
+        val text = readableText(v).trim()
+        if (text.contains("\n")) "$k：\n$text" else "$k：$text"
+    }
+    is JsonArray -> e.joinToString("\n") { item ->
+        val text = readableText(item).trim().replace("\n", "\n  ")
+        "· $text"
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,8 +127,10 @@ fun NovelDetailScreen(
                         Column {
                             Text(novel?.title ?: "小说", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             novel?.let {
+                                val total = chapters.size.takeIf { n -> n > 0 } ?: it.chapterCount
+                                val done = if (chapters.isNotEmpty()) chapters.count { c -> c.status == "review" || c.status == "approved" } else it.doneCount
                                 Text(
-                                    "${novelStatusLabel(it.status)} · ${it.doneCount}/${it.chapterCount} 章",
+                                    "${novelStatusLabel(it.status)} · $done/$total 章",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -138,6 +160,7 @@ fun NovelDetailScreen(
             ) {
                 when (tab) {
                     0 -> {
+                        val content = bible?.content ?: JsonObject(emptyMap())
                         item {
                             SectionTitle("创作讨论 → 企划", action = {
                                 TextButton(onClick = { showOrganize = true }) {
@@ -153,17 +176,21 @@ fun NovelDetailScreen(
                             SectionTitle("当前企划" + (bible?.let { " · v${it.versionNo}" } ?: ""), action = {
                                 TextButton(onClick = { showBibleEdit = true }) { Text("编辑") }
                             })
-                            NovelCard {
-                                val content = bible?.content ?: JsonObject(emptyMap())
-                                if (content.isEmpty()) {
+                        }
+                        if (content.isEmpty()) {
+                            item {
+                                NovelCard {
                                     Text("还没有企划，先编辑或让 AI 整理一段讨论。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                } else {
-                                    content.forEach { (k, v) ->
-                                        Text(k, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
-                                        val text = if (v.toString().startsWith("{") || v.toString().startsWith("[")) prettyJson.encodeToString(v) else v.toString().trim('"')
-                                        Text(text, style = MaterialTheme.typography.bodySmall)
-                                        Spacer(Modifier.height(6.dp))
-                                    }
+                                }
+                            }
+                        }
+                        items(content.entries.toList(), key = { "bible-${it.key}" }) { entry ->
+                            val text = readableText(entry.value).trim()
+                            NovelCard {
+                                Text(entry.key, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                                if (text.isNotEmpty()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(text, style = MaterialTheme.typography.bodySmall, lineHeight = 20.sp)
                                 }
                             }
                         }
@@ -194,8 +221,17 @@ fun NovelDetailScreen(
                                         Text(c.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                         c.role?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
                                         if (c.profile.isNotEmpty()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(prettyJson.encodeToString(c.profile), style = MaterialTheme.typography.bodySmall, maxLines = 8, overflow = TextOverflow.Ellipsis)
+                                            Spacer(Modifier.height(6.dp))
+                                            c.profile.forEach { (k, v) ->
+                                                val text = readableText(v).trim()
+                                                if (text.isNotEmpty()) {
+                                                    Row(Modifier.fillMaxWidth()) {
+                                                        Text(k, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium, modifier = Modifier.width(60.dp))
+                                                        Text(text, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), lineHeight = 19.sp)
+                                                    }
+                                                    Spacer(Modifier.height(3.dp))
+                                                }
+                                            }
                                         }
                                     }
                                     IconButton(onClick = { vm.deleteCharacter(novelId, c.id) }) {
@@ -212,7 +248,10 @@ fun NovelDetailScreen(
                         items(relations, key = { it.id }) { r ->
                             val a = chars.firstOrNull { it.id == r.fromId }?.name ?: "?"
                             val b = chars.firstOrNull { it.id == r.toId }?.name ?: "?"
-                            NovelCard { Text("$a  ↔  $b：${r.relation}", style = MaterialTheme.typography.bodySmall) }
+                            NovelCard {
+                                Text("$a  ↔  $b：${r.relation}", style = MaterialTheme.typography.bodySmall)
+                                r.note?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                            }
                         }
                     }
                     2 -> {
@@ -222,15 +261,13 @@ fun NovelDetailScreen(
                             })
                         }
                         if (outlines.isEmpty()) item { EmptyState("还没有大纲", "先分卷，再列每章要发生什么") }
-                        items(outlines, key = { it.id }) { o ->
-                            NovelCard(modifier = Modifier.clickable { showOutline = true }) {
-                                Text(
-                                    (if (o.kind == "volume") "【卷】" else "【章】") + o.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                o.content?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                            }
+                        val volumes = outlines.filter { it.kind == "volume" }.sortedBy { it.sortOrder }
+                        val loose = outlines.filter { it.kind != "volume" && it.parentId == null }.sortedBy { it.sortOrder }
+                        items(loose, key = { it.id }) { o -> OutlineCard(o, false) }
+                        volumes.forEach { vol ->
+                            item(key = "vol-${vol.id}") { OutlineCard(vol, true) }
+                            val kids = outlines.filter { it.parentId == vol.id }.sortedBy { it.sortOrder }
+                            items(kids, key = { it.id }) { o -> OutlineCard(o, false) }
                         }
                     }
                     3 -> {
@@ -328,6 +365,22 @@ fun NovelDetailScreen(
 }
 
 @Composable
+private fun OutlineCard(o: OutlineDto, isVolume: Boolean) {
+    NovelCard(modifier = Modifier.padding(start = if (isVolume) 0.dp else 14.dp)) {
+        Text(
+            (if (isVolume) "【卷】" else "· ") + o.title,
+            style = if (isVolume) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+            fontWeight = if (isVolume) FontWeight.Bold else FontWeight.SemiBold,
+            color = if (isVolume) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+        )
+        o.content?.takeIf { it.isNotBlank() }?.let {
+            Spacer(Modifier.height(3.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, lineHeight = 19.sp)
+        }
+    }
+}
+
+@Composable
 internal fun AnnotationCard(
     a: AnnotationDto,
     busy: Boolean,
@@ -393,6 +446,7 @@ private fun CharacterDialog(novelId: String, vm: NovelViewModel, onClose: () -> 
                 OutlinedTextField(value = role, onValueChange = { role = it }, label = { Text("定位（主角 / 配角 / 反派）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(value = profile, onValueChange = { profile = it }, label = { Text("档案 JSON，如 {\"性格\":\"冷静\"}") }, modifier = Modifier.fillMaxWidth(), maxLines = 6)
+
                 err?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
             }
         },
