@@ -404,3 +404,123 @@ data class ResearchSourceDto(
 )
 @Serializable data class ResearchSourcesResponse(val sources: List<ResearchSourceDto> = emptyList())
 @Serializable data class ResearchAddResponse(val source: ResearchSourceDto)
+
+/* ───────────── Phase 4：质量评估 / Skill 自测 / 模型对比 / Dreaming / 成长记录 ───────────── */
+
+@Serializable
+data class QualityReportDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("chapter_id") val chapterId: String,
+    @SerialName("version_id") val versionId: String? = null,
+    val overall: Int = 0,
+    val dimensions: Map<String, Int> = emptyMap(),
+    val metrics: JsonElement? = null,
+    val issues: List<String> = emptyList(),
+    val suggestions: List<String> = emptyList(),
+    val mode: String = "local",
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class QualityReportsResponse(val reports: List<QualityReportDto> = emptyList())
+@Serializable data class QualityEvaluateRequest(@SerialName("chapter_id") val chapterId: String)
+@Serializable data class QualityEvaluateResponse(val report: QualityReportDto)
+
+@Serializable
+data class SkillTestRunDto(
+    val id: String,
+    @SerialName("skill_name") val skillName: String,
+    val passed: Boolean = false,
+    val score: Int = 0,
+    val checks: List<SkillTestCheckDto> = emptyList(),
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class SkillTestSuiteResponse(val result: SkillTestRunDto, val history: List<SkillTestRunDto> = emptyList())
+@Serializable
+data class SkillTestAllResultDto(
+    val total: Int = 0,
+    val passed: Int = 0,
+    @SerialName("avg_score") val avgScore: Int = 0,
+    val results: List<SkillTestRunDto> = emptyList(),
+)
+@Serializable data class SkillTestAllResponse(val result: SkillTestAllResultDto)
+
+@Serializable
+data class ComparisonItemDto(
+    val id: String,
+    @SerialName("comparison_id") val comparisonId: String,
+    val model: String,
+    val ok: Boolean = false,
+    val content: String? = null,
+    val metrics: JsonElement? = null,
+    val error: String? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable
+data class ComparisonDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("chapter_id") val chapterId: String? = null,
+    val prompt: String,
+    val note: String? = null,
+    val items: List<ComparisonItemDto> = emptyList(),
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class ComparisonsResponse(val comparisons: List<ComparisonDto> = emptyList())
+@Serializable
+data class CompareRequest(
+    @SerialName("chapter_id") val chapterId: String? = null,
+    val models: List<String>,
+    val prompt: String? = null,
+    val note: String? = null,
+)
+@Serializable data class CompareResponse(val comparison: ComparisonDto)
+@Serializable data class CompareSelectRequest(@SerialName("item_id") val itemId: String, val approved: Boolean = true)
+@Serializable data class CompareSelectResponse(
+    @SerialName("version_id") val versionId: String? = null,
+    @SerialName("chapter_id") val chapterId: String? = null,
+    val model: String? = null,
+)
+
+@Serializable
+data class DreamingSuggestionDto(val kind: String = "quality", val content: String, val reason: String? = null, val status: String = "candidate")
+@Serializable
+data class DreamingLogDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    val mode: String = "local",
+    val summary: String? = null,
+    val suggestions: List<DreamingSuggestionDto> = emptyList(),
+    val stats: JsonElement? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class DreamingLogsResponse(val logs: List<DreamingLogDto> = emptyList())
+@Serializable data class DreamingRunResponse(val log: DreamingLogDto)
+
+@Serializable
+data class GrowthOverviewDto(
+    val chapters: Int = 0,
+    @SerialName("total_chars") val totalChars: Int = 0,
+    val versions: Int = 0,
+    val annotations: Int = 0,
+    @SerialName("feedback_total") val feedbackTotal: Int = 0,
+    val techniques: Int = 0,
+    @SerialName("research_sources") val researchSources: Int = 0,
+    @SerialName("pending_foreshadows") val pendingForeshadows: Int = 0,
+    @SerialName("learning_by_status") val learningByStatus: Map<String, Int> = emptyMap(),
+    @SerialName("quality_count") val qualityCount: Int = 0,
+    @SerialName("quality_avg") val qualityAvg: Double? = null,
+    @SerialName("quality_trend") val qualityTrend: List<JsonElement> = emptyList(),
+    @SerialName("skill_test_count") val skillTestCount: Int = 0,
+    @SerialName("skill_test_avg") val skillTestAvg: Int? = null,
+    @SerialName("dreaming_count") val dreamingCount: Int = 0,
+    @SerialName("comparison_count") val comparisonCount: Int = 0,
+)
+@Serializable
+data class GrowthSnapshotDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    val stats: GrowthOverviewDto = GrowthOverviewDto(),
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class GrowthResponse(val overview: GrowthOverviewDto = GrowthOverviewDto(), val snapshots: List<GrowthSnapshotDto> = emptyList())
+@Serializable data class GrowthSnapshotResponse(val snapshot: GrowthSnapshotDto)

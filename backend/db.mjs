@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -404,6 +404,73 @@ CREATE TABLE IF NOT EXISTS novel_events (
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_nevents_novel ON novel_events(novel_id, id);
+
+-- Phase 4：写作质量评估 / Skill 自动测试 / 多模型对比 / Dreaming 整理 / 长期成长快照
+CREATE TABLE IF NOT EXISTS novel_quality_reports (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT NOT NULL REFERENCES novel_chapters(id) ON DELETE CASCADE,
+    version_id      TEXT,
+    overall         INTEGER NOT NULL,
+    dimensions      TEXT,
+    metrics         TEXT,
+    issues          TEXT,
+    suggestions     TEXT,
+    mode            TEXT NOT NULL DEFAULT 'local',
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_qreports_novel ON novel_quality_reports(novel_id, created_at);
+
+CREATE TABLE IF NOT EXISTS novel_skill_test_runs (
+    id              TEXT PRIMARY KEY,
+    skill_name      TEXT NOT NULL,
+    passed          INTEGER NOT NULL DEFAULT 0,
+    score           INTEGER NOT NULL DEFAULT 0,
+    checks          TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skilltests_name ON novel_skill_test_runs(skill_name, created_at);
+
+CREATE TABLE IF NOT EXISTS novel_model_comparisons (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    prompt          TEXT NOT NULL,
+    note            TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compare_novel ON novel_model_comparisons(novel_id, created_at);
+
+CREATE TABLE IF NOT EXISTS novel_model_comparison_items (
+    id              TEXT PRIMARY KEY,
+    comparison_id   TEXT NOT NULL REFERENCES novel_model_comparisons(id) ON DELETE CASCADE,
+    model           TEXT NOT NULL,
+    ok              INTEGER NOT NULL DEFAULT 0,
+    content         TEXT,
+    metrics         TEXT,
+    error           TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compare_items ON novel_model_comparison_items(comparison_id);
+
+CREATE TABLE IF NOT EXISTS novel_dreaming_logs (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    mode            TEXT NOT NULL DEFAULT 'local',
+    summary         TEXT,
+    suggestions     TEXT,
+    stats           TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dreaming_novel ON novel_dreaming_logs(novel_id, created_at);
+
+CREATE TABLE IF NOT EXISTS novel_growth_snapshots (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    stats           TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_growth_novel ON novel_growth_snapshots(novel_id, created_at);
 `;
 
 /** 打开库并确保 schema 就位。返回 DatabaseSync。 */
@@ -436,8 +503,12 @@ export function openDb(dbPath, { log = () => {} } = {}) {
     return db;
 }
 
-/** v1 → v2 → v3 → v4：消息状态、任务归属、登录限流；v3 Novel Studio；v4 连贯性/伏笔/时间线。 */
+/** v1 → v5：消息状态、任务归属、Novel Studio、连贯性、Phase 4 持续成长。 */
 function migrate(db, from, log) {
+    if (from < 5) {
+        // Phase 4 六张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 补齐，无旧数据需要回填。
+        log("[myclaw] 迁移 v4→v5：质量评估 / Skill 自测 / 模型对比 / Dreaming / 成长快照表已就位（未动现有数据）");
+    }
     if (from < 4) {
         // Phase 2 三张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 补齐，无旧数据需要回填。
         log("[myclaw] 迁移 v3→v4：连贯性报告 / 伏笔 / 时间线表已就位（未动现有数据）");

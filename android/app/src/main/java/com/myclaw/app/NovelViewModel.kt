@@ -37,6 +37,14 @@ import com.myclaw.app.data.RelationDto
 import com.myclaw.app.data.RelationSaveRequest
 import com.myclaw.app.data.RevisionResult
 import com.myclaw.app.data.VersionDto
+import com.myclaw.app.data.ComparisonDto
+import com.myclaw.app.data.CompareRequest
+import com.myclaw.app.data.DreamingLogDto
+import com.myclaw.app.data.GrowthOverviewDto
+import com.myclaw.app.data.GrowthSnapshotDto
+import com.myclaw.app.data.QualityReportDto
+import com.myclaw.app.data.SkillTestAllResultDto
+import com.myclaw.app.data.SkillTestRunDto
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -106,6 +114,22 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     val learningOverview: StateFlow<LearningOverviewDto> = _learningOverview.asStateFlow()
     val _skillTests = MutableStateFlow<SkillTestResultDto?>(null)
     val skillTests: StateFlow<SkillTestResultDto?> = _skillTests.asStateFlow()
+    val _growth = MutableStateFlow(GrowthOverviewDto())
+    val growth: StateFlow<GrowthOverviewDto> = _growth.asStateFlow()
+    val _growthSnapshots = MutableStateFlow<List<GrowthSnapshotDto>>(emptyList())
+    val growthSnapshots: StateFlow<List<GrowthSnapshotDto>> = _growthSnapshots.asStateFlow()
+    val _qualityReports = MutableStateFlow<List<QualityReportDto>>(emptyList())
+    val qualityReports: StateFlow<List<QualityReportDto>> = _qualityReports.asStateFlow()
+    val _skillTestSuite = MutableStateFlow<SkillTestRunDto?>(null)
+    val skillTestSuite: StateFlow<SkillTestRunDto?> = _skillTestSuite.asStateFlow()
+    val _skillTestAll = MutableStateFlow<SkillTestAllResultDto?>(null)
+    val skillTestAll: StateFlow<SkillTestAllResultDto?> = _skillTestAll.asStateFlow()
+    val _skillTestHistory = MutableStateFlow<List<SkillTestRunDto>>(emptyList())
+    val skillTestHistory: StateFlow<List<SkillTestRunDto>> = _skillTestHistory.asStateFlow()
+    val _comparisons = MutableStateFlow<List<ComparisonDto>>(emptyList())
+    val comparisons: StateFlow<List<ComparisonDto>> = _comparisons.asStateFlow()
+    val _dreamingLogs = MutableStateFlow<List<DreamingLogDto>>(emptyList())
+    val dreamingLogs: StateFlow<List<DreamingLogDto>> = _dreamingLogs.asStateFlow()
 
     val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -533,6 +557,92 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
                 _toast.tryEmit(if (r.passed) "测试全过" else "有 ${r.checks.count { !it.ok }} 项没过")
             }
             .onFailure { fail(it) }
+    }
+
+    /* ───────── Phase 4：质量评估 / Skill 自测 / 模型对比 / Dreaming / 成长记录 ───────── */
+
+    fun loadPhase4(novelId: String) = viewModelScope.launch {
+        repo.growth(novelId).onSuccess { r ->
+            _growth.value = r.overview
+            _growthSnapshots.value = r.snapshots
+        }
+        repo.qualityReports(novelId).onSuccess { _qualityReports.value = it }
+        repo.comparisons(novelId).onSuccess { _comparisons.value = it }
+        repo.dreamingLogs(novelId).onSuccess { _dreamingLogs.value = it }
+        repo.skillTestSuite().onSuccess { r ->
+            _skillTestSuite.value = r.result
+            _skillTestHistory.value = r.history
+        }
+        repo.runAllSkillTests().onSuccess { _skillTestAll.value = it }
+    }
+
+    fun saveGrowthSnapshot(novelId: String) = viewModelScope.launch {
+        repo.saveGrowthSnapshot(novelId)
+            .onSuccess { _toast.tryEmit("已记下这次成长快照") }
+            .onFailure { fail(it) }
+        loadPhase4(novelId)
+    }
+
+    fun evaluateQuality(novelId: String, chapterId: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.evaluateQuality(novelId, chapterId)
+            .onSuccess { r ->
+                _qualityReports.value = listOf(r) + _qualityReports.value
+                _toast.tryEmit("评估完成，综合 ${r.overall} 分")
+            }
+            .onFailure { fail(it, "评估失败") }
+        _busy.value = false
+    }
+
+    fun runSkillTestSuite(skill: String? = null) = viewModelScope.launch {
+        repo.skillTestSuite(skill)
+            .onSuccess { r ->
+                _skillTestSuite.value = r.result
+                _skillTestHistory.value = r.history
+                _toast.tryEmit(if (r.result.passed) "全部通过（${r.result.score} 分）" else "有 ${r.result.checks.count { !it.ok }} 项没过")
+            }
+            .onFailure { fail(it) }
+    }
+
+    fun runAllSkillTests() = viewModelScope.launch {
+        repo.runAllSkillTests()
+            .onSuccess { r ->
+                _skillTestAll.value = r
+                _toast.tryEmit("${r.passed}/${r.total} 个 Skill 通过")
+            }
+            .onFailure { fail(it) }
+    }
+
+    fun compareModels(novelId: String, body: CompareRequest) = viewModelScope.launch {
+        _busy.value = true
+        repo.compareModels(novelId, body)
+            .onSuccess { r ->
+                _comparisons.value = listOf(r) + _comparisons.value
+                _toast.tryEmit("对比完成，${r.items.count { it.ok }} 份可用")
+            }
+            .onFailure { fail(it, "对比失败") }
+        _busy.value = false
+    }
+
+    fun selectComparison(novelId: String, cid: String, itemId: String, approved: Boolean = true) = viewModelScope.launch {
+        repo.selectComparison(novelId, cid, itemId, approved)
+            .onSuccess { r ->
+                if (r.chapterId != null) loadChapter(novelId, r.chapterId)
+                loadPhase4(novelId)
+                _toast.tryEmit("已存为该章新版本，原稿还在")
+            }
+            .onFailure { fail(it) }
+    }
+
+    fun runDreaming(novelId: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.runDreaming(novelId)
+            .onSuccess { r ->
+                _dreamingLogs.value = listOf(r) + _dreamingLogs.value
+                _toast.tryEmit("整理出 ${r.suggestions.size} 条候选建议")
+            }
+            .onFailure { fail(it, "整理失败") }
+        _busy.value = false
     }
 
     /** 提交批注给 AI 修改；结果返回给界面显示原文/修改稿/差异/理由。 */

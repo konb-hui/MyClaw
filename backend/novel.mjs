@@ -11,6 +11,7 @@
 import * as ns from "./novel-store.mjs";
 import * as nt from "./novel-tools.mjs";
 import * as nl from "./novel-learning.mjs";
+import * as ng from "./novel-growth.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
 
@@ -18,7 +19,7 @@ const SYS = `你是「MyClaw 小说工作室」的创作助手。你与用户长
 严格遵守：不要替用户决定已经确认的重要设定；不确定的设定作为「候选」提出而不是直接写入；输出用中文；只输出要求的内容，不要解释你的过程。`;
 
 function buildDefaultAi(svc, log) {
-    return async ({ system = SYS, prompt, maxChars = 8000, signal }) => {
+    return async ({ system = SYS, prompt, maxChars = 8000, signal, model }) => {
         const brain = svc.brain;
         const rt = brain.runtimeForTurn();
         if (rt.kind === "error") throw Object.assign(new Error(rt.error), { status: 503 });
@@ -27,7 +28,7 @@ function buildDefaultAi(svc, log) {
         }
         let text = "";
         const out = await runApiChat({
-            baseUrl: rt.baseUrl, apiKey: rt.provider.apiKey, model: rt.model,
+            baseUrl: rt.baseUrl, apiKey: rt.provider.apiKey, model: model || rt.model,
             messages: [{ role: "system", content: system }, { role: "user", content: prompt }],
             signal: signal || AbortSignal.timeout(300000),
             onDelta: (t) => { text += t; },
@@ -413,6 +414,22 @@ ${target.content.slice(0, 12000)}
     const runSkillTests = (skillName) => nl.runSkillTests(db, skillName);
     const learningOverview = (novelId) => nl.overview(db, novelId);
 
+    /* ───────── Phase 4：质量评估 / Skill 自测 / 模型对比 / Dreaming / 成长记录 ───────── */
+    const qualityReports = (novelId, chapterId) => ng.qualityReports(db, novelId, chapterId);
+    const evaluateQuality = (novelId, chapterId) => ng.evaluateChapterQuality(db, novelId, chapterId, ai);
+    const runSkillTestSuite = (skillName) => ng.runSkillTestSuite(db, skillName);
+    const runAllSkillTests = () => ng.runAllSkillTests(db);
+    const skillTestHistory = (skillName) => ng.skillTestHistory(db, skillName);
+    const comparisons = (novelId) => ng.comparisons(db, novelId);
+    const getComparison = (novelId, id) => ng.getComparison(db, novelId, id);
+    const compareModels = (novelId, input) => ng.compareModels(db, novelId, input, ai, ctx.novelCompareAi);
+    const selectComparisonItem = (novelId, cid, itemId, approved) => ng.selectComparisonItem(db, novelId, cid, itemId, approved);
+    const dreamingLogs = (novelId) => ng.dreamingLogs(db, novelId);
+    const runDreaming = (novelId) => ng.runDreaming(db, novelId, ai);
+    const growthOverview = (novelId) => ng.growthOverview(db, novelId);
+    const growthSnapshots = (novelId) => ng.growthSnapshots(db, novelId);
+    const saveGrowthSnapshot = (novelId) => ng.saveGrowthSnapshot(db, novelId);
+
     return {
         ai, emit,
         list, get, create, update, archive, unarchive, remove,
@@ -431,6 +448,9 @@ ${target.content.slice(0, 12000)}
         techniques, addTechnique, deleteTechnique,
         feedback, captureFeedback, learning, extractLearning, setLearningStatus, rollbackLearning,
         draftSkillImprovement, applySkillImprovement, runSkillTests, learningOverview,
+        qualityReports, evaluateQuality, runSkillTestSuite, runAllSkillTests, skillTestHistory,
+        comparisons, getComparison, compareModels, selectComparisonItem,
+        dreamingLogs, runDreaming, growthOverview, growthSnapshots, saveGrowthSnapshot,
         revisionTask: (novelId, id) => ns.getRevisionTask(db, id, novelId),
         events: (novelId, afterId) => ns.listNovelEvents(db, novelId, { afterId }),
     };

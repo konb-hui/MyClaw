@@ -21,7 +21,7 @@ const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").a
 for (const t of ["devices", "auth_tokens", "conversations", "messages", "tasks", "task_events", "notification_events", "outbox_events", "audit_log", "login_attempts"]) {
     ok(`表 ${t} 存在`, tables.includes(t));
 }
-ok("schema_version=4", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "4");
+ok("schema_version=5", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "5");
 ok("messages 有 status 列", db.prepare("PRAGMA table_info(messages)").all().some((c) => c.name === "status"));
 ok("tasks 有 user_id 列", db.prepare("PRAGMA table_info(tasks)").all().some((c) => c.name === "user_id"));
 ok("(task_id,seq) 唯一索引", db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_task_events_unique'").get() !== undefined);

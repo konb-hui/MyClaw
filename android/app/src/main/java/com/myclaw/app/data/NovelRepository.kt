@@ -108,6 +108,20 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun applySkillImprovement(id: String, lid: String, approved: Boolean) = safe { api.applySkillImprovement(id, lid, LearningStatusRequest("applied", approved)) }
     suspend fun skillTests(skill: String) = safe { api.skillTests(skill).result }
 
+    /* ───────── Phase 4 ───────── */
+    suspend fun growth(id: String) = safe { api.growth(id) }
+    suspend fun saveGrowthSnapshot(id: String) = safe { api.saveGrowthSnapshot(id).snapshot }
+    suspend fun qualityReports(id: String, chapterId: String? = null) = safe { api.qualityReports(id, chapterId).reports }
+    suspend fun evaluateQuality(id: String, chapterId: String) = safe { api.evaluateQuality(id, QualityEvaluateRequest(chapterId)).report }
+    suspend fun skillTestSuite(skill: String? = null) = safe { api.skillTestSuite(skill) }
+    suspend fun runAllSkillTests() = safe { api.runAllSkillTests().result }
+    suspend fun comparisons(id: String) = safe { api.comparisons(id).comparisons }
+    suspend fun compareModels(id: String, body: CompareRequest) = safe { api.compareModels(id, body).comparison }
+    suspend fun selectComparison(id: String, cid: String, itemId: String, approved: Boolean = true) =
+        safe { api.selectComparison(id, cid, CompareSelectRequest(itemId, approved)) }
+    suspend fun dreamingLogs(id: String) = safe { api.dreamingLogs(id).logs }
+    suspend fun runDreaming(id: String) = safe { api.runDreaming(id).log }
+
     /* ───────── 阅读器本地偏好与书签 ───────── */
 
     data class ReaderPrefs(val fontSize: Float = 18f, val lineHeight: Float = 1.7f, val background: String = "paper")

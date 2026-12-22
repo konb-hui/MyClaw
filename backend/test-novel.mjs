@@ -32,6 +32,14 @@ const fakeAi = async ({ prompt }) => {
     if (prompt.includes("小说 Skill 维护助手")) return JSON.stringify([
         { skill_name: "chapter-writer", issue: "局部改写易漏段", suggestion: "增加目标段落校验步骤", test_case: "跑多段正文局部改写" },
     ]);
+    if (prompt.includes("小说写作质量评估员")) return JSON.stringify({
+        overall: 4, dimensions: { 情节推进: 4, 人物塑造: 3, 节奏控制: 4, 语言表达: 4, 阅读体验: 4 },
+        issues: ["对话略少"], suggestions: ["补一段人物互动"],
+    });
+    if (prompt.includes("后台整理助手")) return JSON.stringify({
+        summary: "创作节奏稳定，仍需回收伏笔",
+        suggestions: [{ kind: "consistency", content: "检查旧戒指伏笔", reason: "伏笔表仍有未回收项" }],
+    });
     return aiReply;
 };
 
@@ -220,6 +228,63 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.equal(nv.runSkillTests("chapter-writer").passed, true);
     assert.ok(nv.learningOverview(novelId).feedback_total >= 2);
     console.log("  ok 反馈提取/审批/回滚 + Skill 改进草稿 + 自测");
+
+    // 9g. Phase 4：写作质量评估（只出报告，不改正文）
+    const verBeforeQuality = nv.versions(novelId, ch.id).length;
+    const q = await nv.evaluateQuality(novelId, ch.id);
+    assert.equal(q.overall, 4);
+    assert.ok(q.metrics.chars > 0);
+    assert.equal(q.mode, "ai+local");
+    assert.equal(nv.qualityReports(novelId, ch.id).length, 1);
+    assert.equal(nv.versions(novelId, ch.id).length, verBeforeQuality);
+    console.log("  ok 质量评估指标 + 维度评分 + 不改正文");
+
+    // 9h. Phase 4：Skill 自动测试套件
+    const suite = nv.runSkillTestSuite("chapter-writer");
+    assert.ok(suite.checks.length >= 9);
+    assert.equal(suite.passed, true);
+    assert.equal(nv.skillTestHistory("chapter-writer").length, 1);
+    const suiteAll = nv.runAllSkillTests();
+    assert.equal(suiteAll.total, 1);
+    assert.equal(suiteAll.passed, 1);
+    console.log("  ok Skill 自动测试套件 + 全量测试 + 结果留痕");
+
+    // 9i. Phase 4：多模型写作对比 + 采纳审批闸
+    aiReply = "模型试写正文：雨落下来，她抬起了头。";
+    const cmp = await nv.compareModels(novelId, {
+        chapter_id: ch.id, models: ["model-a", "model-b"], prompt: "写一段雨夜试写",
+    });
+    assert.equal(cmp.items.length, 2);
+    assert.ok(cmp.items.every((x) => x.ok && x.metrics.chars > 0));
+    const item = cmp.items[0];
+    assert.throws(() => nv.selectComparisonItem(novelId, cmp.id, item.id, false), /批准/);
+    const adopted = nv.selectComparisonItem(novelId, cmp.id, item.id, true);
+    assert.equal(adopted.model, item.model);
+    assert.equal(nv.version(novelId, adopted.version_id).source, "ai_compare");
+    console.log("  ok 多模型对比 + 采纳需批准且不覆盖原稿");
+
+    // 9j. Phase 4：Dreaming 后台整理（候选建议，不动正文与经验状态）
+    const verBeforeDream = nv.versions(novelId, ch.id).length;
+    const dream = await nv.runDreaming(novelId);
+    assert.equal(dream.mode, "ai");
+    assert.ok(dream.suggestions.length > 0);
+    assert.ok(dream.suggestions.every((s) => s.status === "candidate"));
+    assert.equal(nv.versions(novelId, ch.id).length, verBeforeDream);
+    assert.equal(nv.dreamingLogs(novelId).length, 1);
+    console.log("  ok Dreaming 后台整理 + 候选建议 + 不自动应用");
+
+    // 9k. Phase 4：长期成长记录与快照
+    const growth = nv.growthOverview(novelId);
+    assert.ok(growth.chapters >= 1 && growth.total_chars > 0);
+    assert.equal(growth.quality_count, 1);
+    assert.ok(growth.skill_test_count >= 1);
+    assert.equal(growth.dreaming_count, 1);
+    assert.equal(growth.comparison_count, 1);
+    const snap = nv.saveGrowthSnapshot(novelId);
+    assert.ok(snap.stats.total_chars > 0);
+    assert.equal(nv.growthSnapshots(novelId).length, 1);
+    assert.equal(nv.saveGrowthSnapshot(novelId).id, snap.id); // 一分钟内不重复打点
+    console.log("  ok 长期成长总览 + 快照去重");
 
     // 10. 归档不永久删除
     assert.ok(nv.archive(novelId, uid).archived_at);

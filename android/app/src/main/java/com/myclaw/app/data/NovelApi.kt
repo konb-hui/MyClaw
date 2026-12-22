@@ -198,4 +198,38 @@ interface NovelApi {
 
     @GET("api/novel-learning/skill-tests")
     suspend fun skillTests(@Query("skill") skill: String): com.myclaw.app.data.SkillTestsResponse
+
+    /* Phase 4：质量评估 / Skill 自测 / 多模型对比 / Dreaming / 长期成长 */
+    @GET("api/novels/{id}/growth")
+    suspend fun growth(@Path("id") id: String): GrowthResponse
+
+    @POST("api/novels/{id}/growth/snapshot")
+    suspend fun saveGrowthSnapshot(@Path("id") id: String): GrowthSnapshotResponse
+
+    @GET("api/novels/{id}/quality")
+    suspend fun qualityReports(@Path("id") id: String, @Query("chapter_id") chapterId: String? = null): QualityReportsResponse
+
+    @POST("api/novels/{id}/quality/evaluate")
+    suspend fun evaluateQuality(@Path("id") id: String, @Body body: QualityEvaluateRequest): QualityEvaluateResponse
+
+    @GET("api/novel-growth/skill-tests")
+    suspend fun skillTestSuite(@Query("skill") skill: String? = null): SkillTestSuiteResponse
+
+    @POST("api/novel-growth/skill-tests/run-all")
+    suspend fun runAllSkillTests(): SkillTestAllResponse
+
+    @GET("api/novels/{id}/compare")
+    suspend fun comparisons(@Path("id") id: String): ComparisonsResponse
+
+    @POST("api/novels/{id}/compare")
+    suspend fun compareModels(@Path("id") id: String, @Body body: CompareRequest): CompareResponse
+
+    @POST("api/novels/{id}/compare/{cid}/select")
+    suspend fun selectComparison(@Path("id") id: String, @Path("cid") cid: String, @Body body: CompareSelectRequest): CompareSelectResponse
+
+    @GET("api/novels/{id}/dreaming")
+    suspend fun dreamingLogs(@Path("id") id: String): DreamingLogsResponse
+
+    @POST("api/novels/{id}/dreaming/run")
+    suspend fun runDreaming(@Path("id") id: String): DreamingRunResponse
 }

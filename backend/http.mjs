@@ -1020,6 +1020,70 @@ export function createHttpRoutes(svc, ctx) {
                     try { return send(res, 200, nv.applySkillImprovement(id, decodeURIComponent(mm[2]), body.approved === true)), true; }
                     catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
                 }
+
+                /* Phase 4：质量评估 / Skill 自动测试 / 多模型对比 / Dreaming / 长期成长 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/growth$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { overview: nv.growthOverview(id), snapshots: nv.growthSnapshots(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/growth\/snapshot$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 201, { snapshot: nv.saveGrowthSnapshot(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/quality$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { reports: nv.qualityReports(id, url.searchParams.get("chapter_id") || null) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/quality\/evaluate$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try { return send(res, 200, { report: await nv.evaluateQuality(id, str(body.chapter_id, 100)) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && p === "/api/novel-growth/skill-tests") {
+                    const skill = url.searchParams.get("skill");
+                    if (skill) return send(res, 200, { result: nv.runSkillTestSuite(skill), history: nv.skillTestHistory(skill) }), true;
+                    return send(res, 200, { result: nv.runAllSkillTests(), history: nv.skillTestHistory() }), true;
+                }
+                if (m === "POST" && p === "/api/novel-growth/skill-tests/run-all") {
+                    return send(res, 200, { result: nv.runAllSkillTests() }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/compare$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { comparisons: nv.comparisons(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/compare$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try { return send(res, 200, { comparison: await nv.compareModels(id, body) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/compare\/([^/]+)\/select$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        return send(res, 200, nv.selectComparisonItem(id, decodeURIComponent(mm[2]), str(body.item_id, 100), body.approved === true)), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/dreaming$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { logs: nv.dreamingLogs(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/dreaming\/run$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    try { return send(res, 200, { log: await nv.runDreaming(id) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
             }
 
             return fail(res, 404, "接口不存在", { code: "not_found" }), true;

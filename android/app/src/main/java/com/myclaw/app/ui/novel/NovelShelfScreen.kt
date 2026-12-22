@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
@@ -66,6 +67,7 @@ fun NovelShelfScreen(
     onOpen: (String) -> Unit,
     onSkills: () -> Unit,
     onResearch: () -> Unit,
+    onGrowth: () -> Unit,
 ) {
     val novels by vm.novels.collectAsStateWithLifecycle()
     val loading by vm.shelfLoading.collectAsStateWithLifecycle()
@@ -86,6 +88,7 @@ fun NovelShelfScreen(
                 TopAppBar(
                     title = { Text("小说工作室") },
                     actions = {
+                        IconButton(onClick = onGrowth) { Icon(Icons.Filled.TrendingUp, "持续成长") }
                         IconButton(onClick = onResearch) { Icon(Icons.Filled.School, "研究与学习") }
                         IconButton(onClick = onSkills) { Icon(Icons.Filled.AutoAwesome, "Skill 库") }
                         IconButton(onClick = { showSearch = !showSearch }) { Icon(Icons.Filled.Search, "搜索") }
