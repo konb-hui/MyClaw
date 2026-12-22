@@ -119,10 +119,10 @@ interface NovelApi {
     suspend fun novelSkills(): NovelSkillsResponse
 
     @POST("api/novel-skills/install")
-    suspend fun installSkill(@Body body: NovelSkillInstallRequest): NovelSkillDto
+    suspend fun installSkill(@Body body: NovelSkillInstallRequest): NovelSkillResponse
 
     @POST("api/novel-skills/{sid}/{action}")
-    suspend fun skillAction(@Path("sid") sid: String, @Path("action") action: String): NovelSkillDto
+    suspend fun skillAction(@Path("sid") sid: String, @Path("action") action: String): NovelSkillResponse
 
     /* 研究 */
     @GET("api/novels/{id}/research")
@@ -130,4 +130,29 @@ interface NovelApi {
 
     @POST("api/novels/{id}/research")
     suspend fun addResearch(@Path("id") id: String, @Body body: ResearchAddRequest): ResearchSourceDto
+
+    /* Phase 2：连贯性 / 伏笔 / 时间线 / 摘要 */
+    @GET("api/novels/{id}/consistency")
+    suspend fun consistencyReports(@Path("id") id: String): ConsistencyReportsResponse
+
+    @POST("api/novels/{id}/consistency/check")
+    suspend fun checkConsistency(@Path("id") id: String, @Body body: CheckRequest = CheckRequest()): CheckResponse
+
+    @GET("api/novels/{id}/foreshadows")
+    suspend fun foreshadows(@Path("id") id: String, @Query("status") status: String? = null): ForeshadowsResponse
+
+    @POST("api/novels/{id}/foreshadows")
+    suspend fun addForeshadow(@Path("id") id: String, @Body body: ForeshadowCreateRequest): ForeshadowResponse
+
+    @PATCH("api/novels/{id}/foreshadows/{fid}")
+    suspend fun patchForeshadow(@Path("id") id: String, @Path("fid") fid: String, @Body body: ForeshadowStatusRequest): SimpleNovelOk
+
+    @GET("api/novels/{id}/timeline")
+    suspend fun timeline(@Path("id") id: String): TimelineResponse
+
+    @POST("api/novels/{id}/timeline")
+    suspend fun addTimeline(@Path("id") id: String, @Body body: TimelineCreateRequest): TimelineCreateResponse
+
+    @POST("api/novels/{id}/chapters/{cid}/summarize")
+    suspend fun summarize(@Path("id") id: String, @Path("cid") cid: String): SummaryResponse
 }

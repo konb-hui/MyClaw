@@ -62,7 +62,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.encodeToString
 
-private val tabs = listOf("企划", "人物", "大纲", "章节", "批注")
+private val tabs = listOf("企划", "人物", "大纲", "章节", "批注", "工具")
 private val prettyJson = Json { prettyPrint = true; ignoreUnknownKeys = true }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,6 +80,7 @@ fun NovelDetailScreen(
     val relations by vm.relations.collectAsStateWithLifecycle()
     val outlines by vm.outlines.collectAsStateWithLifecycle()
     val chapters by vm.chapters.collectAsStateWithLifecycle()
+    val chapter by vm.chapter.collectAsStateWithLifecycle()
     val annotations by vm.annotations.collectAsStateWithLifecycle()
     val loading by vm.detailLoading.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
@@ -127,6 +128,8 @@ fun NovelDetailScreen(
         Box(Modifier.fillMaxSize().padding(pad)) {
         if (loading && novel == null) {
             CircularProgressIndicator(Modifier.align(Alignment.Center))
+        } else if (tab == 5) {
+            NovelToolsTab(vm, novelId, chapter?.id)
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),

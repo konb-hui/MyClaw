@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -62,6 +63,7 @@ import com.myclaw.app.ui.formatDayTime
 fun NovelShelfScreen(
     vm: NovelViewModel,
     onOpen: (String) -> Unit,
+    onSkills: () -> Unit,
 ) {
     val novels by vm.novels.collectAsStateWithLifecycle()
     val loading by vm.shelfLoading.collectAsStateWithLifecycle()
@@ -82,6 +84,7 @@ fun NovelShelfScreen(
                 TopAppBar(
                     title = { Text("小说工作室") },
                     actions = {
+                        IconButton(onClick = onSkills) { Icon(Icons.Filled.AutoAwesome, "Skill 库") }
                         IconButton(onClick = { showSearch = !showSearch }) { Icon(Icons.Filled.Search, "搜索") }
                         IconButton(onClick = {
                             vm.showArchived = !vm.showArchived

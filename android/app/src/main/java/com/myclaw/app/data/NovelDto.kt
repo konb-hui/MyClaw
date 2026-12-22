@@ -222,13 +222,100 @@ data class NovelSkillDto(
     val version: String? = null,
     val description: String? = null,
     val source: String? = null,
+    @SerialName("source_path") val sourcePath: String? = null,
     val manifest: JsonElement? = null,
     val enabled: Boolean = true,
     val permission: String = "text",
     val approved: Boolean = false,
 )
-@Serializable data class NovelSkillsResponse(val skills: List<NovelSkillDto> = emptyList())
-@Serializable data class NovelSkillInstallRequest(val name: String, val version: String? = null, val description: String? = null, val source: String? = null, val manifest: JsonObject? = null, val permission: String = "text", val approved: Boolean = false)
+@Serializable
+data class RecommendedSkillDto(
+    val name: String,
+    val version: String? = null,
+    val description: String? = null,
+    val scenario: String? = null,
+    @SerialName("input_format") val inputFormat: String? = null,
+    @SerialName("output_format") val outputFormat: String? = null,
+    val steps: List<String> = emptyList(),
+    val rules: List<String> = emptyList(),
+    val source: String? = null,
+    val permission: String = "text",
+    val installed: Boolean = false,
+    @SerialName("installed_id") val installedId: String? = null,
+    val enabled: Boolean = false,
+)
+@Serializable data class NovelSkillResponse(val skill: NovelSkillDto)
+@Serializable data class NovelSkillsResponse(val skills: List<NovelSkillDto> = emptyList(), val recommended: List<RecommendedSkillDto> = emptyList())
+@Serializable data class NovelSkillInstallRequest(val name: String, val version: String? = null, val description: String? = null, val source: String? = null, val manifest: JsonObject? = null, val permission: String = "text", val approved: Boolean = false, @SerialName("source_path") val sourcePath: String? = null)
+
+/* ───────────── Phase 2：连贯性 / 伏笔 / 时间线 ───────────── */
+
+@Serializable
+data class ConsistencyItemDto(
+    val level: String = "suggestion",
+    val category: String? = null,
+    val location: String? = null,
+    val description: String,
+    val suggestion: String? = null,
+)
+@Serializable
+data class ConsistencyCountsDto(
+    val error: Int = 0,
+    @SerialName("high_risk") val highRisk: Int = 0,
+    @SerialName("needs_confirm") val needsConfirm: Int = 0,
+    val suggestion: Int = 0,
+)
+@Serializable
+data class ConsistencySummaryDto(
+    val counts: ConsistencyCountsDto = ConsistencyCountsDto(),
+    @SerialName("aiError") val aiError: String? = null,
+    val mode: String? = null,
+)
+@Serializable
+data class ConsistencyReportDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("chapter_id") val chapterId: String? = null,
+    val scope: String = "novel",
+    val items: List<ConsistencyItemDto> = emptyList(),
+    val summary: ConsistencySummaryDto = ConsistencySummaryDto(),
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class ConsistencyReportsResponse(val reports: List<ConsistencyReportDto> = emptyList())
+@Serializable data class CheckRequest(@SerialName("chapter_id") val chapterId: String? = null)
+@Serializable data class CheckResponse(val report: ConsistencyReportDto)
+
+@Serializable
+data class ForeshadowDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("chapter_id") val chapterId: String? = null,
+    val title: String,
+    val detail: String? = null,
+    val status: String = "open",
+    @SerialName("target_chapter_no") val targetChapterNo: Int? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class ForeshadowsResponse(val foreshadows: List<ForeshadowDto> = emptyList())
+@Serializable data class ForeshadowResponse(val foreshadow: ForeshadowDto)
+@Serializable data class ForeshadowCreateRequest(val title: String, val detail: String? = null, @SerialName("chapter_id") val chapterId: String? = null, @SerialName("target_chapter_no") val targetChapterNo: Int? = null)
+@Serializable data class ForeshadowStatusRequest(val status: String)
+
+@Serializable
+data class TimelineEventDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String,
+    @SerialName("chapter_id") val chapterId: String? = null,
+    @SerialName("chapter_no") val chapterNo: Int? = null,
+    @SerialName("event_time") val eventTime: String? = null,
+    val title: String,
+    val detail: String? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+)
+@Serializable data class TimelineResponse(val events: List<TimelineEventDto> = emptyList())
+@Serializable data class TimelineCreateRequest(val title: String, @SerialName("event_time") val eventTime: String? = null, val detail: String? = null, @SerialName("chapter_no") val chapterNo: Int? = null)
+@Serializable data class TimelineCreateResponse(val event: TimelineEventDto)
+@Serializable data class SummaryResponse(val summary: String? = null, val meta: JsonElement? = null, val synced: JsonElement? = null)
 
 @Serializable
 data class ResearchSourceDto(

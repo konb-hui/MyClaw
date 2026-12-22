@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -356,6 +356,45 @@ CREATE TABLE IF NOT EXISTS novel_learning_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_learning_novel ON novel_learning_logs(novel_id, category);
 
+-- Phase 2：连贯性检查报告（只报告，不改正文）
+CREATE TABLE IF NOT EXISTS novel_consistency_reports (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    scope           TEXT NOT NULL DEFAULT 'novel',  -- novel | chapter
+    items           TEXT NOT NULL,                  -- JSON 数组：{level,category,location,description,suggestion}
+    summary         TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_creports_novel ON novel_consistency_reports(novel_id, created_at);
+
+-- Phase 2：伏笔追踪
+CREATE TABLE IF NOT EXISTS novel_foreshadows (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    title           TEXT NOT NULL,
+    detail          TEXT,
+    status          TEXT NOT NULL DEFAULT 'open',   -- open | resolved | abandoned
+    target_chapter_no INTEGER,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_foreshadows_novel ON novel_foreshadows(novel_id, status);
+
+-- Phase 2：时间线事件
+CREATE TABLE IF NOT EXISTS novel_timeline_events (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    chapter_no      INTEGER,
+    event_time      TEXT,
+    title           TEXT NOT NULL,
+    detail          TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_timeline_novel ON novel_timeline_events(novel_id, chapter_no);
+
 -- 小说事件（WS 广播用的领域事件留痕）
 CREATE TABLE IF NOT EXISTS novel_events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -397,8 +436,12 @@ export function openDb(dbPath, { log = () => {} } = {}) {
     return db;
 }
 
-/** v1 → v2 → v3：消息状态、任务归属、登录限流持久化；v3 新增 Novel Studio 表。 */
+/** v1 → v2 → v3 → v4：消息状态、任务归属、登录限流；v3 Novel Studio；v4 连贯性/伏笔/时间线。 */
 function migrate(db, from, log) {
+    if (from < 4) {
+        // Phase 2 三张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 补齐，无旧数据需要回填。
+        log("[myclaw] 迁移 v3→v4：连贯性报告 / 伏笔 / 时间线表已就位（未动现有数据）");
+    }
     if (from < 3) {
         // Novel Studio 的 15 张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 在 openDb 时统一补齐，
         // 这里只做需要「迁移旧数据」的增量处理。新表为空，无需回填。

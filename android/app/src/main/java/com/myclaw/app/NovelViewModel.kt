@@ -12,8 +12,16 @@ import com.myclaw.app.data.ChapterPatchRequest
 import com.myclaw.app.data.CharacterDto
 import com.myclaw.app.data.CharacterSaveRequest
 import com.myclaw.app.data.NovelDto
+import com.myclaw.app.data.CheckRequest
+import com.myclaw.app.data.ConsistencyReportDto
+import com.myclaw.app.data.ForeshadowCreateRequest
+import com.myclaw.app.data.ForeshadowDto
 import com.myclaw.app.data.NovelPatchRequest
 import com.myclaw.app.data.NovelRepository
+import com.myclaw.app.data.NovelSkillDto
+import com.myclaw.app.data.RecommendedSkillDto
+import com.myclaw.app.data.TimelineCreateRequest
+import com.myclaw.app.data.TimelineEventDto
 import com.myclaw.app.data.OutlineDto
 import com.myclaw.app.data.OutlineSaveRequest
 import com.myclaw.app.data.RelationDto
@@ -66,6 +74,17 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     val versions: StateFlow<List<VersionDto>> = _versions.asStateFlow()
     val _annotations = MutableStateFlow<List<AnnotationDto>>(emptyList())
     val annotations: StateFlow<List<AnnotationDto>> = _annotations.asStateFlow()
+
+    val _recommendedSkills = MutableStateFlow<List<RecommendedSkillDto>>(emptyList())
+    val recommendedSkills: StateFlow<List<RecommendedSkillDto>> = _recommendedSkills.asStateFlow()
+    val _installedSkills = MutableStateFlow<List<NovelSkillDto>>(emptyList())
+    val installedSkills: StateFlow<List<NovelSkillDto>> = _installedSkills.asStateFlow()
+    val _reports = MutableStateFlow<List<ConsistencyReportDto>>(emptyList())
+    val reports: StateFlow<List<ConsistencyReportDto>> = _reports.asStateFlow()
+    val _foreshadows = MutableStateFlow<List<ForeshadowDto>>(emptyList())
+    val foreshadows: StateFlow<List<ForeshadowDto>> = _foreshadows.asStateFlow()
+    val _timeline = MutableStateFlow<List<TimelineEventDto>>(emptyList())
+    val timeline: StateFlow<List<TimelineEventDto>> = _timeline.asStateFlow()
 
     val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -295,6 +314,83 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
         repo.deleteAnnotation(id, aid)
             .onSuccess { _annotations.value = _annotations.value.filter { it.id != aid } }
             .onFailure { fail(it) }
+    }
+
+    /* ───────── Phase 2 ───────── */
+
+    fun loadSkills() = viewModelScope.launch {
+        repo.novelSkills()
+            .onSuccess {
+                _recommendedSkills.value = it.recommended
+                _installedSkills.value = it.skills
+            }
+            .onFailure { fail(it, "Skill 列表加载失败") }
+    }
+
+    fun installSkill(name: String, approved: Boolean = false) = viewModelScope.launch {
+        _busy.value = true
+        repo.installSkill(com.myclaw.app.data.NovelSkillInstallRequest(name = name, approved = approved))
+            .onSuccess { loadSkills(); _toast.tryEmit("已安装 $name") }
+            .onFailure { fail(it, "安装失败") }
+        _busy.value = false
+    }
+
+    fun skillAction(sid: String, action: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.skillAction(sid, action)
+            .onSuccess { loadSkills(); _toast.tryEmit("${action} 成功") }
+            .onFailure { fail(it) }
+        _busy.value = false
+    }
+
+    fun loadPhase2(novelId: String) = viewModelScope.launch {
+        repo.consistencyReports(novelId).onSuccess { _reports.value = it }
+        repo.foreshadows(novelId).onSuccess { _foreshadows.value = it }
+        repo.timeline(novelId).onSuccess { _timeline.value = it }
+    }
+
+    fun runConsistencyCheck(novelId: String, chapterId: String? = null) = viewModelScope.launch {
+        _busy.value = true
+        repo.checkConsistency(novelId, chapterId)
+            .onSuccess { r ->
+                _reports.value = listOf(r) + _reports.value.filter { it.id != r.id }
+                repo.foreshadows(novelId).onSuccess { _foreshadows.value = it }
+                repo.timeline(novelId).onSuccess { _timeline.value = it }
+                val c = r.summary.counts
+                _toast.tryEmit("检查完成：确定错误 ${c.error}、高风险 ${c.highRisk}")
+            }
+            .onFailure { fail(it, "检查失败") }
+        _busy.value = false
+    }
+
+    fun addForeshadow(novelId: String, title: String, detail: String?) = viewModelScope.launch {
+        repo.addForeshadow(novelId, ForeshadowCreateRequest(title = title, detail = detail))
+            .onSuccess { _foreshadows.value = listOf(it) + _foreshadows.value; _toast.tryEmit("伏笔已记下") }
+            .onFailure { fail(it) }
+    }
+
+    fun setForeshadowStatus(novelId: String, fid: String, status: String) = viewModelScope.launch {
+        repo.patchForeshadow(novelId, fid, status)
+            .onSuccess { _foreshadows.value = _foreshadows.value.map { if (it.id == fid) it.copy(status = status) else it } }
+            .onFailure { fail(it) }
+    }
+
+    fun addTimeline(novelId: String, title: String, eventTime: String?, detail: String?) = viewModelScope.launch {
+        repo.addTimeline(novelId, TimelineCreateRequest(title = title, eventTime = eventTime, detail = detail))
+            .onSuccess { _timeline.value = _timeline.value + it; _toast.tryEmit("时间线已记下") }
+            .onFailure { fail(it) }
+    }
+
+    fun summarizeChapter(novelId: String, cid: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.summarize(novelId, cid)
+            .onSuccess { r ->
+                _toast.tryEmit(r.summary?.let { "摘要已保存：$it" } ?: "摘要已保存")
+                loadChapter(novelId, cid)
+                loadPhase2(novelId)
+            }
+            .onFailure { fail(it, "摘要失败") }
+        _busy.value = false
     }
 
     /** 提交批注给 AI 修改；结果返回给界面显示原文/修改稿/差异/理由。 */

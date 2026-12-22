@@ -822,20 +822,87 @@ export function createHttpRoutes(svc, ctx) {
 
                 /* Skill 库 */
                 if (m === "GET" && p === "/api/novel-skills") {
-                    return send(res, 200, { skills: nv.skills() }), true;
+                    return send(res, 200, { skills: nv.skills(), recommended: nv.recommendedSkills() }), true;
                 }
                 if (m === "POST" && p === "/api/novel-skills/install") {
                     let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                     if (!str(body.name, 80)) return fail(res, 400, "Skill 名不能为空"), true;
-                    // 可执行插件必须显式批准，绝不静默安装执行
-                    if (body.permission === "executable" && !body.approved) return fail(res, 403, "可执行 Skill 需要显式批准", { code: "approval_required" }), true;
-                    return send(res, 200, { skill: nv.installSkill(body) }), true;
+                    try {
+                        return send(res, 200, { skill: nv.installSkill(body) }), true;
+                    } catch (e) {
+                        return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true;
+                    }
                 }
-                mm = /^\/api\/novel-skills\/([^/]+)\/(enable|disable|uninstall)$/.exec(p);
+                mm = /^\/api\/novel-skills\/([^/]+)\/(enable|disable|uninstall|upgrade)$/.exec(p);
                 if (mm && m === "POST") {
                     const sid = decodeURIComponent(mm[1]), act = mm[2];
                     if (act === "uninstall") return send(res, 200, { ok: nv.uninstallSkill(sid) }), true;
-                    return send(res, 200, { skill: nv.toggleSkill(sid, act === "enable") }), true;
+                    if (act === "upgrade") {
+                        const s = nv.upgradeSkill(sid);
+                        if (!s) return fail(res, 404, "Skill 不存在"), true;
+                        return send(res, 200, { skill: s }), true;
+                    }
+                    const s = nv.toggleSkill(sid, act === "enable");
+                    if (!s) return fail(res, 404, "Skill 不存在"), true;
+                    return send(res, 200, { skill: s }), true;
+                }
+
+                /* Phase 2：连贯性检查 / 伏笔 / 时间线 / 摘要 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/consistency$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { reports: nv.consistencyReports(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/consistency\/check$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const report = await nv.consistencyCheck(id, body.chapter_id || null);
+                        return send(res, 200, { report }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/foreshadows$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    const st = url.searchParams.get("status");
+                    return send(res, 200, { foreshadows: nv.foreshadows(id, st) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/foreshadows$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    try { return send(res, 201, { foreshadow: nv.addForeshadow(id, body) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/foreshadows\/([^/]+)$/.exec(p);
+                if (mm && m === "PATCH") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    try {
+                        if (!nv.setForeshadowStatus(id, decodeURIComponent(mm[2]), str(body.status, 20)))
+                            return fail(res, 404, "伏笔不存在"), true;
+                        return send(res, 200, { ok: true }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/timeline$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { events: nv.timeline(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/timeline$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    try { return send(res, 201, { event: nv.addTimelineEvent(id, body) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/chapters\/[^/]+\/summarize$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), cid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    try { return send(res, 200, await nv.summarize(id, cid)), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message), true; }
                 }
 
                 /* 研究中心 */

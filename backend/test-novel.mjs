@@ -6,15 +6,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createMyClaw } from "./index.mjs";
-
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myclaw-novel-"));
+const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "myclaw-skills-"));
+process.env.MYCLAW_NOVEL_SKILLS_HOME = path.join(skillDir, ".myclaw", "novel-skills");
+const { createMyClaw } = await import("./index.mjs");
+
 const dbPath = path.join(dir, "test.db");
 const events = [];
 
 let aiReply = "";
 const fakeAi = async ({ prompt }) => {
     if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");
+    if (prompt.includes("只输出 JSON 数组")) return JSON.stringify([
+        { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
+    ]);
+    if (prompt.includes("结构化摘要")) return JSON.stringify({
+        摘要: "两人初次相遇并交换信物", 重要剧情事件: ["初次相遇"], 新增伏笔: ["一枚旧戒指"], 时间线: ["雨夜"],
+    });
     return aiReply;
 };
 
@@ -133,6 +141,40 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.ok(nv.events(novelId, 0).length > 0);
     console.log("  ok 事件留痕");
 
+    // 9b. Phase 2：Skill 推荐/安装/Agent 发现/停用/非法路径/可执行审批
+    assert.equal(nv.recommendedSkills().length, 11);
+    const sk = nv.installSkill({ name: "chapter-writer" });
+    assert.equal(sk.enabled, true);
+    assert.equal(sk.permission, "text");
+    const inv = (await import("./agentapi.mjs")).createAgentApi({ home: skillDir, log: () => {} }).inventory();
+    assert.ok(inv.skills.some((x) => x.name === "chapter-writer"), "安装后现有 Agent 应能发现");
+    nv.toggleSkill(sk.id, false);
+    const inv2 = (await import("./agentapi.mjs")).createAgentApi({ home: skillDir, log: () => {} }).inventory();
+    assert.ok(!inv2.skills.some((x) => x.name === "chapter-writer"), "停用后 Agent 不应再发现");
+    nv.toggleSkill(sk.id, true);
+    assert.throws(() => nv.installSkill({ name: "../evil" }), /非法/);
+    assert.throws(() => nv.installSkill({ name: "evil-plugin", permission: "executable" }), /批准/);
+    assert.throws(() => nv.installSkill({ name: "safe-name", source_path: "C:/Windows/System32" }), /路径/);
+    console.log("  ok Skill 11 个推荐 + 安装/停用/路径防护/可执行审批");
+
+    // 9c. Phase 2：自动摘要 + 伏笔/时间线同步
+    const sum = await nv.summarize(novelId, ch.id);
+    assert.equal(sum.summary, "两人初次相遇并交换信物");
+    assert.ok(nv.foreshadows(novelId).some((f) => f.title === "一枚旧戒指"));
+    assert.ok(nv.timeline(novelId).some((t) => t.title === "雨夜"));
+    nv.setForeshadowStatus(novelId, nv.foreshadows(novelId)[0].id, "resolved");
+    assert.ok(nv.foreshadows(novelId, "resolved").length >= 1);
+    console.log("  ok 自动摘要 + 伏笔/时间线同步");
+
+    // 9d. Phase 2：连贯性检查（分级报告，不自动改正文）
+    const beforeCheck = nv.versions(novelId, ch.id).length;
+    const report = await nv.consistencyCheck(novelId);
+    assert.ok(report.items.some((x) => x.level === "high_risk"));
+    assert.equal(report.summary.mode, "ai+local");
+    assert.equal(nv.versions(novelId, ch.id).length, beforeCheck);
+    assert.equal(nv.consistencyReports(novelId).length, 1);
+    console.log("  ok 连贯性检查分级报告 + 不修改正文");
+
     // 10. 归档不永久删除
     assert.ok(nv.archive(novelId, uid).archived_at);
     assert.equal(nv.list(uid, { includeArchived: false }).length, 0);
@@ -141,5 +183,6 @@ ok("归属隔离：别的 user 看不到", () => {
 
     app.close();
     fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(skillDir, { recursive: true, force: true });
     console.log(process.exitCode ? "NOVEL TESTS FAILED" : "ALL NOVEL TESTS PASSED");
 })().catch((e) => { console.error("NOVEL TEST ERROR", e.stack || e); process.exit(1); });

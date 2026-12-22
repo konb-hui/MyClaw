@@ -77,6 +77,19 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun revisionTask(id: String, tid: String) = safe { api.revisionTask(id, tid).task }
     suspend fun events(id: String, after: Long = 0) = safe { api.events(id, after).events }
 
+    /* ───────── Phase 2 ───────── */
+    suspend fun novelSkills() = safe { api.novelSkills() }
+    suspend fun installSkill(body: NovelSkillInstallRequest) = safe { api.installSkill(body).skill }
+    suspend fun skillAction(sid: String, action: String) = safe { api.skillAction(sid, action).skill }
+    suspend fun consistencyReports(id: String) = safe { api.consistencyReports(id).reports }
+    suspend fun checkConsistency(id: String, chapterId: String? = null) = safe { api.checkConsistency(id, CheckRequest(chapterId)).report }
+    suspend fun foreshadows(id: String, status: String? = null) = safe { api.foreshadows(id, status).foreshadows }
+    suspend fun addForeshadow(id: String, body: ForeshadowCreateRequest) = safe { api.addForeshadow(id, body).foreshadow }
+    suspend fun patchForeshadow(id: String, fid: String, status: String) = safe { api.patchForeshadow(id, fid, ForeshadowStatusRequest(status)).ok }
+    suspend fun timeline(id: String) = safe { api.timeline(id).events }
+    suspend fun addTimeline(id: String, body: TimelineCreateRequest) = safe { api.addTimeline(id, body).event }
+    suspend fun summarize(id: String, cid: String) = safe { api.summarize(id, cid) }
+
     /* ───────── 阅读器本地偏好与书签 ───────── */
 
     data class ReaderPrefs(val fontSize: Float = 18f, val lineHeight: Float = 1.7f, val background: String = "paper")

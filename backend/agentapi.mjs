@@ -72,6 +72,7 @@ function readSkills(home) {
         { dir: path.join(home, ".codebuddy", "skills"), source: "CodeBuddy" },
         { dir: path.join(home, ".qoder", "skills"), source: "Qoder" },
         { dir: path.join(home, ".mcode-home", "skills"), source: "mcode" },
+        { dir: path.join(home, ".myclaw", "novel-skills"), source: "NovelStudio" },
     ];
     const seen = new Set();
     const out = [];

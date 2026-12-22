@@ -9,6 +9,7 @@
  * - 长任务可恢复：启动把卡在 running 的修改任务/章节标记回可重试状态。
  */
 import * as ns from "./novel-store.mjs";
+import * as nt from "./novel-tools.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
 
@@ -175,6 +176,7 @@ ${String(discussion || "").slice(0, 12000)}`;
             "【前文摘要】", c.prevSummaries.join("\n"),
             "【当前章节大纲】", c.cur?.outline || c.cur?.title || "（无）",
             "【正文最近片段（衔接用）】", c.excerpt || "（无）",
+            "【启用的小说 Skill】", nt.activeSkillNames(db, novelId).join("、") || "（无）",
         ].join("\n");
     }
 
@@ -218,6 +220,7 @@ ${contextText(novelId, chapterId)}
             });
             const nv = ns.getNovel(db, novelId);
             if (nv) ns.updateNovel(db, novelId, nv.user_id, { status: "writing" });
+            nt.syncMeta(db, novelId, chapterId, ch.chapter_no, changeNote);
             emit("revision.completed", novelId, { chapter_id: chapterId, task_id: task.id, version_no: result.version_no });
             return { ok: true, task, version: result };
         } catch (e) {
@@ -349,11 +352,23 @@ ${target.content.slice(0, 12000)}
         }
     }
 
-    /* ───────── Skill / 研究 / 学习（Phase 2/3 数据面） ───────── */
-    const skills = (novelId) => ns.listNovelSkills(db, novelId);
-    const installSkill = (input) => ns.installNovelSkill(db, input);
-    const toggleSkill = (id, enabled) => ns.setNovelSkillEnabled(db, id, enabled);
-    const uninstallSkill = (id) => ns.uninstallNovelSkill(db, id);
+    /* ───────── Phase 2：Skill / 连贯性 / 伏笔 / 时间线 / 摘要 ───────── */
+    const skills = () => nt.listSkills(db);
+    const recommendedSkills = () => nt.recommendedSkills(db);
+    const installSkill = (input) => nt.installSkill(db, input);
+    const toggleSkill = (id, enabled) => nt.setSkillEnabled(db, id, enabled);
+    const uninstallSkill = (id) => nt.uninstallSkill(db, id);
+    const upgradeSkill = (id) => nt.upgradeSkill(db, id);
+    const consistencyReports = (novelId) => nt.listConsistencyReports(db, novelId);
+    const consistencyCheck = (novelId, chapterId) => nt.runConsistencyCheck(db, novelId, ai, { chapterId });
+    const foreshadows = (novelId, status) => nt.listForeshadows(db, novelId, status);
+    const addForeshadow = (novelId, input) => nt.addForeshadow(db, novelId, input);
+    const setForeshadowStatus = (novelId, id, status) => nt.setForeshadowStatus(db, novelId, id, status);
+    const timeline = (novelId) => nt.listTimeline(db, novelId);
+    const addTimelineEvent = (novelId, input) => nt.addTimelineEvent(db, novelId, input);
+    const summarize = (novelId, chapterId) => nt.summarizeChapter(db, novelId, chapterId, ai);
+
+    /* ───────── Phase 3 数据面 ───────── */
     const addResearch = (novelId, input) => ns.addResearchSource(db, novelId, input);
     const researchList = (novelId) => ns.listResearchSources(db, novelId);
 
@@ -367,7 +382,10 @@ ${target.content.slice(0, 12000)}
         chapters, chapter, createChapter, updateChapter, editChapter, archiveChapter,
         versions, version, restoreVersion, writeChapter,
         annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation,
-        skills, installSkill, toggleSkill, uninstallSkill,
+        skills, recommendedSkills, installSkill, toggleSkill, uninstallSkill, upgradeSkill,
+        consistencyReports, consistencyCheck,
+        foreshadows, addForeshadow, setForeshadowStatus,
+        timeline, addTimelineEvent, summarize,
         addResearch, researchList,
         revisionTask: (novelId, id) => ns.getRevisionTask(db, id, novelId),
         events: (novelId, afterId) => ns.listNovelEvents(db, novelId, { afterId }),

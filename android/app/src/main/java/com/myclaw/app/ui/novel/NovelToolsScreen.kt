@@ -1,0 +1,339 @@
+package com.myclaw.app.ui.novel
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.myclaw.app.NovelViewModel
+import com.myclaw.app.data.ConsistencyItemDto
+import com.myclaw.app.data.ConsistencyReportDto
+import com.myclaw.app.data.ForeshadowDto
+import com.myclaw.app.data.NovelSkillDto
+import com.myclaw.app.data.RecommendedSkillDto
+import com.myclaw.app.data.TimelineEventDto
+import com.myclaw.app.ui.EmptyState
+import com.myclaw.app.ui.formatDayTime
+
+/* ───────────── 全局 Skill 库 ───────────── */
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NovelSkillLibraryScreen(vm: NovelViewModel, onBack: () -> Unit) {
+    val recommended by vm.recommendedSkills.collectAsStateWithLifecycle()
+    val installed by vm.installedSkills.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    var confirmExec by remember { mutableStateOf<RecommendedSkillDto?>(null) }
+    var detail by remember { mutableStateOf<RecommendedSkillDto?>(null) }
+
+    LaunchedEffect(Unit) { vm.loadSkills() }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("小说 Skill 库") },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
+            )
+        },
+    ) { pad ->
+        LazyColumn(
+            modifier = Modifier.padding(pad),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp, 8.dp, 12.dp, 32.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item { SectionTitle("推荐 Skill（${recommended.size}）") }
+            items(recommended, key = { it.name }) { s ->
+                NovelCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { detail = s }) {
+                            Text("${s.name} · v${s.version}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            s.description?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            }
+                            Text("${s.permission} · ${s.source} · 点名字看步骤与规则", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                        if (s.installed) {
+                            TextButton(onClick = { s.installedId?.let { vm.skillAction(it, if (s.enabled) "disable" else "enable") } }) {
+                                Text(if (s.enabled) "停用" else "启用")
+                            }
+                            s.installedId?.let { id ->
+                                TextButton(onClick = { vm.skillAction(id, "upgrade") }) { Text("升级") }
+                            }
+                        } else {
+                            TextButton(enabled = !busy, onClick = {
+                                if (s.permission == "executable") confirmExec = s else vm.installSkill(s.name)
+                            }) { Text("安装") }
+                        }
+                    }
+                }
+            }
+            item { SectionTitle("已安装（${installed.size}）") }
+            if (installed.isEmpty()) item { EmptyState("还没有安装 Skill", "安装后现有 Agent 会自动发现它们") }
+            items(installed, key = { it.id }) { s -> InstalledSkillCard(s, busy, vm) }
+        }
+    }
+
+    detail?.let { s ->
+        AlertDialog(
+            onDismissRequest = { detail = null },
+            title = { Text("${s.name} · v${s.version}") },
+            text = {
+                Column(Modifier.heightIn(max = 420.dp)) {
+                    s.description?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    Spacer(Modifier.height(6.dp))
+                    Text("适用场景：${s.scenario ?: "—"}", style = MaterialTheme.typography.labelSmall)
+                    Text("输入：${s.inputFormat ?: "—"}", style = MaterialTheme.typography.labelSmall)
+                    Text("输出：${s.outputFormat ?: "—"}", style = MaterialTheme.typography.labelSmall)
+                    Text("权限：${s.permission} · 来源：${s.source}", style = MaterialTheme.typography.labelSmall)
+                    Spacer(Modifier.height(6.dp))
+                    Text("执行步骤", style = MaterialTheme.typography.titleSmall)
+                    s.steps.forEach { Text("· $it", style = MaterialTheme.typography.bodySmall) }
+                    Spacer(Modifier.height(6.dp))
+                    Text("检查规则", style = MaterialTheme.typography.titleSmall)
+                    s.rules.forEach { Text("· $it", style = MaterialTheme.typography.bodySmall) }
+                }
+            },
+            confirmButton = { TextButton(onClick = { detail = null }) { Text("关闭") } },
+        )
+    }
+    confirmExec?.let { s ->
+        AlertDialog(
+            onDismissRequest = { confirmExec = null },
+            title = { Text("批准可执行 Skill？") },
+            text = { Text("${s.name} 带可执行代码或命令。妾身不会静默安装或运行它，只有汝明确点头才会放行。") },
+            confirmButton = { TextButton(onClick = { vm.installSkill(s.name, approved = true); confirmExec = null }) { Text("我批准安装") } },
+            dismissButton = { TextButton(onClick = { confirmExec = null }) { Text("不装") } },
+        )
+    }
+}
+
+@Composable
+private fun InstalledSkillCard(s: NovelSkillDto, busy: Boolean, vm: NovelViewModel) {
+    NovelCard {
+        Text("${s.name} · v${s.version}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        s.description?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        Text("来源 ${s.source ?: "—"} · 权限 ${s.permission}${if (s.approved) "（已批准）" else ""} · ${if (s.enabled) "启用中" else "已停用"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        s.sourcePath?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+        Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+            TextButton(enabled = !busy, onClick = { vm.skillAction(s.id, if (s.enabled) "disable" else "enable") }) {
+                Text(if (s.enabled) "停用" else "启用")
+            }
+            TextButton(enabled = !busy, onClick = { vm.skillAction(s.id, "upgrade") }) { Text("升级") }
+            TextButton(enabled = !busy, onClick = { vm.skillAction(s.id, "uninstall") }) { Text("卸载", color = MaterialTheme.colorScheme.error) }
+        }
+    }
+}
+
+/* ───────────── 小说内工具页：检查 / 伏笔 / 时间线 / 摘要 ───────────── */
+
+@Composable
+fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
+    val reports by vm.reports.collectAsStateWithLifecycle()
+    val foreshadows by vm.foreshadows.collectAsStateWithLifecycle()
+    val timeline by vm.timeline.collectAsStateWithLifecycle()
+    val chapters by vm.chapters.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    var sub by remember { mutableStateOf(0) }
+    var showForeshadow by remember { mutableStateOf(false) }
+    var showTimeline by remember { mutableStateOf(false) }
+    var fTitle by remember { mutableStateOf("") }
+    var tTitle by remember { mutableStateOf("") }
+    var tTime by remember { mutableStateOf("") }
+
+    LaunchedEffect(novelId) { vm.loadPhase2(novelId) }
+
+    Column {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("连贯性", "伏笔", "时间线", "摘要").forEachIndexed { i, label ->
+                FilterChip(selected = sub == i, onClick = { sub = i }, label = { Text(label) })
+            }
+        }
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp, 6.dp, 12.dp, 32.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            when (sub) {
+                0 -> {
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("连贯性检查只出报告，绝不擅自改正文。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                            Button(enabled = !busy, onClick = { vm.runConsistencyCheck(novelId, chapterId) }) { Text("检查") }
+                        }
+                    }
+                    if (reports.isEmpty()) item { EmptyState("还没有检查报告", "点「检查」让 AI 对照企划、人物、大纲与伏笔审一遍") }
+                    items(reports, key = { it.id }) { r -> ReportCard(r) }
+                }
+                1 -> {
+                    item {
+                        SectionTitle("伏笔（${foreshadows.size}）", action = {
+                            TextButton(onClick = { showForeshadow = true }) { Text("记一条") }
+                        })
+                    }
+                    if (foreshadows.isEmpty()) item { EmptyState("还没有伏笔", "AI 写作时会自动提取候选，也可以自己记") }
+                    items(foreshadows, key = { it.id }) { f -> ForeshadowCard(f, vm, novelId) }
+                }
+                2 -> {
+                    item {
+                        SectionTitle("时间线（${timeline.size}）", action = {
+                            TextButton(onClick = { showTimeline = true }) { Text("加事件") }
+                        })
+                    }
+                    if (timeline.isEmpty()) item { EmptyState("还没有时间线", "写章后自动提取事件，也可以手动补") }
+                    items(timeline, key = { it.id }) { e -> TimelineCard(e) }
+                }
+                3 -> {
+                    item { SectionTitle("自动摘要", action = null) }
+                    item { Text("生成结构化摘要，并同步新伏笔与时间线候选；只更新版本摘要，不动正文。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    items(chapters, key = { it.id }) { c ->
+                        NovelCard {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("第 ${c.chapterNo} 章 ${c.title ?: ""}", style = MaterialTheme.typography.titleSmall)
+                                    Text("${c.wordCount} 字 · ${chapterStatusLabel(c.status)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                TextButton(enabled = !busy && c.currentVersionId != null, onClick = { vm.summarizeChapter(novelId, c.id) }) { Text("生成摘要") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showForeshadow) {
+        AlertDialog(
+            onDismissRequest = { showForeshadow = false },
+            title = { Text("记一条伏笔") },
+            text = {
+                Column {
+                    OutlinedTextField(value = fTitle, onValueChange = { fTitle = it }, label = { Text("伏笔内容") }, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(6.dp))
+                    Text("之后可以在卡片上标成已回收或放弃。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = fTitle.isNotBlank(), onClick = {
+                    vm.addForeshadow(novelId, fTitle.trim(), null)
+                    fTitle = ""
+                    showForeshadow = false
+                }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { showForeshadow = false }) { Text("取消") } },
+        )
+    }
+    if (showTimeline) {
+        AlertDialog(
+            onDismissRequest = { showTimeline = false },
+            title = { Text("加时间线事件") },
+            text = {
+                Column {
+                    OutlinedTextField(value = tTitle, onValueChange = { tTitle = it }, label = { Text("发生了什么") }, modifier = Modifier.fillMaxWidth())
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(value = tTime, onValueChange = { tTime = it }, label = { Text("时间标记（如 第三天夜里，可空）") }, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = tTitle.isNotBlank(), onClick = {
+                    vm.addTimeline(novelId, tTitle.trim(), tTime.trim().ifBlank { null }, null)
+                    tTitle = ""; tTime = ""
+                    showTimeline = false
+                }) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { showTimeline = false }) { Text("取消") } },
+        )
+    }
+}
+
+@Composable
+private fun ReportCard(r: ConsistencyReportDto) {
+    NovelCard {
+        Text("检查报告 · ${formatDayTime(r.createdAt)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        val c = r.summary.counts
+        Text("确定错误 ${c.error} · 高风险 ${c.highRisk} · 待确认 ${c.needsConfirm} · 建议 ${c.suggestion}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        r.summary.aiError?.let { Text("AI 审查未跑，只给了本地规则结果：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.height(6.dp))
+        if (r.items.isEmpty()) {
+            Text("这次没发现明显矛盾。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            r.items.forEach { ItemRow(it) }
+        }
+    }
+}
+
+@Composable
+private fun ItemRow(it: ConsistencyItemDto) {
+    val label = when (it.level) {
+        "error" -> "确定错误"
+        "high_risk" -> "高风险疑点"
+        "needs_confirm" -> "需你确认"
+        else -> "普通建议"
+    }
+    Column(Modifier.padding(vertical = 4.dp)) {
+        Text("$label · ${it.category ?: "连贯性"}${it.location?.let { " · $it" } ?: ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+        Text(it.description, style = MaterialTheme.typography.bodySmall)
+        it.suggestion?.takeIf { it.isNotBlank() }?.let {
+            Text("建议：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun ForeshadowCard(f: ForeshadowDto, vm: NovelViewModel, novelId: String) {
+    NovelCard {
+        Text(f.title, style = MaterialTheme.typography.titleSmall)
+        f.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            NovelStatusChip(f.status)
+            Spacer(Modifier.weight(1f))
+            if (f.status == "open") {
+                TextButton(onClick = { vm.setForeshadowStatus(novelId, f.id, "resolved") }) { Text("已回收") }
+                TextButton(onClick = { vm.setForeshadowStatus(novelId, f.id, "abandoned") }) { Text("放弃") }
+            } else {
+                TextButton(onClick = { vm.setForeshadowStatus(novelId, f.id, "open") }) { Text("重新打开") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineCard(e: TimelineEventDto) {
+    NovelCard {
+        Text(listOfNotNull(e.eventTime, e.title).joinToString(" · "), style = MaterialTheme.typography.titleSmall)
+        e.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        e.chapterNo?.let { Text("第 $it 章", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+    }
+}
