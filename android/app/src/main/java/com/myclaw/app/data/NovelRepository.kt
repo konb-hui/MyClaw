@@ -1,0 +1,124 @@
+package com.myclaw.app.data
+
+import android.content.Context
+import kotlinx.serialization.json.JsonObject
+import retrofit2.HttpException
+
+/** 小说工作室数据仓库：统一把网络错误转成能在界面上直接显示的中文提示。 */
+class NovelRepository(private val container: com.myclaw.app.AppContainer) {
+
+    private val api get() = container.novelApi()
+    private val prefs = container.appContext.getSharedPreferences("novel_reader", Context.MODE_PRIVATE)
+
+    private suspend fun <T> safe(block: suspend () -> T): Result<T> = runCatching {
+        try {
+            block()
+        } catch (e: HttpException) {
+            val msg = when (e.code()) {
+                401 -> "登录已失效，请重新登录"
+                403 -> "没有权限做这件事"
+                404 -> "内容不存在或已被删除"
+                503 -> "当前没有可用的创作通道，请检查模型设置"
+                else -> "服务器出错（${e.code()}）"
+            }
+            throw IllegalStateException(msg, e)
+        } catch (e: java.net.SocketTimeoutException) {
+            throw IllegalStateException("连接超时，请稍后再试", e)
+        }
+    }
+
+    suspend fun listNovels(search: String? = null, sort: String = "updated", archived: Boolean = false) =
+        safe { api.novels(search, sort, if (archived) 1 else 0).novels }
+
+    suspend fun createNovel(title: String, genre: String? = null, summary: String? = null) =
+        safe { api.createNovel(NovelCreateRequest(title.trim(), genre?.takeIf { it.isNotBlank() }, summary?.takeIf { it.isNotBlank() })).novel }
+
+    suspend fun getNovel(id: String) = safe { api.novel(id) }
+    suspend fun patchNovel(id: String, body: NovelPatchRequest) = safe { api.patchNovel(id, body).novel }
+    suspend fun archiveNovel(id: String) = safe { api.deleteNovel(id).ok }
+    suspend fun deleteNovelPermanently(id: String) = safe { api.deleteNovel(id, 1).ok }
+    suspend fun unarchiveNovel(id: String) = safe { api.unarchive(id).novel }
+
+    suspend fun bible(id: String) = safe { api.bible(id).bible }
+    suspend fun bibles(id: String) = safe { api.bibles(id).bibles }
+    suspend fun saveBible(id: String, content: JsonObject, note: String? = null) =
+        safe { api.saveBible(id, BibleSaveRequest(content, note)).bible }
+    suspend fun organizeBible(id: String, discussion: String) =
+        safe { api.organizeBible(id, BibleOrganizeRequest(discussion)).bible }
+
+    suspend fun characters(id: String) = safe { api.characters(id) }
+    suspend fun saveCharacter(id: String, body: CharacterSaveRequest) = safe { api.saveCharacter(id, body).character }
+    suspend fun deleteCharacter(id: String, cid: String) = safe { api.deleteCharacter(id, cid).ok }
+    suspend fun saveRelation(id: String, body: RelationSaveRequest) = safe { api.saveRelation(id, body).relation }
+
+    suspend fun outlines(id: String) = safe { api.outlines(id).outlines }
+    suspend fun saveOutline(id: String, body: OutlineSaveRequest) = safe { api.saveOutline(id, body).outline }
+
+    suspend fun chapters(id: String) = safe { api.chapters(id).chapters }
+    suspend fun createChapter(id: String, body: ChapterCreateRequest) = safe { api.createChapter(id, body).chapter }
+    suspend fun patchChapter(id: String, cid: String, body: ChapterPatchRequest) = safe { api.patchChapter(id, cid, body).chapter }
+    suspend fun saveChapterContent(id: String, cid: String, content: String) =
+        safe { api.patchChapter(id, cid, ChapterPatchRequest(content = content)) }
+    suspend fun deleteChapter(id: String, cid: String) = safe { api.deleteChapter(id, cid).ok }
+    suspend fun writeChapter(id: String, cid: String) = safe { api.writeChapter(id, cid) }
+
+    suspend fun chapterDetail(id: String, cid: String) = safe { api.chapter(id, cid) }
+    suspend fun versions(id: String, cid: String) = safe { api.versions(id, cid).versions }
+    suspend fun restoreVersion(id: String, cid: String, versionId: String) =
+        safe { api.restore(id, cid, RestoreRequest(versionId)).version }
+
+    suspend fun annotations(id: String, chapterId: String? = null) = safe { api.annotations(id, chapterId).annotations }
+    suspend fun createAnnotation(id: String, body: AnnotationCreateRequest) =
+        safe { api.createAnnotation(id, body).annotation }
+    suspend fun patchAnnotation(id: String, aid: String, status: String) =
+        safe { api.patchAnnotation(id, aid, AnnotationPatchRequest(status)).annotation }
+    suspend fun deleteAnnotation(id: String, aid: String) = safe { api.deleteAnnotation(id, aid).ok }
+    suspend fun applyAnnotation(id: String, aid: String) = safe { api.applyAnnotation(id, aid) }
+    suspend fun revisionTask(id: String, tid: String) = safe { api.revisionTask(id, tid).task }
+    suspend fun events(id: String, after: Long = 0) = safe { api.events(id, after).events }
+
+    /* ───────── 阅读器本地偏好与书签 ───────── */
+
+    data class ReaderPrefs(val fontSize: Float = 18f, val lineHeight: Float = 1.7f, val background: String = "paper")
+
+    fun readerPrefs(): ReaderPrefs = ReaderPrefs(
+        fontSize = prefs.getFloat("font_size", 18f).coerceIn(14f, 28f),
+        lineHeight = prefs.getFloat("line_height", 1.7f).coerceIn(1.3f, 2.4f),
+        background = prefs.getString("background", "paper") ?: "paper",
+    )
+
+    fun saveReaderPrefs(p: ReaderPrefs) {
+        prefs.edit()
+            .putFloat("font_size", p.fontSize)
+            .putFloat("line_height", p.lineHeight)
+            .putString("background", p.background)
+            .apply()
+    }
+
+    fun bookmarks(novelId: String, chapterId: String): Set<Int> {
+        val raw = prefs.getString("bm:$novelId:$chapterId", "") ?: ""
+        if (raw.isBlank()) return emptySet()
+        return runCatching { raw.split(',').mapNotNull { it.toIntOrNull() }.toSet() }.getOrDefault(emptySet())
+    }
+
+    fun toggleBookmark(novelId: String, chapterId: String, scrollY: Int): Set<Int> {
+        val cur = bookmarks(novelId, chapterId).toMutableSet()
+        val key = scrollY / 400 // 按屏段归档，避免像素级抖动产生一堆书签
+        if (!cur.add(key)) cur.remove(key)
+        prefs.edit().putString("bm:$novelId:$chapterId", cur.sorted().joinToString(",")).apply()
+        return cur
+    }
+
+    fun readingProgress(novelId: String): Pair<String, Int> {
+        val cid = prefs.getString("prog:$novelId:id", "") ?: ""
+        val pos = prefs.getInt("prog:$novelId:pos", 0)
+        return cid to pos
+    }
+
+    fun saveReadingProgress(novelId: String, chapterId: String, scrollY: Int) {
+        prefs.edit()
+            .putString("prog:$novelId:id", chapterId)
+            .putInt("prog:$novelId:pos", scrollY)
+            .apply()
+    }
+}

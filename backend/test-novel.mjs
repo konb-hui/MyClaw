@@ -1,0 +1,145 @@
+/**
+ * Novel Studio 测试：用假 AI runner 覆盖 Phase 1 核心流程，不依赖真实模型/网络。
+ * 重点验证任务书第 17 部分的：新建/持久化、企划版本、章节、写作、批注、局部修改、版本恢复。
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createMyClaw } from "./index.mjs";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myclaw-novel-"));
+const dbPath = path.join(dir, "test.db");
+const events = [];
+
+let aiReply = "";
+const fakeAi = async ({ prompt }) => {
+    if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");
+    return aiReply;
+};
+
+const app = createMyClaw({
+    dbPath, sharedToken: "test", log: () => {},
+    novelAi: fakeAi,
+    broadcast: (o) => events.push(o),
+});
+const nv = app.novel;
+const uid = "owner";
+
+function ok(name, fn) {
+    try { fn(); console.log("  ok", name); }
+    catch (e) { console.error("  FAIL", name, e.message); process.exitCode = 1; }
+}
+
+console.log("Novel Studio tests:");
+
+// 1. 新建 + 读取
+let novelId;
+ok("新建小说并保存", () => {
+    const n = nv.create(uid, { title: "测试小说", genre: "奇幻", summary: "一段测试" });
+    assert.equal(n.title, "测试小说");
+    novelId = n.id;
+    assert.ok(nv.get(novelId, uid));
+});
+ok("归属隔离：别的 user 看不到", () => {
+    assert.equal(nv.get(novelId, "other"), null);
+});
+
+// 2. 企划版本
+(async () => {
+    const b1 = nv.saveBible(novelId, { content: { 基本信息: { 书名: "测试" } }, source: "user" });
+    const b2 = nv.saveBible(novelId, { content: { 基本信息: { 书名: "测试2" } }, source: "ai" });
+    assert.equal(b2.version_no, 2);
+    assert.equal(nv.bible(novelId).version_no, 2);
+    assert.equal(nv.bibles(novelId).length, 2);
+    console.log("  ok 企划版本链");
+
+    // 3. 人物 + 关系
+    const c1 = nv.saveCharacter(novelId, { name: "甲", role: "protagonist", profile: { 性格: "勇敢" } });
+    const c2 = nv.saveCharacter(novelId, { name: "乙", role: "supporting", profile: {} });
+    assert.equal(nv.characters(novelId).length, 2);
+    nv.saveRelation(novelId, { from_id: c1.id, to_id: c2.id, relation: "朋友" });
+    assert.equal(nv.relations(novelId).length, 1);
+    console.log("  ok 人物与关系");
+
+    // 4. 大纲
+    nv.saveOutline(novelId, { kind: "volume", title: "第一卷", content: "起步" });
+    nv.saveOutline(novelId, { kind: "chapter", title: "第一章", content: "相遇" });
+    assert.equal(nv.outlines(novelId).length, 2);
+    console.log("  ok 大纲");
+
+    // 5. 章节 + AI 写作
+    const ch = nv.createChapter(novelId, { title: "初遇", outline: "两人第一次见面" });
+    assert.equal(ch.status, "outline");
+    aiReply = "第一章正文：他们相遇了。\n===AI_META===\n{\"摘要\":\"相遇\",\"新增伏笔\":[\"一枚戒指\"]}";
+    const w = await nv.writeChapter(novelId, ch.id);
+    assert.equal(w.ok, true);
+    assert.equal(w.version.source, "ai_initial");
+    assert.ok(w.version.change_note.新增伏笔);
+    assert.equal(nv.chapter(novelId, ch.id).status, "review");
+    console.log("  ok AI 章节写作 + meta 提取");
+
+    // 6. 失败保留原稿
+    const before = nv.versions(novelId, ch.id).length;
+    aiReply = "__THROW__";
+    const w2 = await nv.writeChapter(novelId, ch.id);
+    assert.equal(w2.ok, false);
+    assert.equal(nv.versions(novelId, ch.id).length, before); // 原稿没丢
+    console.log("  ok 写作失败保留已有正文");
+
+    // 7. 批注 + 局部修改
+    const base = nv.versions(novelId, ch.id).find((v) => v.source === "ai_initial");
+    const anno = nv.createAnnotation(novelId, {
+        chapter_id: ch.id, target_version_id: base.id,
+        quote: "他们相遇了", opinion: "改得更浪漫一点", mode: "local",
+        anchor_before: "第一章正文：", anchor_after: "。", paragraph_index: 0,
+    });
+    assert.equal(anno.status, "open");
+    aiReply = "第一章正文：他们浪漫地相遇了。\n===AI_META===\n{\"修改理由\":\"更浪漫\",\"连贯性检查\":\"通过\"}";
+    const r = await nv.applyAnnotation(novelId, anno.id);
+    assert.equal(r.ok, true);
+    assert.equal(r.version.source, "ai_local");
+    assert.ok(r.diff);
+    assert.equal(nv.annotation(novelId, anno.id).status, "applied");
+    console.log("  ok 批注定位 + 局部修改 + 差异");
+
+    // 7b. 用户手动编辑生成新版本
+    const beforeEdit = nv.versions(novelId, ch.id).length;
+    const edited = nv.editChapter(novelId, ch.id, "用户自己改过的正文。");
+    assert.equal(edited.source, "user_edit");
+    assert.equal(nv.versions(novelId, ch.id).length, beforeEdit + 1);
+    assert.equal(nv.versions(novelId, ch.id)[0].content, "用户自己改过的正文。");
+
+    // 7c. 局部修改安全闸：AI 漏掉其他段落时拒绝保存
+    const safeBase = nv.editChapter(novelId, ch.id, "第一段他们相遇了。\n第二段他们一起走了。");
+    const anno2 = nv.createAnnotation(novelId, {
+        chapter_id: ch.id, target_version_id: safeBase.id,
+        quote: "他们相遇了", opinion: "改一下", mode: "local", paragraph_index: 0,
+    });
+    aiReply = "只有第一段被改写了。\n===AI_META===\n{}";
+    const bad = await nv.applyAnnotation(novelId, anno2.id);
+    assert.equal(bad.ok, false);
+    assert.equal(nv.version(novelId, safeBase.id).content, safeBase.content);
+    nv.deleteAnnotation(novelId, anno2.id);
+
+    // 8. 版本恢复不删新版
+    const countBefore = nv.versions(novelId, ch.id).length;
+    const restored = nv.restoreVersion(novelId, ch.id, base.id);
+    assert.equal(restored.source, "restore");
+    assert.equal(nv.versions(novelId, ch.id).length, countBefore + 1);
+    console.log("  ok 恢复旧版本不丢失新版本");
+
+    // 9. 事件留痕
+    assert.ok(nv.events(novelId, 0).length > 0);
+    console.log("  ok 事件留痕");
+
+    // 10. 归档不永久删除
+    assert.ok(nv.archive(novelId, uid).archived_at);
+    assert.equal(nv.list(uid, { includeArchived: false }).length, 0);
+    assert.equal(nv.list(uid, { includeArchived: true }).length, 1);
+    console.log("  ok 归档 vs 永久删除");
+
+    app.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    console.log(process.exitCode ? "NOVEL TESTS FAILED" : "ALL NOVEL TESTS PASSED");
+})().catch((e) => { console.error("NOVEL TEST ERROR", e.stack || e); process.exit(1); });

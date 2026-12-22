@@ -1,0 +1,133 @@
+package com.myclaw.app.data
+
+import retrofit2.http.Body
+import retrofit2.http.DELETE
+import retrofit2.http.GET
+import retrofit2.http.PATCH
+import retrofit2.http.POST
+import retrofit2.http.Path
+import retrofit2.http.Query
+
+interface NovelApi {
+    /* 小说 */
+    @GET("api/novels")
+    suspend fun novels(@Query("search") search: String? = null, @Query("sort") sort: String? = null, @Query("archived") archived: Int? = null): NovelListResponse
+
+    @POST("api/novels")
+    suspend fun createNovel(@Body body: NovelCreateRequest): NovelResponse
+
+    @GET("api/novels/{id}")
+    suspend fun novel(@Path("id") id: String): NovelResponse
+
+    @PATCH("api/novels/{id}")
+    suspend fun patchNovel(@Path("id") id: String, @Body body: NovelPatchRequest): NovelResponse
+
+    @DELETE("api/novels/{id}")
+    suspend fun deleteNovel(@Path("id") id: String, @Query("permanent") permanent: Int? = null): SimpleNovelOk
+
+    @POST("api/novels/{id}/unarchive")
+    suspend fun unarchive(@Path("id") id: String): NovelResponse
+
+    /* 企划 */
+    @GET("api/novels/{id}/bible")
+    suspend fun bible(@Path("id") id: String): BibleResponse
+
+    @PATCH("api/novels/{id}/bible")
+    suspend fun saveBible(@Path("id") id: String, @Body body: BibleSaveRequest): BibleResponse
+
+    @GET("api/novels/{id}/bibles")
+    suspend fun bibles(@Path("id") id: String): BibleListResponse
+
+    @POST("api/novels/{id}/bible/organize")
+    suspend fun organizeBible(@Path("id") id: String, @Body body: BibleOrganizeRequest): BibleResponse
+
+    /* 人物 / 关系 */
+    @GET("api/novels/{id}/characters")
+    suspend fun characters(@Path("id") id: String): CharactersResponse
+
+    @POST("api/novels/{id}/characters")
+    suspend fun saveCharacter(@Path("id") id: String, @Body body: CharacterSaveRequest): CharacterResponse
+
+    @DELETE("api/novels/{id}/characters/{cid}")
+    suspend fun deleteCharacter(@Path("id") id: String, @Path("cid") cid: String): SimpleNovelOk
+
+    @POST("api/novels/{id}/relations")
+    suspend fun saveRelation(@Path("id") id: String, @Body body: RelationSaveRequest): RelationResponse
+
+    /* 大纲 */
+    @GET("api/novels/{id}/outlines")
+    suspend fun outlines(@Path("id") id: String): OutlinesResponse
+
+    @POST("api/novels/{id}/outlines")
+    suspend fun saveOutline(@Path("id") id: String, @Body body: OutlineSaveRequest): OutlineResponse
+
+    /* 章节 */
+    @GET("api/novels/{id}/chapters")
+    suspend fun chapters(@Path("id") id: String): ChaptersResponse
+
+    @POST("api/novels/{id}/chapters")
+    suspend fun createChapter(@Path("id") id: String, @Body body: ChapterCreateRequest): ChapterResponse
+
+    @GET("api/novels/{id}/chapters/{cid}")
+    suspend fun chapter(@Path("id") id: String, @Path("cid") cid: String): ChapterResponse
+
+    @PATCH("api/novels/{id}/chapters/{cid}")
+    suspend fun patchChapter(@Path("id") id: String, @Path("cid") cid: String, @Body body: ChapterPatchRequest): ChapterResponse
+
+    @DELETE("api/novels/{id}/chapters/{cid}")
+    suspend fun deleteChapter(@Path("id") id: String, @Path("cid") cid: String): SimpleNovelOk
+
+    @POST("api/novels/{id}/chapters/{cid}/write")
+    suspend fun writeChapter(@Path("id") id: String, @Path("cid") cid: String): WriteAccepted
+
+    /* 版本 */
+    @GET("api/novels/{id}/chapters/{cid}/versions")
+    suspend fun versions(@Path("id") id: String, @Path("cid") cid: String): VersionsResponse
+
+    @GET("api/novels/{id}/versions/{vid}")
+    suspend fun version(@Path("id") id: String, @Path("vid") vid: String): VersionResponse
+
+    @POST("api/novels/{id}/chapters/{cid}/restore")
+    suspend fun restore(@Path("id") id: String, @Path("cid") cid: String, @Body body: RestoreRequest): VersionResponse
+
+    /* 批注 */
+    @GET("api/novels/{id}/annotations")
+    suspend fun annotations(@Path("id") id: String, @Query("chapter_id") chapterId: String? = null): AnnotationsResponse
+
+    @POST("api/novels/{id}/annotations")
+    suspend fun createAnnotation(@Path("id") id: String, @Body body: AnnotationCreateRequest): AnnotationResponse
+
+    @PATCH("api/novels/{id}/annotations/{aid}")
+    suspend fun patchAnnotation(@Path("id") id: String, @Path("aid") aid: String, @Body body: AnnotationPatchRequest): AnnotationResponse
+
+    @DELETE("api/novels/{id}/annotations/{aid}")
+    suspend fun deleteAnnotation(@Path("id") id: String, @Path("aid") aid: String): SimpleNovelOk
+
+    @POST("api/novels/{id}/annotations/{aid}/apply")
+    suspend fun applyAnnotation(@Path("id") id: String, @Path("aid") aid: String): RevisionResult
+
+    /* 修改任务 */
+    @GET("api/novels/{id}/revision-tasks/{tid}")
+    suspend fun revisionTask(@Path("id") id: String, @Path("tid") tid: String): RevisionTaskResponse
+
+    /* 事件 */
+    @GET("api/novels/{id}/events")
+    suspend fun events(@Path("id") id: String, @Query("after") after: Long = 0): NovelEventsResponse
+
+    /* Skill */
+    @GET("api/novel-skills")
+    suspend fun novelSkills(): NovelSkillsResponse
+
+    @POST("api/novel-skills/install")
+    suspend fun installSkill(@Body body: NovelSkillInstallRequest): NovelSkillDto
+
+    @POST("api/novel-skills/{sid}/{action}")
+    suspend fun skillAction(@Path("sid") sid: String, @Path("action") action: String): NovelSkillDto
+
+    /* 研究 */
+    @GET("api/novels/{id}/research")
+    suspend fun research(@Path("id") id: String): ResearchSourcesResponse
+
+    @POST("api/novels/{id}/research")
+    suspend fun addResearch(@Path("id") id: String, @Body body: ResearchAddRequest): ResearchSourceDto
+}

@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
@@ -48,11 +49,15 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.myclaw.app.AppViewModel
 import com.myclaw.app.MyClawApp
+import com.myclaw.app.NovelViewModel
 import com.myclaw.app.RealtimeService
 import com.myclaw.app.ui.chat.ChatScreen
 import com.myclaw.app.ui.imagejobs.ImageJobsScreen
 import com.myclaw.app.ui.login.LoginScreen
 import com.myclaw.app.ui.messages.MessagesScreen
+import com.myclaw.app.ui.novel.NovelDetailScreen
+import com.myclaw.app.ui.novel.NovelReaderScreen
+import com.myclaw.app.ui.novel.NovelShelfScreen
 import com.myclaw.app.ui.settings.SettingsScreen
 import com.myclaw.app.ui.tasks.TasksScreen
 import com.myclaw.app.ui.theme.MyClawTheme
@@ -69,9 +74,10 @@ class MainActivity : ComponentActivity() {
         handleDeepLink(intent)
         setContent {
             val vm: AppViewModel = viewModel()
+            val novelVm: NovelViewModel = viewModel()
             val settings by vm.settings.collectAsStateWithLifecycle()
             MyClawTheme(theme = settings.theme) {
-                Root(vm)
+                Root(vm, novelVm)
             }
         }
     }
@@ -101,14 +107,16 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Root(vm: AppViewModel) {
+private fun Root(vm: AppViewModel, novelVm: NovelViewModel) {
     val loggedIn by vm.loggedIn.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         vm.repo.toasts.collect { snackbar.showSnackbar(it) }
+    }
+    LaunchedEffect(Unit) {
+        novelVm.toast.collect { snackbar.showSnackbar(it) }
     }
     LaunchedEffect(session.lastError) {
         val err = session.lastError
@@ -143,7 +151,7 @@ private fun Root(vm: AppViewModel) {
     }
 
     Box(Modifier.fillMaxSize()) {
-        if (loggedIn) MainTabs(vm) else LoginScreen(vm)
+        if (loggedIn) MainTabs(vm, novelVm) else LoginScreen(vm)
         SnackbarHost(
             hostState = snackbar,
             modifier = Modifier
@@ -159,12 +167,13 @@ private val tabs = listOf(
     Tab("chat", "聊天"),
     Tab("tasks", "任务"),
     Tab("imagejobs", "生图"),
+    Tab("novels", "小说"),
     Tab("messages", "消息"),
     Tab("settings", "设置"),
 )
 
 @Composable
-private fun MainTabs(vm: AppViewModel) {
+private fun MainTabs(vm: AppViewModel, novelVm: NovelViewModel) {
     val nav = rememberNavController()
     val backStack by nav.currentBackStackEntryAsState()
     val route = backStack?.destination?.route ?: "chat"
@@ -201,7 +210,7 @@ private fun MainTabs(vm: AppViewModel) {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 tabs.forEach { tab ->
                     NavigationBarItem(
-                        selected = route == tab.route,
+                        selected = route == tab.route || (tab.route == "novels" && route.startsWith("novel")),
                         onClick = {
                             nav.navigate(tab.route) {
                                 popUpTo(nav.graph.findStartDestination().id) { saveState = true }
@@ -214,6 +223,7 @@ private fun MainTabs(vm: AppViewModel) {
                                 "chat" -> Icons.Filled.Chat
                                 "tasks" -> Icons.AutoMirrored.Filled.List
                                 "imagejobs" -> Icons.Filled.Image
+                                "novels" -> Icons.Filled.MenuBook
                                 "messages" -> Icons.Filled.Notifications
                                 else -> Icons.Filled.Settings
                             }
@@ -239,6 +249,24 @@ private fun MainTabs(vm: AppViewModel) {
             composable("chat") { ChatScreen(vm) }
             composable("tasks") { TasksScreen(vm) }
             composable("imagejobs") { ImageJobsScreen(vm) }
+            composable("novels") { NovelShelfScreen(novelVm, onOpen = { nav.navigate("novel/$it") }) }
+            composable("novel/{novelId}") { entry ->
+                val novelId = entry.arguments?.getString("novelId") ?: return@composable
+                NovelDetailScreen(
+                    novelVm, novelId,
+                    onBack = { nav.popBackStack() },
+                    onRead = { cid -> nav.navigate("novel/$novelId/reader/$cid") },
+                )
+            }
+            composable("novel/{novelId}/reader/{chapterId}") { entry ->
+                val novelId = entry.arguments?.getString("novelId") ?: return@composable
+                val chapterId = entry.arguments?.getString("chapterId") ?: return@composable
+                NovelReaderScreen(
+                    novelVm, novelId, chapterId,
+                    onBack = { nav.popBackStack() },
+                    onSwitchChapter = { cid -> nav.navigate("novel/$novelId/reader/$cid") { launchSingleTop = true } },
+                )
+            }
             composable("messages") {
                 MessagesScreen(vm) { convId ->
                     vm.selectConversation(convId)

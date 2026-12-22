@@ -591,6 +591,268 @@ export function createHttpRoutes(svc, ctx) {
                 return send(res, 200, state), true;
             }
 
+            /* ═════════════ Novel Studio（小说工作室） ═════════════ */
+            if (ctx.novel) {
+                const nv = ctx.novel;
+                const uid = device.user_id;
+                const hasNovel = (id) => { const n = nv.get(id, uid); if (!n) fail(res, 404, "小说不存在", { code: "not_found" }); return n; };
+
+                /* 小说 CRUD */
+                if (m === "GET" && p === "/api/novels") {
+                    const search = url.searchParams.get("search");
+                    const sort = str(url.searchParams.get("sort"), 20) || "updated";
+                    const includeArchived = url.searchParams.get("archived") === "1";
+                    return send(res, 200, { novels: nv.list(uid, { search, sort, includeArchived }) }), true;
+                }
+                if (m === "POST" && p === "/api/novels") {
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    const title = str(body.title, 120);
+                    if (!title) return fail(res, 400, "小说名不能为空"), true;
+                    return send(res, 201, { novel: nv.create(uid, { title, genre: body.genre, summary: body.summary }) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)$/.exec(p);
+                if (mm) {
+                    const id = decodeURIComponent(mm[1]);
+                    if (m === "GET") { if (!hasNovel(id)) return true; return send(res, 200, { novel: nv.get(id, uid), bible: nv.bible(id) }), true; }
+                    if (m === "PATCH") {
+                        if (!hasNovel(id)) return true;
+                        let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                        const patch = {};
+                        for (const k of ["title", "genre", "summary", "cover_path", "status"]) if (body[k] !== undefined) patch[k] = str(String(body[k]), 2000);
+                        return send(res, 200, { novel: nv.update(id, uid, patch) }), true;
+                    }
+                    if (m === "DELETE") {
+                        if (!hasNovel(id)) return true;
+                        const permanent = url.searchParams.get("permanent") === "1";
+                        const ok = permanent ? nv.remove(id, uid) : !!nv.archive(id, uid);
+                        return send(res, 200, { ok, archived: !permanent }), true;
+                    }
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/unarchive$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!nv.get(id, uid)) return fail(res, 404, "小说不存在"), true;
+                    return send(res, 200, { novel: nv.unarchive(id, uid) }), true;
+                }
+
+                /* 企划 / bible */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/bible$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { bible: nv.bible(id) }), true;
+                }
+                if (m === "PATCH" && /^\/api\/novels\/[^/]+\/bible$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    return send(res, 200, { bible: nv.saveBible(id, { content: body.content || {}, changeNote: str(body.change_note, 200), source: "user" }) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/bibles$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { bibles: nv.bibles(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/bible\/organize$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    const discussion = str(body.discussion, 12000);
+                    if (!discussion) return fail(res, 400, "讨论内容为空"), true;
+                    try { return send(res, 200, { bible: await nv.organizeBible(id, discussion) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+
+                /* 人物 / 关系 / 大纲 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/characters$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { characters: nv.characters(id), relations: nv.relations(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/characters$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    if (!str(body.name, 80)) return fail(res, 400, "人物名不能为空"), true;
+                    return send(res, 200, { character: nv.saveCharacter(id, body) }), true;
+                }
+                if (m === "DELETE" && /^\/api\/novels\/[^/]+\/characters\/([^/]+)$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), cid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { ok: nv.removeCharacter(id, cid) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/relations$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    return send(res, 200, { relation: nv.saveRelation(id, body) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/outlines$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { outlines: nv.outlines(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/outlines$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    return send(res, 200, { outline: nv.saveOutline(id, body) }), true;
+                }
+
+                /* 章节 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/chapters$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { chapters: nv.chapters(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/chapters$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    return send(res, 201, { chapter: nv.createChapter(id, { chapterNo: body.chapter_no, title: body.title, outline: body.outline }) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/chapters\/([^/]+)$/.exec(p);
+                if (mm) {
+                    const id = decodeURIComponent(mm[1]), cid = decodeURIComponent(mm[2]);
+                    if (!hasNovel(id)) return true;
+                    if (m === "GET") {
+                        const ch = nv.chapter(id, cid);
+                        if (!ch) return fail(res, 404, "章节不存在"), true;
+                        return send(res, 200, { chapter: ch, versions: nv.versions(id, cid) }), true;
+                    }
+                    if (m === "PATCH") {
+                        let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                        if (body.content !== undefined) {
+                            const v = nv.editChapter(id, cid, str(String(body.content), 300000));
+                            if (!v) return fail(res, 404, "章节不存在"), true;
+                            nv.emit("chapter.updated", id, { chapter_id: cid, version_no: v.version_no });
+                            return send(res, 200, { chapter: nv.chapter(id, cid), version: v }), true;
+                        }
+                        const patch = {};
+                        for (const k of ["title", "outline", "status"]) if (body[k] !== undefined) patch[k] = str(String(body[k]), 8000);
+                        const ch = nv.updateChapter(id, cid, patch);
+                        if (!ch) return fail(res, 404, "章节不存在"), true;
+                        nv.emit("chapter.updated", id, { chapter_id: cid });
+                        return send(res, 200, { chapter: ch }), true;
+                    }
+                    if (m === "DELETE") return send(res, 200, { ok: !!nv.archiveChapter(id, cid) }), true;
+                }
+
+                /* 版本 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/chapters\/[^/]+\/versions$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), cid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { versions: nv.versions(id, cid) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/versions\/([^/]+)$/.exec(p);
+                if (mm && m === "GET") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    const v = nv.version(id, decodeURIComponent(mm[2]));
+                    if (!v) return fail(res, 404, "版本不存在"), true;
+                    return send(res, 200, { version: v }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/chapters\/[^/]+\/restore$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), cid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    const v = nv.restoreVersion(id, cid, body.version_id);
+                    if (!v) return fail(res, 404, "要恢复的版本不存在"), true;
+                    return send(res, 200, { version: v }), true;
+                }
+                /* AI 章节写作（异步：立即返回 task，前端轮询 chapter/revision 状态） */
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/chapters\/[^/]+\/write$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), cid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    nv.writeChapter(id, cid).catch((e) => log(`[novel] write 未捕获: ${e.message}`));
+                    return send(res, 202, { ok: true, chapter_id: cid }), true;
+                }
+
+                /* 批注 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/annotations$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    const chapterId = url.searchParams.get("chapter_id");
+                    return send(res, 200, { annotations: nv.annotations(id, chapterId) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/annotations$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    if (!str(body.quote, 4000) || !str(body.opinion, 2000)) return fail(res, 400, "选中内容或意见为空"), true;
+                    return send(res, 201, { annotation: nv.createAnnotation(id, body) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/annotations\/([^/]+)$/.exec(p);
+                if (mm) {
+                    const id = decodeURIComponent(mm[1]), aid = decodeURIComponent(mm[2]);
+                    if (!hasNovel(id)) return true;
+                    if (m === "PATCH") {
+                        let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                        const status = str(body.status, 30);
+                        if (!["open", "applying", "applied", "rejected", "failed"].includes(status)) return fail(res, 400, "无效的批注状态"), true;
+                        const a = nv.updateAnnotation(id, aid, { status });
+                        if (!a) return fail(res, 404, "批注不存在"), true;
+                        return send(res, 200, { annotation: a }), true;
+                    }
+                    if (m === "DELETE") return send(res, 200, { ok: nv.deleteAnnotation(id, aid) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/annotations\/[^/]+\/apply$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), aid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    try {
+                        const r = await nv.applyAnnotation(id, aid);
+                        return r.ok ? send(res, 200, r) : fail(res, 500, r.error), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+
+                /* 修改任务状态（轮询） */
+                mm = /^\/api\/novels\/([^/]+)\/revision-tasks\/([^/]+)$/.exec(p);
+                if (mm && m === "GET") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    const t = nv.revisionTask(id, decodeURIComponent(mm[2]));
+                    return t ? send(res, 200, { task: t }) : fail(res, 404, "任务不存在"), true;
+                }
+
+                /* Novel 事件（WS 之外的 REST 兜底，App 用它同步状态） */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/events$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    const afterId = int(url.searchParams.get("after"), 0, 0, Number.MAX_SAFE_INTEGER);
+                    return send(res, 200, { events: nv.events(id, afterId) }), true;
+                }
+
+                /* Skill 库 */
+                if (m === "GET" && p === "/api/novel-skills") {
+                    return send(res, 200, { skills: nv.skills() }), true;
+                }
+                if (m === "POST" && p === "/api/novel-skills/install") {
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    if (!str(body.name, 80)) return fail(res, 400, "Skill 名不能为空"), true;
+                    // 可执行插件必须显式批准，绝不静默安装执行
+                    if (body.permission === "executable" && !body.approved) return fail(res, 403, "可执行 Skill 需要显式批准", { code: "approval_required" }), true;
+                    return send(res, 200, { skill: nv.installSkill(body) }), true;
+                }
+                mm = /^\/api\/novel-skills\/([^/]+)\/(enable|disable|uninstall)$/.exec(p);
+                if (mm && m === "POST") {
+                    const sid = decodeURIComponent(mm[1]), act = mm[2];
+                    if (act === "uninstall") return send(res, 200, { ok: nv.uninstallSkill(sid) }), true;
+                    return send(res, 200, { skill: nv.toggleSkill(sid, act === "enable") }), true;
+                }
+
+                /* 研究中心 */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/research$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { sources: nv.researchList(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/research$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    if (!str(body.name, 200)) return fail(res, 400, "资料名不能为空"), true;
+                    return send(res, 201, { source: nv.addResearch(id, body) }), true;
+                }
+            }
+
             return fail(res, 404, "接口不存在", { code: "not_found" }), true;
         } catch (err) {
             log(`[myclaw] ${m} ${p} 失败: ${err.stack || err.message}`);

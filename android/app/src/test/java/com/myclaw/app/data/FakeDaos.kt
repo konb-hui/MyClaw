@@ -106,6 +106,16 @@ class FakeMessageDao : MessageDao {
         rows.entries.removeAll { it.value.clientMsgId in set }
     }
 
+    override suspend fun deleteByServerIds(serverIds: List<String>) {
+        val set = serverIds.toSet()
+        rows.entries.removeAll { it.value.serverId in set }
+    }
+
+    override suspend fun deleteBySeqRange(conversationIds: List<String>, fromSeq: Long, toSeq: Long) {
+        val set = conversationIds.toSet()
+        rows.entries.removeAll { it.value.conversationId in set && it.value.seq in fromSeq..toSeq }
+    }
+
     override suspend fun findByClientMsgId(clientMsgId: String): MessageEntity? =
         rows.values.firstOrNull { it.clientMsgId == clientMsgId }
 

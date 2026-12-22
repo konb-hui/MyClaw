@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -149,6 +149,222 @@ CREATE TABLE IF NOT EXISTS settings (
     value      TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+-- ============ Novel Studio（schema v3，本地优先；全部 IF NOT EXISTS，不重建不清空） ============
+-- 小说项目。status: draft | writing | paused | completed | archived。软删用 archived_at。
+CREATE TABLE IF NOT EXISTS novels (
+    id            TEXT PRIMARY KEY,
+    user_id       TEXT NOT NULL DEFAULT 'owner',
+    title         TEXT NOT NULL,
+    genre         TEXT,
+    summary       TEXT,
+    cover_path    TEXT,
+    status        TEXT NOT NULL DEFAULT 'draft',
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    archived_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_novels_user ON novels(user_id, updated_at);
+
+-- 企划/bible。每部小说多版本，content 存整份结构化 JSON。is_current 标记当前生效版本。
+CREATE TABLE IF NOT EXISTS novel_bibles (
+    id           TEXT PRIMARY KEY,
+    novel_id     TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    version_no   INTEGER NOT NULL,
+    content      TEXT NOT NULL,
+    change_note  TEXT,
+    source       TEXT NOT NULL DEFAULT 'user',   -- user | ai
+    is_current   INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    UNIQUE(novel_id, version_no)
+);
+CREATE INDEX IF NOT EXISTS idx_bibles_novel ON novel_bibles(novel_id, version_no);
+
+-- 人物档案 + 关系
+CREATE TABLE IF NOT EXISTS novel_characters (
+    id           TEXT PRIMARY KEY,
+    novel_id     TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    name         TEXT NOT NULL,
+    role         TEXT,                            -- protagonist | supporting | antagonist | minor
+    profile      TEXT NOT NULL DEFAULT '{}',      -- JSON：性格/外貌/背景/目标/口头禅…
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chars_novel ON novel_characters(novel_id, sort_order);
+CREATE TABLE IF NOT EXISTS novel_character_relations (
+    id           TEXT PRIMARY KEY,
+    novel_id     TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    from_id      TEXT NOT NULL REFERENCES novel_characters(id) ON DELETE CASCADE,
+    to_id        TEXT NOT NULL REFERENCES novel_characters(id) ON DELETE CASCADE,
+    relation     TEXT NOT NULL,
+    note         TEXT,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rel_novel ON novel_character_relations(novel_id);
+
+-- 大纲：分卷(volume) + 章节大纲(chapter)，用 parent_id 组织层级
+CREATE TABLE IF NOT EXISTS novel_outlines (
+    id           TEXT PRIMARY KEY,
+    novel_id     TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL,                   -- volume | chapter
+    parent_id    TEXT,
+    title        TEXT NOT NULL,
+    content      TEXT,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outlines_novel ON novel_outlines(novel_id, kind, sort_order);
+
+-- 章节。status: outline | writing | review | revising | approved | archived
+CREATE TABLE IF NOT EXISTS novel_chapters (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_no      INTEGER NOT NULL,
+    title           TEXT,
+    outline         TEXT,
+    status          TEXT NOT NULL DEFAULT 'outline',
+    current_version_id TEXT,
+    word_count      INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    archived_at     INTEGER,
+    UNIQUE(novel_id, chapter_no)
+);
+CREATE INDEX IF NOT EXISTS idx_chapters_novel ON novel_chapters(novel_id, chapter_no);
+
+-- 正文版本链。每次写作/润色/编辑/恢复都生成新版本，绝不覆盖唯一原稿。
+CREATE TABLE IF NOT EXISTS novel_versions (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT NOT NULL REFERENCES novel_chapters(id) ON DELETE CASCADE,
+    version_no      INTEGER NOT NULL,
+    parent_version_id TEXT,
+    source          TEXT NOT NULL,               -- ai_initial | ai_local | ai_polish | ai_restructure | user_edit | restore
+    reason          TEXT,
+    content         TEXT NOT NULL,
+    summary         TEXT,                        -- 本章摘要（AI 生成）
+    word_count      INTEGER NOT NULL DEFAULT 0,
+    change_note     TEXT,                        -- 新设定候选/新伏笔/连贯性结果（JSON）
+    annotation_id   TEXT,
+    task_id         TEXT,
+    created_at      INTEGER NOT NULL,
+    UNIQUE(chapter_id, version_no)
+);
+CREATE INDEX IF NOT EXISTS idx_versions_chapter ON novel_versions(chapter_id, version_no);
+
+-- 批注：稳定文本锚点，不单靠 offset（offset 会漂移）
+CREATE TABLE IF NOT EXISTS novel_annotations (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT NOT NULL REFERENCES novel_chapters(id) ON DELETE CASCADE,
+    target_version_id TEXT,
+    quote           TEXT NOT NULL,               -- 原文片段
+    anchor_before   TEXT,                        -- 前文锚点
+    anchor_after    TEXT,                        -- 后文锚点
+    paragraph_index INTEGER,                     -- 段落序号（辅助锚点）
+    opinion         TEXT NOT NULL,               -- 用户意见/修改要求
+    mode            TEXT NOT NULL DEFAULT 'local', -- local | polish | restructure | custom
+    status          TEXT NOT NULL DEFAULT 'open', -- open | applying | applied | rejected | failed
+    ai_result       TEXT,
+    revision_task_id TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_anno_chapter ON novel_annotations(chapter_id, status);
+
+-- 修改任务（可恢复状态）
+CREATE TABLE IF NOT EXISTS novel_revision_tasks (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT NOT NULL REFERENCES novel_chapters(id) ON DELETE CASCADE,
+    annotation_id   TEXT,
+    mode            TEXT NOT NULL,
+    status          TEXT NOT NULL,               -- queued | running | done | failed | cancelled
+    progress        INTEGER,
+    error           TEXT,
+    result_version_id TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    finished_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_revtask_novel ON novel_revision_tasks(novel_id, status);
+
+-- 小说专属 Skill（复用 agentapi 扫描，这里是安装/启用状态与来源追溯）
+CREATE TABLE IF NOT EXISTS novel_skills (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT,                        -- NULL=全局
+    name            TEXT NOT NULL,
+    version         TEXT,
+    description     TEXT,
+    source          TEXT,                        -- builtin | local | third_party
+    source_path     TEXT,
+    manifest        TEXT,                        -- JSON
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    permission      TEXT NOT NULL DEFAULT 'text', -- text | executable（需批准）
+    approved        INTEGER NOT NULL DEFAULT 0,
+    installed_at    INTEGER NOT NULL,
+    UNIQUE(novel_id, name)
+);
+
+-- 研究中心：资料来源与授权状态
+CREATE TABLE IF NOT EXISTS novel_research_sources (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    author          TEXT,
+    source_url      TEXT,
+    license_status  TEXT NOT NULL DEFAULT 'unknown', -- public_domain | licensed | user_provided | fair_use | unknown
+    rights_note     TEXT,
+    findings        TEXT,                        -- 结构化技法卡 JSON（不复制原文）
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_research_novel ON novel_research_sources(novel_id);
+
+-- 技法卡库
+CREATE TABLE IF NOT EXISTS novel_techniques (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT,
+    source_id       TEXT REFERENCES novel_research_sources(id) ON DELETE SET NULL,
+    title           TEXT NOT NULL,
+    category        TEXT,
+    content         TEXT NOT NULL,
+    applicable      TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tech_novel ON novel_techniques(novel_id);
+
+-- 学习日志：四类知识 A偏好 B作品专属 C章节临时 D通用经验
+CREATE TABLE IF NOT EXISTS novel_feedback (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    kind            TEXT NOT NULL,               -- accepted | rejected | manual_edit | rating
+    content         TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_novel ON novel_feedback(novel_id, created_at);
+CREATE TABLE IF NOT EXISTS novel_learning_logs (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT,
+    category        TEXT NOT NULL,               -- preference | work_specific | chapter_temp | general
+    status          TEXT NOT NULL DEFAULT 'candidate', -- candidate | approved | applied | rejected
+    content         TEXT NOT NULL,
+    audit           TEXT,                        -- JSON：来源/依据/回滚信息
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_learning_novel ON novel_learning_logs(novel_id, category);
+
+-- 小说事件（WS 广播用的领域事件留痕）
+CREATE TABLE IF NOT EXISTS novel_events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    event_type      TEXT NOT NULL,
+    payload         TEXT,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_nevents_novel ON novel_events(novel_id, id);
 `;
 
 /** 打开库并确保 schema 就位。返回 DatabaseSync。 */
@@ -181,8 +397,13 @@ export function openDb(dbPath, { log = () => {} } = {}) {
     return db;
 }
 
-/** v1 → v2：消息状态、任务归属、登录限流持久化。 */
+/** v1 → v2 → v3：消息状态、任务归属、登录限流持久化；v3 新增 Novel Studio 表。 */
 function migrate(db, from, log) {
+    if (from < 3) {
+        // Novel Studio 的 15 张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 在 openDb 时统一补齐，
+        // 这里只做需要「迁移旧数据」的增量处理。新表为空，无需回填。
+        log("[myclaw] 迁移 v2→v3：Novel Studio 表已就位（IF NOT EXISTS，未动现有数据）");
+    }
     if (from < 2) {
         const msgCols = db.prepare("PRAGMA table_info(messages)").all().map((r) => r.name);
         if (!msgCols.includes("status")) {

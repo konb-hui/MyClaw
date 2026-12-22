@@ -2,8 +2,10 @@ package com.myclaw.app
 
 import android.content.Context
 import com.myclaw.app.data.Api
+import com.myclaw.app.data.NovelApi
 import com.myclaw.app.data.ChatRepository
 import com.myclaw.app.data.LocalStore
+import com.myclaw.app.data.NovelRepository
 import com.myclaw.app.data.SettingsStore
 import com.myclaw.app.data.TokenAuthenticator
 import com.myclaw.app.data.WsClient
@@ -54,10 +56,16 @@ class AppContainer(context: Context) {
         .authenticator(authenticator)
         .build()
 
+    /** AI 写作/润色是长请求，单独给小说接口留足超时，不影响普通聊天的 60s 配置。 */
+    private val novelHttp: OkHttpClient = http.newBuilder()
+        .readTimeout(300, TimeUnit.SECONDS)
+        .build()
+
     private val converter =
         json.asConverterFactory("application/json".toMediaType())
 
     @Volatile private var apiRef: Api? = null
+    @Volatile private var novelApiRef: NovelApi? = null
 
     fun baseUrl(): String = local.serverUrl ?: ""
 
@@ -65,6 +73,7 @@ class AppContainer(context: Context) {
     fun setServer(base: String) {
         local.serverUrl = base
         apiRef = null
+        novelApiRef = null
     }
 
     fun api(): Api {
@@ -80,6 +89,21 @@ class AppContainer(context: Context) {
                 .build()
                 .create(Api::class.java)
             apiRef = a
+            return a
+        }
+    }
+
+    fun novelApi(): NovelApi {
+        novelApiRef?.let { return it }
+        synchronized(this) {
+            novelApiRef?.let { return it }
+            val a = Retrofit.Builder()
+                .baseUrl(baseUrl())
+                .client(novelHttp)
+                .addConverterFactory(converter)
+                .build()
+                .create(NovelApi::class.java)
+            novelApiRef = a
             return a
         }
     }
@@ -105,4 +129,5 @@ class AppContainer(context: Context) {
      * 放在容器里而不是 ViewModel 里，进程被系统拉起时前台服务也能自己把连接接上。
      */
     val repo: ChatRepository by lazy { ChatRepository(this) }
+    val novelRepo: NovelRepository by lazy { NovelRepository(this) }
 }
