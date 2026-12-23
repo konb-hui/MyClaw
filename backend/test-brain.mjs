@@ -174,6 +174,43 @@ ok("切 API 即时生效", st.apply.needs_restart === false && st.active.type ==
 const turn = brain.runtimeForTurn();
 ok("runtimeForTurn 给出 API", turn.kind === "api" && turn.model === "fake-small");
 
+console.log("== 对话与小说双通道 ==");
+// 对话走 CLI，小说单独选 API：互不影响
+st = brain.setActive({ type: "cli", cliId: "runtime" });
+ok("对话切回 CLI", brain.runtimeForTurn().kind === "cli");
+st = brain.setNovelActive({ type: "api", providerId: provider.id, apiModel: "fake-large" });
+ok("小说通道可单独设为 API", st.novel_active.type === "api" && st.novel_active.provider_id === provider.id && st.novel_active.api_model === "fake-large");
+ok("小说运行时给出 API 且用选定模型", brain.runtimeForNovel().kind === "api" && brain.runtimeForNovel().model === "fake-large");
+ok("对话运行时仍是 CLI", brain.runtimeForTurn().kind === "cli");
+ok("状态里回报小说通道", st.novel_runtime.kind === "api" && st.novel_runtime.model === "fake-large" && st.novel_runtime.provider_name === "假 API");
+ok("对话通道状态仍是 CLI 且切 API 不影响适配器重启提示", st.active.type === "cli" && st.apply.needs_restart === false);
+
+// 小说跟随对话：对话是 API 时小说也能用
+st = brain.setNovelActive({ mode: "inherit" });
+ok("小说通道切回跟随对话", st.novel_active.type === "inherit");
+st = brain.setActive({ type: "api", providerId: provider.id, apiModel: "fake-small" });
+ok("跟随对话时对话是 API，小说也用 API", brain.runtimeForNovel().kind === "api" && brain.runtimeForNovel().model === "fake-small");
+ok("跟随对话时状态正确", st.novel_runtime.kind === "api" && st.novel_runtime.model === "fake-small");
+
+// 对话是 CLI、小说跟随：小说应报不可用
+st = brain.setActive({ type: "cli", cliId: "runtime" });
+ok("对话 CLI 且无独立小说通道时小说不可用", brain.runtimeForNovel().kind === "cli");
+ok("小说通道状态显示未配置", st.novel_runtime.kind === "cli" && st.novel_runtime.provider_id === null);
+
+// 小说独立 API 缺 Key / 供应商被删售时给出可读错误
+const noKey = brain.upsertProvider({ name: "空 Key API", baseUrl: base });
+const noKeyId = noKey.providers.find((p) => p.name === "空 Key API").id;
+brain.setNovelActive({ type: "api", providerId: noKeyId, apiModel: "fake-small" });
+const badN = brain.runtimeForNovel();
+ok("小说独立 API 缺 Key 报错", badN.kind === "error" && /没有填 Key/.test(badN.error));
+ok("不存在的供应商选择会拒绝", (() => { try { brain.setNovelActive({ type: "api", providerId: "nope" }); return false; } catch { return true; } })());
+st = brain.removeProvider(noKeyId);
+ok("删除供应商后小说通道回退跟随", st.novel_active.type === "inherit");
+
+// 对话仍可走 API（原有能力不变）
+st = brain.setActive({ type: "api", providerId: provider.id, apiModel: "fake-small" });
+ok("对话能用 OpenAI 通道", brain.runtimeForTurn().kind === "api");
+
 let got = "";
 let thought = "";
 const r = await runApiChat({

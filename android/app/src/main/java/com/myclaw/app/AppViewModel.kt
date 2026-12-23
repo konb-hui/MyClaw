@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.myclaw.app.data.AppSettings
 import com.myclaw.app.data.ApiProvider
 import com.myclaw.app.data.BrainActiveRequest
+import com.myclaw.app.data.NovelBrainActiveRequest
 import com.myclaw.app.data.BrainState
 import com.myclaw.app.data.CliProfile
 import com.myclaw.app.data.CliSaveRequest
@@ -651,6 +652,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         brainMutation {
             repo.setBrainActive(
                 BrainActiveRequest(
+                    type = "api", providerId = provider.id,
+                    apiModel = model ?: provider.model.ifBlank { provider.models.firstOrNull() },
+                )
+            )
+        }
+    }
+
+    /** 小说通道：跟随对话，或单独选一个 OpenAI 兼容供应商（不影响对话用的通道）。 */
+    fun selectNovelChannel(mode: String, provider: ApiProvider? = null, model: String? = null) {
+        if (mode == "inherit") {
+            brainMutation { repo.setNovelActive(NovelBrainActiveRequest(mode = "inherit")) }
+            return
+        }
+        if (provider == null) {
+            repo.toast("先添加一个 API 供应商")
+            return
+        }
+        brainMutation {
+            repo.setNovelActive(
+                NovelBrainActiveRequest(
                     type = "api", providerId = provider.id,
                     apiModel = model ?: provider.model.ifBlank { provider.models.firstOrNull() },
                 )

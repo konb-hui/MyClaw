@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.42-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.43-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -457,6 +457,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.43 | 大脑支持对话/小说双通道：对话可继续用 CLI 也可切 OpenAI 协议，小说写作（写章、批注、连贯性检查、记忆提取）可单独选 OpenAI 兼容 API，互不影响；小说默认跟随对话；新增 `POST /api/brain/novel_active` 与 `novel_active`/`novel_runtime` 状态；删除供应商自动回退跟随，刷新模型同步校正；App 设置页新增「小说通道」选择区；补后端与 Android 单测 |
 | 0.1.42（二轮修复） | 记忆系统增量修复（schema v8）：重建旧章节时按证据恢复 stale 记忆并保留新旧来源、章节摘要重绑；快照改为增量记录 + 周期完整快照（可恢复时间点、保留策略，200 章仅 4 个完整快照）；检索候选集改为 FTS5 + 结构化 SQL + 人物状态/规则/伏笔多路召回，去掉 2000 条上限；超过 24000 字符的长章节按段落重叠分块提取、任一块失败安全重试不误报成功；补 v7→v8 迁移、200 章规模、3203 条记忆检索、31420 字符长章分块等回归测试并接入 CI |
 | 0.1.42 | 长篇小说记忆系统 Phase 1：新增 7 张记忆表 + FTS5（schema v7 向前兼容迁移）；章节保存后台提取 + 原文证据校验 + 低/中/高风险审核与冲突记录 + 改稿 stale/依赖标记/重建任务；写作前按任务检索并注入有限长度记忆上下文（保留章节来源）；App 新增「长篇记忆」页（总览/人物/时间线/伏笔/审核/搜索，支持接受/拒绝/手改）；补 Mock 回归与 50 章模拟测试并接入 CI，另附真实模型集成验证脚本 |
 | 0.1.40 | 小说工作室代码审查修复：局部修改安全闸（选区精确偏移/半句选区/空行分段/重复文本歧义拒绝/选区外逐字符校验，移除 80% 保留率）；写作真实注入启用 Skill 内容并按任务筛选、区分全局/作品专属；写章返回 revision task ID、App 按 task done/failed 判定并保留旧稿；研究资料嵌套文本计入 3000 字、unknown 授权默认禁分析需用户确认；旧版本批注冲突默认拒绝并可明确基于旧版建分支；小说测试接入 CI 并补 HTTP API 与 Android 单测；schema v6 向前兼容迁移 |

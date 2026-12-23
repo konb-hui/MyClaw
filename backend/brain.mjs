@@ -14,6 +14,7 @@ import * as store from "./store.mjs";
 const K_CLIS = "brain.clis";
 const K_PROVIDERS = "brain.providers";
 const K_ACTIVE = "brain.active";
+const K_NOVEL_ACTIVE = "brain.novel_active";
 const RUNTIME_ID = "runtime";
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 
@@ -98,6 +99,47 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
         return { type: "cli", cliId: RUNTIME_ID, model: runtime.model };
     }
 
+    /** 小说专用通道：null 表示跟随对话通道；否则是独立的 OpenAI 兼容供应商配置。 */
+    function novelActive() {
+        const a = read(K_NOVEL_ACTIVE, null);
+        if (a && a.type === "api" && a.providerId) return a;
+        return null;
+    }
+
+    function resolveApi(a) {
+        const p = providerList().find((x) => x.id === a.providerId);
+        if (!p) return { kind: "error", error: "小说通道的 API 供应商不存在，请在设置里重新选择" };
+        if (!p.apiKey) return { kind: "error", error: "小说通道的 API 还没有填 Key" };
+        if (!a.apiModel) return { kind: "error", error: "小说通道的 API 还没有选择模型" };
+        return { kind: "api", provider: p, model: a.apiModel, baseUrl: normalizeApiBase(p.baseUrl) };
+    }
+
+    /** 小说通道：单独配了 API 就用它；没配就跟随对话通道（对话是 API 就能用，是 CLI 则小说不可用）。 */
+    function runtimeForNovel() {
+        const na = novelActive();
+        if (na) return resolveApi(na);
+        return runtimeForTurn();
+    }
+
+    function setNovelActive(input = {}) {
+        const mode = clip(input.mode ?? input.type, 20).toLowerCase();
+        if (!mode || mode === "inherit" || mode === "follow") {
+            write(K_NOVEL_ACTIVE, null);
+            return state();
+        }
+        if (mode !== "api") throw new Error("小说通道只支持跟随对话或 OpenAI 协议 API");
+        const id = clip(input.providerId ?? input.provider_id, 64);
+        const p = providerList().find((x) => x.id === id);
+        if (!p) throw new Error("API 供应商不存在");
+        const model = clip(input.apiModel ?? input.api_model, 120) || p.model || p.models[0] || "";
+        if (model) {
+            p.model = model;
+            write(K_PROVIDERS, providerList().map((x) => (x.id === p.id ? p : x)));
+        }
+        write(K_NOVEL_ACTIVE, { type: "api", providerId: p.id, apiModel: model });
+        return state();
+    }
+
     function needsRestart(a) {
         if (a.type !== "cli") return false;
         const runtime = runtimeCli();
@@ -167,6 +209,11 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
             needs = needsRestart(a);
             hint = needs ? "CLI 已切换，适配器空闲时自动重启生效" : "正在使用当前进程里的 CLI";
         }
+        const na = novelActive();
+        const nrt = na ? resolveApi(na) : runtimeForTurn();
+        const novelRt = nrt.kind === "api"
+            ? { kind: "api", provider_id: nrt.provider.id, provider_name: nrt.provider.name || "", model: nrt.model, error: null }
+            : { kind: nrt.kind, provider_id: na?.providerId || null, provider_name: null, model: na?.apiModel || null, error: nrt.error || null };
         return {
             active: {
                 type: a.type,
@@ -186,6 +233,8 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
             },
             clis,
             providers: providers.map(pubProvider),
+            novel_active: na ? { type: "api", provider_id: na.providerId, api_model: na.apiModel || null } : { type: "inherit" },
+            novel_runtime: novelRt,
             apply: {
                 needs_restart: needs,
                 pending,
@@ -323,6 +372,8 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
             const runtime = runtimeCli();
             write(K_ACTIVE, { type: "cli", cliId: RUNTIME_ID, model: runtime.model });
         }
+        const na = novelActive();
+        if (na && na.providerId === id) write(K_NOVEL_ACTIVE, null);
         return state();
     }
 
@@ -435,6 +486,10 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
         if (a.type === "api" && a.providerId === p.id && (!a.apiModel || !models.includes(a.apiModel))) {
             write(K_ACTIVE, { ...a, apiModel: p.model });
         }
+        const na = novelActive();
+        if (na && na.providerId === p.id && (!na.apiModel || !models.includes(na.apiModel))) {
+            write(K_NOVEL_ACTIVE, { ...na, apiModel: p.model });
+        }
         log(`[myclaw] ${p.name} 加载到 ${models.length} 个模型`);
         return { ...state(), models };
     }
@@ -447,7 +502,7 @@ export function createBrain(db, { log = () => {}, onSwitch = () => {}, adapterIn
 
     return {
         state, setActive, upsertCli, removeCli, upsertProvider, removeProvider,
-        seedPresets, refreshModels, runtimeForTurn, cliEnv, applyNow,
+        seedPresets, refreshModels, runtimeForTurn, runtimeForNovel, setNovelActive, cliEnv, applyNow,
     };
 }
 

@@ -1174,6 +1174,7 @@ class ChatRepository(private val c: AppContainer) {
 
     suspend fun loadBrain(): BrainState = c.api().brain()
     suspend fun setBrainActive(body: BrainActiveRequest): BrainState = c.api().setBrainActive(body)
+    suspend fun setNovelActive(body: NovelBrainActiveRequest): BrainState = c.api().setNovelActive(body)
     suspend fun applyBrain(): BrainState = c.api().applyBrain()
     suspend fun saveBrainCli(body: CliSaveRequest): BrainState = c.api().saveBrainCli(body)
     suspend fun deleteBrainCli(id: String): BrainState = c.api().deleteBrainCli(id)

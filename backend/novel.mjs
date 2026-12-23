@@ -22,10 +22,10 @@ const SYS = `你是「MyClaw 小说工作室」的创作助手。你与用户长
 function buildDefaultAi(svc, log) {
     return async ({ system = SYS, prompt, maxChars = 8000, signal, model }) => {
         const brain = svc.brain;
-        const rt = brain.runtimeForTurn();
-        if (rt.kind === "error") throw Object.assign(new Error(rt.error), { status: 503 });
+        const rt = brain.runtimeForNovel();
+        if (rt.kind === "error") throw Object.assign(new Error(rt.error), { status: 503, code: "api_required" });
         if (rt.kind !== "api") {
-            throw Object.assign(new Error("小说创作需要配置 OpenAI 兼容通道（当前是 CLI 通道，宿主回合不提供独立创作调用）"), { status: 503, code: "api_required" });
+            throw Object.assign(new Error("小说创作需要 OpenAI 兼容通道：可在设置里给小说单独选一个 API，或把对话通道切到 OpenAI 协议（当前是 CLI 通道，宿主回合不提供独立创作调用）"), { status: 503, code: "api_required" });
         }
         let text = "";
         const out = await runApiChat({

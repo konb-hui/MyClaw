@@ -393,12 +393,40 @@ data class ApiProvider(
 )
 
 @Serializable
+data class NovelBrainActive(
+    /** inherit = 跟随对话通道；api = 单独用一个 OpenAI 兼容供应商 */
+    val type: String = "inherit",
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("api_model") val apiModel: String? = null,
+)
+
+@Serializable
+data class NovelBrainRuntime(
+    val kind: String = "",
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("provider_name") val providerName: String? = null,
+    val model: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
 data class BrainState(
     val active: BrainActive = BrainActive(),
     val runtime: BrainRuntime = BrainRuntime(),
     val clis: List<CliProfile> = emptyList(),
     val providers: List<ApiProvider> = emptyList(),
     val apply: BrainApply = BrainApply(),
+    @SerialName("novel_active") val novelActive: NovelBrainActive = NovelBrainActive(),
+    @SerialName("novel_runtime") val novelRuntime: NovelBrainRuntime = NovelBrainRuntime(),
+)
+
+@Serializable
+data class NovelBrainActiveRequest(
+    /** inherit / api */
+    val mode: String? = null,
+    val type: String? = null,
+    @SerialName("provider_id") val providerId: String? = null,
+    @SerialName("api_model") val apiModel: String? = null,
 )
 
 @Serializable

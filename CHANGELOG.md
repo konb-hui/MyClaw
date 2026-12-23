@@ -1,3 +1,10 @@
+## 0.1.43
+
+- 大脑配置支持「对话通道」与「小说通道」并存：
+  - 对话可以继续用 CLI，也可以切 OpenAI 协议；小说（写章、批注、连贯性检查、记忆提取）单独选一个 OpenAI 兼容 API，互不影响。
+  - 小说通道默认「跟随对话」；新增 `POST /api/brain/novel_active`（`mode: inherit` 或 `type: api` + `provider_id` / `api_model`），`GET /api/brain` 返回 `novel_active` 与 `novel_runtime`。
+  - 删除供应商时，若小说通道正指向它会自动回退为跟随对话；刷新模型列表会同步校正小说选中的模型。
+  - App 设置页「她的大脑」新增「小说通道」选择区，可点选供应商或手动换小说模型。
 # Changelog
 
 ## 0.1.42 记忆系统第二轮审查修复（schema v8）

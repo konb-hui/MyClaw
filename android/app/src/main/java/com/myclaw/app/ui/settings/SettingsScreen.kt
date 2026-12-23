@@ -767,6 +767,7 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
     var editProvider by remember { mutableStateOf<ApiProvider?>(null) }
     var modelProvider by remember { mutableStateOf<ApiProvider?>(null) }
     var removeProvider by remember { mutableStateOf<ApiProvider?>(null) }
+    var novelModelProvider by remember { mutableStateOf<ApiProvider?>(null) }
 
     SettingsCard(
         title = "她的大脑",
@@ -940,6 +941,63 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
                     Spacer(Modifier.width(6.dp))
                     Text("添加 API")
                 }
+                HorizontalDivider()
+                Text("小说通道", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "写章、批注、连贯性检查、记忆提取都走这条通道，不影响对话用的通道。没单独选就跟随对话。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val novelActive = st.novelActive
+                val novelRt = st.novelRuntime
+                val novelCurrent = when {
+                    novelRt.kind == "api" && !novelRt.error.isNullOrBlank() -> novelRt.error
+                    novelRt.kind == "api" -> "${novelRt.providerName ?: "API"} · ${novelRt.model ?: "未选模型"}" +
+                        if (novelActive.type == "inherit") "（跟随对话）" else ""
+                    novelRt.kind == "cli" -> "未配置：对话是 CLI 通道，请给小说单独选一个 API"
+                    !novelRt.error.isNullOrBlank() -> novelRt.error
+                    else -> "不可用"
+                }
+                InfoRow("小说当前", novelCurrent)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = novelActive.type == "inherit",
+                        enabled = !ui.saving,
+                        onClick = { vm.selectNovelChannel("inherit") },
+                        label = { Text("跟随对话") },
+                    )
+                    st.providers.forEach { p ->
+                        val on = novelActive.type == "api" && novelActive.providerId == p.id
+                        FilterChip(
+                            selected = on,
+                            enabled = !ui.saving,
+                            onClick = { vm.selectNovelChannel("api", p) },
+                            label = {
+                                Text(
+                                    if (on && !novelActive.apiModel.isNullOrBlank()) "${p.name} · ${novelActive.apiModel}" else p.name
+                                )
+                            },
+                        )
+                    }
+                }
+                if (novelActive.type == "api") {
+                    val novelProvider = st.providers.find { it.id == novelActive.providerId }
+                    if (novelProvider != null) {
+                        TextButton(
+                            onClick = {
+                                novelModelProvider = novelProvider.copy(model = novelActive.apiModel ?: novelProvider.model)
+                            },
+                            enabled = !ui.saving,
+                        ) { Text("换小说模型", style = MaterialTheme.typography.labelSmall) }
+                    }
+                }
+                if (!novelRt.error.isNullOrBlank()) {
+                    Text(novelRt.error, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                }
+
                 ui.error?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                 }
@@ -1000,6 +1058,13 @@ private fun BrainCard(vm: AppViewModel, ui: BrainUi) {
             provider = p,
             onPick = { m -> vm.selectBrainProvider(p, m); modelProvider = null },
             onDismiss = { modelProvider = null },
+        )
+    }
+    novelModelProvider?.let { p ->
+        ProviderModelDialog(
+            provider = p,
+            onPick = { m -> vm.selectNovelChannel("api", p, m); novelModelProvider = null },
+            onDismiss = { novelModelProvider = null },
         )
     }
     removeProvider?.let { p ->
