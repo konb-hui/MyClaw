@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.30-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.39-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -51,6 +51,7 @@ MyClaw 由两部分组成：
 - [x] 流式阶段就按她的换行分气泡，定稿前后显示一致；回答支持 Markdown（表格、代码块、链接、嵌套列表、任务清单）
 - [x] 多会话 = 多个 UI 分组，**共享同一个 Agent 大脑**（不会把上下文翻倍烧 token）
 - [x] 图片/文件发送、下载、图片双指缩放；APK 下载后可直接调起系统安装器
+- [x] 附件下载后自动另存一份到手机公共「下载」文件夹（`Download`），文件管理器可见；已缓存的老附件点开时补存
 - [x] 离线游标同步：服务端全局 `seq` 做游标，Room 去重落库，断线重连补齐
 - [x] 发送确认（`client_msg_id` 去重）、超时可重试，消息不会静默丢
 
@@ -59,6 +60,27 @@ MyClaw 由两部分组成：
 - [x] 任务列表、状态（进行中 / 完成 / 出错 / 待恢复）
 - [x] 取消、恢复任务；工具调用与事件时间线
 - [x] 前台「干活中」状态、看板实例状态汇总
+
+### 生图
+
+- [x] 「生图」页签：任务提示词、负面词、阶段、实时进度、模型、尺寸；进行中可一键停止
+- [x] 手动新建生图：自定义提示词/负面词/模型/尺寸/步数/CFG/种子；模型按画质排序、下拉选择并记住上次
+- [x] 任务分「我的生图 / 其他来源」两栏；MyClaw 建的任务可「重新生成」（同 id 覆盖、换新种子）
+- [x] 成图卡片与详情预览、看图/下载；提示词与负面词一键复制、长按选择
+- [x] 任务记录永久保存；后端代理 `/api/image/*`，配置路径走 `IMAGE_API_CONFIG`（不写死本机路径）
+
+### 小说工作室
+
+- [x] 书架与作品详情：作品状态、字数、章节列表，入口「研究与学习」「持续成长」
+- [x] 企划（Bible）多版本：世界观、人物档案、人物关系、主线、分卷与章节大纲、时间线、伏笔、叙事视角、写作风格与红线；卡片式可读排版，大纲按卷分组
+- [x] 章节正文：AI 写章（当前需切在 OpenAI 兼容 API 通道；共享 ACP 会话有 busy 锁，留 `novelAi` 一次性推理注入口）、阅读器、段落批注
+- [x] 局部修改安全闸：AI 若改丢选区之外的正文直接拒收，保住原稿
+- [x] 版本历史：每次写作/润色/编辑/恢复都生成新版本，不覆盖原稿，可查看与恢复；附纯汉字字数统计
+- [x] Skill 库：发现/安装/启用/停用/升级/卸载，路径穿越与未批准的可执行插件一律拦截
+- [x] 创作工具：连贯性分级检查（只出报告，绝不擅改正文）、伏笔追踪、时间线、自动摘要
+- [x] 研究与学习：研究资料（来源/作者/授权状态可追溯，单次摘录 ≤3000 字）、技法卡库、写作成长记录（反馈分为长期偏好/作品专属/章节临时/通用经验）
+- [x] 学习审批与审计：归纳只停在候选；应用经验、覆盖核心 Skill、删除重要资料需确认，变更留审计可回滚
+- [x] 持续成长：写作质量评估（只出报告）、Skill 自动测试、多模型写作对比（采纳才写成新版本）、Dreaming 式后台整理（只给候选建议）、长期成长记录与快照
 
 ### 通知与后台
 
@@ -327,7 +349,7 @@ MyClaw/
 ├── android/                     Android Studio 工程
 │   └── app/src/main/java/com/myclaw/app/
 │       ├── data/                Api、Room、DataStore、ChatRepository
-│       ├── ui/                  chat / tasks / messages / settings / login / theme
+│       ├── ui/                  chat / tasks / messages / imagejobs / novel / settings / login / theme
 │       ├── AppViewModel.kt      页面状态与操作
 │       ├── Notify.kt            通知渠道（震动/静音拆分）
 │       ├── RealtimeService.kt   前台服务，保活 /ws/v2
@@ -342,6 +364,7 @@ MyClaw/
 │   ├── brain.mjs                大脑（CLI/API）与适配器切换
 │   ├── presets.mjs              自动识别已装 CLI
 │   ├── agentapi.mjs             她的设定 / Skills / MCP 清单
+│   ├── novel*.mjs               小说工作室（存储/工具/学习/成长四阶段）
 │   └── patch-*.mjs              给宿主 server.mjs 打补丁
 ├── docs/                        API_SPEC / BUILD / CONFIG / PROJECT_ANALYSIS
 ├── tools/                       本机辅助脚本（投递 APK、只读查库）
@@ -361,6 +384,7 @@ node test-segments.mjs     # 分段器边界：25 项（围栏/缩进代码/引�
 node test-reliability.mjs  # 一轮回复原子性：16 项（回滚/通知/广播失败）
 node test-e2e.mjs          # 端到端：93 项（认证/权限/同步/断线/多设备/老协议回归）
 node test-brain.mjs        # 大脑切换与适配器状态
+node test-novel.mjs        # 小说工作室：企划/章节/版本/批注/连贯性/Skill/研究/成长
 ```
 
 Android：
@@ -430,6 +454,15 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.39 | 附件下载后自动另存一份到手机公共「下载」文件夹（`Download`），文件管理器可见；已缓存的旧附件点开时补存 |
+| 0.1.38 | 小说企划与人物档案改为可读排版（卡片化、标签+内容，不再直接显示原始 JSON 与 `
+`）；大纲按卷分组；修正作品详情章节计数一直显示 `0/0` |
+| 0.1.37 | 生图提示词与负面词支持一键复制、长按选择 |
+| 0.1.36 | 小说工作室 Phase 4：写作质量评估（只报告）、Skill 自动测试、多模型写作对比（采纳才成新版本）、Dreaming 式后台整理（只给候选）、长期成长记录与快照；同步 App versionName/versionCode |
+| 0.1.35 | 小说工作室 Phase 3：研究与学习（研究资料/技法卡库/写作成长记录与反馈分类/Skill 改进草稿与自测清单/审批、审计与回滚） |
+| 0.1.34 | 小说工作室 Phase 2：Skill 库（安装/启用/停用/升级/卸载，路径穿越与未批准插件拦截）、连贯性分级检查、伏笔追踪、时间线、自动摘要 |
+| 0.1.33 | 小说工作室 Phase 1：书架/企划/人物与世界观/分卷大纲/AI 写章/阅读器/段落批注/局部修改安全闸/版本管理 |
+| 0.1.32 | 发消息直走 REST 并在确认后启动状态轮询；兼容数字 `turn_id`；重连同步移入后台 |
 | 0.1.30 | 生图任务分「我的生图 / 其他来源」两栏可切换；MyClaw 建的图可「重新生成」（同 id 覆盖、换新种子）。后端加生图代理路由（列表/详情/停止/重新生成/提交/模型），配置路径走 `IMAGE_API_CONFIG` 环境变量，不写死本机路径 |
 | 0.1.29 | 新建生图弹窗：模型按画质排序、改为下拉选择、记住上次所选模型 |
 | 0.1.28 | 手动新建生图入口（自定义提示词/负面词/模型/尺寸等），进度、看图、下载齐；生图任务记录改为永久保存 |
