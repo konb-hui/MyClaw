@@ -454,6 +454,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 删除一条生图记录；成功的回调给界面关弹窗用。 */
+    fun deleteImageJob(id: String, onDeleted: () -> Unit = {}) {
+        viewModelScope.launch {
+            runCatching { repo.deleteImageJob(id) }
+                .onSuccess { onDeleted() }
+                .onFailure { repo.toast(it.message ?: "删除失败") }
+        }
+    }
+
     private val _imageModels = MutableStateFlow<List<String>>(emptyList())
     val imageModels: StateFlow<List<String>> = _imageModels.asStateFlow()
 

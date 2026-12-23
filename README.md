@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.40-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.41-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -455,6 +455,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 | 版本 | 内容 |
 | --- | --- |
 | 0.1.40 | 小说工作室代码审查修复：局部修改安全闸（选区精确偏移/半句选区/空行分段/重复文本歧义拒绝/选区外逐字符校验，移除 80% 保留率）；写作真实注入启用 Skill 内容并按任务筛选、区分全局/作品专属；写章返回 revision task ID、App 按 task done/failed 判定并保留旧稿；研究资料嵌套文本计入 3000 字、unknown 授权默认禁分析需用户确认；旧版本批注冲突默认拒绝并可明确基于旧版建分支；小说测试接入 CI 并补 HTTP API 与 Android 单测；schema v6 向前兼容迁移 |
+| 0.1.41 | 生图记录支持删除：App「我的生图」与「其他来源」都能删单条记录（含结果图文件），进行中的任务需先停止；后端补 `DELETE /api/image/jobs/{id}` 代理与生图服务删除接口 |
 | 0.1.39 | 附件下载后自动另存一份到手机公共「下载」文件夹（`Download`），文件管理器可见；已缓存的旧附件点开时补存 |
 | 0.1.38 | 小说企划与人物档案改为可读排版（卡片化、标签+内容，不再直接显示原始 JSON 与 `
 `）；大纲按卷分组；修正作品详情章节计数一直显示 `0/0` |

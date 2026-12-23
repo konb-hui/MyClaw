@@ -98,6 +98,10 @@ interface Api {
     @POST("api/image/jobs/{id}/regenerate")
     suspend fun regenerateImageJob(@Path("id") id: String): ImageJobCreateResponse
 
+    /** 删除一条生图记录（不限来源）。 */
+    @DELETE("api/image/jobs/{id}")
+    suspend fun deleteImageJob(@Path("id") id: String): SimpleOk
+
     /** 生图结果图：经后端代理 /api/image/{name}，后端补 8190 key。 */
     @Streaming
     @GET("api/image/{name}")

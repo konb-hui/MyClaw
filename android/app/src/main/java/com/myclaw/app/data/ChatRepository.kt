@@ -377,6 +377,17 @@ class ChatRepository(private val c: AppContainer) {
         }
     }
 
+    /** 删除一条生图记录（App 创建的和其他来源的都行），删完刷新列表。 */
+    suspend fun deleteImageJob(id: String) {
+        try {
+            c.api().deleteImageJob(id)
+            toast("已删除这条生图记录")
+            refreshImageJobs()
+        } catch (e: HttpException) {
+            throw RepoException(httpErrorText(e))
+        }
+    }
+
     /** 手动提交一张生图任务，提交后刷新列表。 */
     suspend fun createImageJob(req: ImageJobCreateRequest): ImageJobCreateResponse {
         try {

@@ -26,6 +26,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -108,6 +109,7 @@ fun ImageJobsScreen(vm: AppViewModel) {
     val lastModel by vm.lastImageModel.collectAsStateWithLifecycle()
     val submitting by vm.imageSubmitting.collectAsStateWithLifecycle()
     var selected by remember { mutableStateOf<ImageJobDto?>(null) }
+    var pendingDelete by remember { mutableStateOf<ImageJobDto?>(null) }
     var showCreate by remember { mutableStateOf(false) }
     // 两个列表切换：0=我在 MyClaw 创建的，1=其他地方调用的。
     var tab by remember { mutableStateOf(0) }
@@ -189,7 +191,13 @@ fun ImageJobsScreen(vm: AppViewModel) {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(visibleJobs, key = { it.id }) { job ->
-                        ImageJobCard(vm = vm, job = job, onClick = { selected = job }, onStop = { vm.cancelImageJob(job.id) })
+                        ImageJobCard(
+                            vm = vm,
+                            job = job,
+                            onClick = { selected = job },
+                            onStop = { vm.cancelImageJob(job.id) },
+                            onDelete = { pendingDelete = job },
+                        )
                     }
                 }
             }
@@ -208,7 +216,31 @@ fun ImageJobsScreen(vm: AppViewModel) {
     }
 
     selected?.let { job ->
-        ImageJobDetailDialog(vm = vm, job = job, onDismiss = { selected = null }, onStop = { vm.cancelImageJob(job.id) })
+        ImageJobDetailDialog(
+            vm = vm,
+            job = job,
+            onDismiss = { selected = null },
+            onStop = { vm.cancelImageJob(job.id) },
+            onDelete = { pendingDelete = job },
+        )
+    }
+
+    pendingDelete?.let { job ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除这条生图记录？") },
+            text = { Text("记录和生成的结果图会一起删掉，删了找不回来。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    if (selected?.id == job.id) selected = null
+                    vm.deleteImageJob(job.id)
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+        )
     }
 }
 
@@ -255,6 +287,7 @@ private fun ImageJobCard(
     job: ImageJobDto,
     onClick: () -> Unit,
     onStop: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val active = job.status == "queued" || job.status == "running"
     Card(
@@ -266,6 +299,16 @@ private fun ImageJobCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(job.model.ifBlank { "生图" }, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                 StatusChip(imageStatusLabel(job.status), imageStatusColor(job.status))
+                if (!active) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Filled.Delete,
+                            contentDescription = "删除记录",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 SelectionContainer(modifier = Modifier.weight(1f)) {
@@ -463,7 +506,7 @@ private fun CreateImageDialog(
 }
 
 @Composable
-private fun ImageJobDetailDialog(vm: AppViewModel, job: ImageJobDto, onDismiss: () -> Unit, onStop: () -> Unit) {
+private fun ImageJobDetailDialog(vm: AppViewModel, job: ImageJobDto, onDismiss: () -> Unit, onStop: () -> Unit, onDelete: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val regenerating by vm.imageRegenerating.collectAsStateWithLifecycle()
@@ -570,21 +613,25 @@ private fun ImageJobDetailDialog(vm: AppViewModel, job: ImageJobDto, onDismiss: 
             }
         },
         confirmButton = {
-            if (isMine && !active) {
-                TextButton(
-                    onClick = { scope.launch { vm.regenerateImageJob(job.id) } },
-                    enabled = regenerating == null,
-                ) {
-                    if (regenerating == job.id) CircularProgressIndicator(modifier = Modifier.height(16.dp), strokeWidth = 2.dp)
-                    else Text("重新生成")
+            Row {
+                if (!active) {
+                    TextButton(onClick = onDelete) { Text("删除记录", color = MaterialTheme.colorScheme.error) }
                 }
-            } else {
-                TextButton(onClick = onDismiss) { Text("关闭") }
+                if (isMine && !active) {
+                    TextButton(
+                        onClick = { scope.launch { vm.regenerateImageJob(job.id) } },
+                        enabled = regenerating == null,
+                    ) {
+                        if (regenerating == job.id) CircularProgressIndicator(modifier = Modifier.height(16.dp), strokeWidth = 2.dp)
+                        else Text("重新生成")
+                    }
+                } else {
+                    TextButton(onClick = onDismiss) { Text("关闭") }
+                }
             }
         },
         dismissButton = {
             if (active) TextButton(onClick = onStop) { Text("停止生图", color = MaterialTheme.colorScheme.error) }
-            else if (isMine) TextButton(onClick = onDismiss) { Text("关闭") }
         },
     )
 }

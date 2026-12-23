@@ -428,6 +428,10 @@ export function createHttpRoutes(svc, ctx) {
                 return proxyImageApi(res, `/v1/images/jobs/${encodeURIComponent(decodeURIComponent(mm[1]))}/regenerate`, { method: "POST" }), true;
             }
             mm = /^\/api\/image\/jobs\/([^/]+)$/.exec(p);
+            if (mm && m === "DELETE") {
+                return proxyImageApi(res, `/v1/images/jobs/${encodeURIComponent(decodeURIComponent(mm[1]))}`, { method: "DELETE" }), true;
+            }
+            mm = /^\/api\/image\/jobs\/([^/]+)$/.exec(p);
             if (mm && m === "GET") {
                 return proxyImageApi(res, `/v1/images/jobs/${encodeURIComponent(decodeURIComponent(mm[1]))}`), true;
             }
