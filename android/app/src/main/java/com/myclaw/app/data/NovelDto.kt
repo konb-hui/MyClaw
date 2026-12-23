@@ -266,6 +266,15 @@ data class RecommendedSkillDto(
 /* ───────────── Phase 2：连贯性 / 伏笔 / 时间线 ───────────── */
 
 @Serializable
+data class ConsistencyDocChangeDto(
+    val target: String? = null,
+    val label: String? = null,
+    val field: String? = null,
+    val old: String? = null,
+    val new: String? = null,
+    val reason: String? = null,
+)
+@Serializable
 data class ConsistencyItemDto(
     val level: String = "suggestion",
     val category: String? = null,
@@ -278,6 +287,7 @@ data class ConsistencyItemDto(
     @SerialName("handled_chapter_no") val handledChapterNo: Int? = null,
     @SerialName("manual_reason") val manualReason: String? = null,
     @SerialName("last_error") val lastError: String? = null,
+    @SerialName("doc_changes") val docChanges: List<ConsistencyDocChangeDto>? = null,
 )
 @Serializable
 data class ConsistencyCountsDto(

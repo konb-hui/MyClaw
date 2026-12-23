@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.45-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.46-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -457,7 +457,8 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
-| 0.1.45 | 检查项处理状态清晰化：设定/大纲类或无正文的条目标「需手动处理」并给原因，不误改正文；每条显示待处理/已处理/需手动/已忽略，已处理带新版本号，报告头显示各类计数 |
+| 0.1.46 | 连贯性检查的设定/人物档案/大纲/章节大纲改由 AI 直接修订：AI 返回结构化修改，后端校验原文片段唯一命中后落库；企划生成新版本保留旧版，人物/大纲/章节大纲记录改动前后；校验失败整条拒收不改文档；需手动条目可再点 AI 处理；补后端回归测试 |
+| 0.1.45 | 检查项处理状态清晰化：无正文等条目给明确原因，每条显示待处理/已处理/需手动/已忽略，已处理带新版本号，报告头显示各类计数 |
 | 0.1.44 | 连贯性检查改后台任务并带阶段/百分比进度；检查后每条可让 AI 修订或忽略，整份报告可一键修订并生成新版本（旧版保留可回退，空/截断结果拒收）；schema v9 新增连贯性任务表；补后端与 Android 单测 |
 | 0.1.43 | 大脑支持对话/小说双通道：对话可继续用 CLI 也可切 OpenAI 协议，小说写作（写章、批注、连贯性检查、记忆提取）可单独选 OpenAI 兼容 API，互不影响；小说默认跟随对话；新增 `POST /api/brain/novel_active` 与 `novel_active`/`novel_runtime` 状态；删除供应商自动回退跟随，刷新模型同步校正；App 设置页新增「小说通道」选择区；补后端与 Android 单测 |
 | 0.1.42（二轮修复） | 记忆系统增量修复（schema v8）：重建旧章节时按证据恢复 stale 记忆并保留新旧来源、章节摘要重绑；快照改为增量记录 + 周期完整快照（可恢复时间点、保留策略，200 章仅 4 个完整快照）；检索候选集改为 FTS5 + 结构化 SQL + 人物状态/规则/伏笔多路召回，去掉 2000 条上限；超过 24000 字符的长章节按段落重叠分块提取、任一块失败安全重试不误报成功；补 v7→v8 迁移、200 章规模、3203 条记忆检索、31420 字符长章分块等回归测试并接入 CI |

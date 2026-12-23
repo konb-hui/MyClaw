@@ -600,13 +600,245 @@ ${target.content.slice(0, 12000)}
         return null;
     }
 
-    /** 判断检查项是否只在说设定/大纲文档：这类不能靠改正文解决，标为需手动处理。 */
-    function documentOnlyReason(item) {
-        const loc = String(item?.location || "");
-        if (/人物档案|章节大纲|大纲条目|世界观|人物关系|主悬念|序章目标|章纲|时间线|关系红线|关系阶段|关系六阶段|关系锚点/.test(loc)) {
-            return "这条涉及设定/大纲文档，AI 不会改正文，请手动修改对应文档，或忽略";
+    /** 检查项是否指向设定/大纲/人物档案等文档：这类走文档修订，而不是改章节正文。 */
+    const DOC_LOCATION_RE = /人物档案|章节大纲|大纲条目|大纲|世界观|人物关系|主悬念|序章目标|章纲|时间线|关系红线|关系阶段|关系六阶段|关系锚点|设定|存在感/;
+    function isDocumentItem(item) {
+        return DOC_LOCATION_RE.test(String(item?.location || ""));
+    }
+
+    /** 把当前设定、人物档案、大纲与章节大纲整理成带定位编号的目录，供 AI 返回可校验的修改。 */
+    function buildDocsCatalog(novelId) {
+        const bible = ns.latestBible(db, novelId);
+        const bibleContent = bible?.content || {};
+        const chars = ns.listCharacters(db, novelId);
+        const outlines = ns.listOutlines(db, novelId);
+        const chapters = ns.listChapters(db, novelId);
+        const lines = [];
+        lines.push("【企划/设定（target=bible，field 填字段名）】");
+        for (const [k, v] of Object.entries(bibleContent)) {
+            lines.push(`- ${k}：${typeof v === "string" ? v : JSON.stringify(v)}`);
         }
-        return null;
+        lines.push("\n【人物档案（target=character，ref 用 C 编号或角色名）】");
+        chars.forEach((c, i) => lines.push(`C${i + 1} ${c.name}｜角色：${c.role || ""}｜档案：${JSON.stringify(c.profile || {})}`));
+        lines.push("\n【大纲条目（target=outline，ref 用 O 编号或唯一标题）】");
+        outlines.forEach((o, i) => lines.push(`O${i + 1} [${o.kind}] ${o.title}：${o.content || ""}`));
+        lines.push("\n【章节标题与章节大纲（target=chapter，ref 填章号数字）】");
+        for (const c of chapters) {
+            lines.push(`第${c.chapter_no}章｜标题：${c.title || ""}｜章节大纲：${c.outline || ""}`);
+        }
+        return lines.join("\n").slice(0, 40000);
+    }
+
+    /** 对单个文本字段做替换：find 必须在字段中只出现一次；省略 find 表示整段替换。 */
+    function replaceDocText(cur, edit, label) {
+        const find = typeof edit.find === "string" ? edit.find : "";
+        const rep = edit.replace;
+        if (typeof cur === "string" && typeof rep === "string") {
+            if (find) {
+                const first = cur.indexOf(find);
+                if (first < 0) throw new Error(`${label}：找不到要替换的原文片段`);
+                if (cur.indexOf(find, first + 1) >= 0) throw new Error(`${label}：原文片段出现多次，无法唯一定位`);
+                const next = cur.slice(0, first) + rep + cur.slice(first + find.length);
+                if (!next.trim()) throw new Error(`${label}：修改后内容为空`);
+                if (next === cur) throw new Error(`${label}：没有产生改动`);
+                return next;
+            }
+            if (!rep.trim()) throw new Error(`${label}：替换内容为空`);
+            if (rep === cur) throw new Error(`${label}：没有产生改动`);
+            return rep;
+        }
+        if (find) throw new Error(`${label}：该字段不是纯文本，不能按片段替换`);
+        if (rep == null || (typeof rep === "string" && !rep.trim())) throw new Error(`${label}：替换内容为空`);
+        if (JSON.stringify(rep) === JSON.stringify(cur)) throw new Error(`${label}：没有产生改动`);
+        return rep;
+    }
+
+    /**
+     * 校验并应用 AI 对设定/人物档案/大纲/章节大纲的修改。
+     * 全部编辑先校验，再在一个事务里落库；任意一条不合法则整条作废、不改任何文档。
+     * 返回变更记录（旧值/新值），供报告与界面展示。
+     */
+    function applyDocEdits(novelId, edits) {
+        const bibleRow = ns.latestBible(db, novelId);
+        const bible = JSON.parse(JSON.stringify(bibleRow?.content || {}));
+        let bibleChanged = false;
+        const chars = ns.listCharacters(db, novelId);
+        const charByRef = new Map(chars.map((c, i) => [`C${i + 1}`, c]));
+        const charById = new Map(chars.map((c) => [c.id, { ...c, profile: JSON.parse(JSON.stringify(c.profile || {})), _dirty: false }]));
+        const outlines = ns.listOutlines(db, novelId);
+        const outlineByRef = new Map(outlines.map((o, i) => [`O${i + 1}`, o]));
+        const outlineById = new Map(outlines.map((o) => [o.id, { ...o, _dirty: false }]));
+        const chapters = ns.listChapters(db, novelId);
+        const chapterById = new Map(chapters.map((c) => [c.id, { ...c, _dirty: false }]));
+        const changes = [];
+        for (const raw of edits) {
+            const edit = raw && typeof raw === "object" ? raw : {};
+            const target = String(edit.target || "");
+            const field = String(edit.field || "");
+            const reason = String(edit.reason || "").slice(0, 300);
+            if (target === "bible") {
+                if (!field || !(field in bible)) throw new Error(`找不到设定字段「${field}」`);
+                const before = bible[field];
+                const next = replaceDocText(before, edit, `设定·${field}`);
+                bible[field] = next;
+                bibleChanged = true;
+                changes.push({ target: "bible", label: `企划·${field}`, field, old: typeof before === "string" ? before.slice(0, 2000) : JSON.stringify(before).slice(0, 2000), new: typeof next === "string" ? next.slice(0, 2000) : JSON.stringify(next).slice(0, 2000), reason });
+                continue;
+            }
+            if (target === "character") {
+                let ch = edit.ref ? charByRef.get(String(edit.ref)) : null;
+                const name = String(edit.ref || edit.name || "").trim();
+                if (!ch && name) {
+                    const hits = chars.filter((c) => c.name === name);
+                    if (hits.length === 1) ch = hits[0];
+                    else if (hits.length > 1) throw new Error(`人物「${name}」重名，无法唯一定位`);
+                }
+                if (!ch) throw new Error(`找不到人物档案「${name || edit.ref || ""}」`);
+                const state = charById.get(ch.id);
+                if (!field) throw new Error("人物档案修改缺少 field");
+                if (field === "name" || field === "role") {
+                    const before = state[field] || "";
+                    const next = replaceDocText(before, edit, `人物档案·${state.name}·${field}`);
+                    state[field] = next; state._dirty = true;
+                    changes.push({ target: "character", label: `人物档案·${ch.name}·${field}`, field, old: before, new: next, reason });
+                } else {
+                    const before = state.profile[field];
+                    const hasKey = field in state.profile;
+                    const cur = hasKey ? before : "";
+                    const next = hasKey
+                        ? replaceDocText(cur, edit, `人物档案·${ch.name}·${field}`)
+                        : (String(edit.find || "") ? (() => { throw new Error(`人物档案「${ch.name}」没有字段「${field}」`); })() : replaceDocText(undefined, edit, `人物档案·${ch.name}·${field}`));
+                    state.profile[field] = next; state._dirty = true;
+                    changes.push({ target: "character", label: `人物档案·${ch.name}·${field}`, field, old: hasKey ? (typeof before === "string" ? before : JSON.stringify(before)).slice(0, 2000) : "", new: (typeof next === "string" ? next : JSON.stringify(next)).slice(0, 2000), reason });
+                }
+                continue;
+            }
+            if (target === "outline") {
+                let o = edit.ref ? outlineByRef.get(String(edit.ref)) : null;
+                const title = String(edit.ref || edit.title || "").trim();
+                if (!o && title) {
+                    const hits = outlines.filter((x) => x.title === title);
+                    if (hits.length === 1) o = hits[0];
+                    else if (hits.length > 1) throw new Error(`大纲标题「${title}」重名，无法唯一定位`);
+                }
+                if (!o) throw new Error(`找不到大纲条目「${title || edit.ref || ""}」`);
+                const state = outlineById.get(o.id);
+                const f = field || "content";
+                if (f !== "title" && f !== "content") throw new Error(`大纲条目不支持修改字段「${f}」`);
+                const before = state[f] || "";
+                const next = replaceDocText(before, edit, `大纲·${state.title}·${f}`);
+                state[f] = next; state._dirty = true;
+                changes.push({ target: "outline", label: `大纲·${state.title}·${f === "title" ? "标题" : "内容"}`, field: f, old: before.slice(0, 2000), new: next.slice(0, 2000), reason });
+                continue;
+            }
+            if (target === "chapter") {
+                const no = Number(edit.ref ?? edit.chapter_no);
+                const ch = chapters.find((c) => Number(c.chapter_no) === no);
+                if (!ch) throw new Error(`找不到第 ${edit.ref ?? edit.chapter_no} 章`);
+                const state = chapterById.get(ch.id);
+                const f = field || "outline";
+                if (f !== "title" && f !== "outline") throw new Error(`章节只支持修改标题或章节大纲，不支持「${f}」`);
+                const before = state[f] || "";
+                const next = replaceDocText(before, edit, `第${no}章·${f === "title" ? "标题" : "章节大纲"}`);
+                state[f] = next; state._dirty = true;
+                changes.push({ target: "chapter", label: `第${no}章·${f === "title" ? "标题" : "章节大纲"}`, field: f, old: before.slice(0, 2000), new: next.slice(0, 2000), reason });
+                continue;
+            }
+            throw new Error(`未知的修改目标「${target}」`);
+        }
+        if (!changes.length) throw new Error("AI 没有给出可应用的修改");
+        const changedChars = [...charById.values()].filter((c) => c._dirty);
+        const changedOutlines = [...outlineById.values()].filter((o) => o._dirty);
+        const changedChapters = [...chapterById.values()].filter((c) => c._dirty);
+        tx(db, () => {
+            if (bibleChanged) {
+                ns.addBible(db, novelId, {
+                    content: bible,
+                    changeNote: `连贯性 AI 修订：${changes.map((c) => c.label).slice(0, 4).join("、")}`.slice(0, 300),
+                    source: "ai",
+                });
+            }
+            for (const c of changedChars) ns.upsertCharacter(db, novelId, { id: c.id, name: c.name, role: c.role, profile: c.profile });
+            for (const o of changedOutlines) ns.upsertOutline(db, novelId, { id: o.id, title: o.title, content: o.content });
+            for (const c of changedChapters) ns.updateChapter(db, c.id, novelId, { title: c.title, outline: c.outline });
+        });
+        if (bibleChanged) emit("bible.updated", novelId, { version_no: ns.latestBible(db, novelId)?.version_no });
+        for (const c of changedChapters) emit("chapter.updated", novelId, { chapter_id: c.id, doc_only: true });
+        emit("consistency.docs_fixed", novelId, { changes: changes.map((c) => c.label) });
+        return changes;
+    }
+
+    /** 批量修订指向文档的检查项：一次 AI 调用给出结构化修改，逐条校验落库。 */
+    async function fixDocItems(novelId, docItems) {
+        const catalog = buildDocsCatalog(novelId);
+        const itemLines = docItems.map(({ index, item }) =>
+            `#${index}【${item.category || "连贯性"}｜${item.location || "未指明"}】${item.description || ""}${item.suggestion ? `\n建议：${item.suggestion}` : ""}`
+        ).join("\n");
+        const prompt = `你是小说设定与大纲修订编辑。下面是连贯性检查指出的问题，它们指向设定、人物档案、大纲或章节大纲。请直接修改对应文档，把问题解决掉。
+要求：
+- 只做最小必要修改，保留其他信息；不要改正文。
+- 能通过修改文档消除矛盾就直接改；确实需要用户拍板且无法自行决定的，放进 unresolved 并写明原因。
+- 每条修改必须带 item_index（问题编号）和 reason。
+- find 必须逐字摘自当前字段原文，并在该字段中只出现一次；省略 find 表示用 replace 替换整个字段/条目。
+- 只输出一个 JSON 对象，不要解释：
+{"edits":[{"item_index":0,"target":"bible","field":"世界观","find":"原文","replace":"新文","reason":"..."}],"unresolved":[{"item_index":1,"reason":"..."}]}
+目标写法：
+- 企划/设定：{"target":"bible","field":"字段名","find":"...","replace":"..."}
+- 人物档案：{"target":"character","ref":"C1 或 name 填角色名","field":"profile 里的键，或 name/role","find":"...","replace":"..."}
+- 大纲条目：{"target":"outline","ref":"O1（或 title 填唯一标题）","field":"content 或 title","find":"...","replace":"..."}
+- 章节标题/章节大纲：{"target":"chapter","ref":章号数字,"field":"outline 或 title","find":"...","replace":"..."}
+
+【文档目录（当前最新）】
+${catalog}
+【检查项】
+${itemLines}`;
+        const raw = await ai({ prompt, maxChars: 16000 });
+        let parsed = null;
+        try {
+            const t = String(raw || "").replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
+            const s = t.indexOf("{"), e = t.lastIndexOf("}");
+            parsed = JSON.parse(s >= 0 && e > s ? t.slice(s, e + 1) : t);
+        } catch { parsed = null; }
+        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.edits)) {
+            const err = "AI 返回的文档修改方案不是合法 JSON，未修改任何文档";
+            const patches = {};
+            for (const { index } of docItems) patches[index] = { status: "open", last_error: err, handled_at: Date.now() };
+            return { ok: 0, patches, failed: docItems.map(({ index }) => ({ index, error: err })) };
+        }
+        const unresolved = new Map();
+        if (Array.isArray(parsed.unresolved)) {
+            for (const u of parsed.unresolved) if (u && Number.isInteger(Number(u.item_index))) unresolved.set(Number(u.item_index), String(u.reason || "需要用户确认").slice(0, 300));
+        }
+        const byItem = new Map();
+        for (const ed of parsed.edits) {
+            const idx = Number(ed?.item_index);
+            if (!Number.isInteger(idx)) continue;
+            if (!byItem.has(idx)) byItem.set(idx, []);
+            byItem.get(idx).push(ed);
+        }
+        const patches = {};
+        const failed = [];
+        let ok = 0;
+        for (const { index } of docItems) {
+            const edits = byItem.get(index) || [];
+            if (!edits.length) {
+                const err = unresolved.get(index) ? `AI 未能自动修改：${unresolved.get(index)}` : "AI 没有给出可应用的修改";
+                patches[index] = { status: "open", last_error: err, handled_at: Date.now() };
+                failed.push({ index, error: err });
+                continue;
+            }
+            try {
+                const changes = applyDocEdits(novelId, edits);
+                patches[index] = { status: "resolved", doc_changes: changes, handled_at: Date.now(), last_error: null };
+                ok++;
+            } catch (e) {
+                const err = e.message || String(e);
+                patches[index] = { status: "open", last_error: err, handled_at: Date.now() };
+                failed.push({ index, error: err });
+                log(`[novel] 文档修订失败 ${novelId} #${index}: ${err}`);
+            }
+        }
+        return { ok, patches, failed };
     }
 
     /** 按检查报告修订正文：只针对选中条目，生成新版本，旧版本保留；异步任务返回进度可轮询。 */
@@ -622,25 +854,27 @@ ${target.content.slice(0, 12000)}
         const forced = opts.chapterId ? chapters.find((c) => c.id === opts.chapterId) : null;
         const groups = new Map();
         const skipped = [];
+        const docItems = [];
         for (const idx of [...new Set(requested)]) {
             const it = report.items[idx];
-            if (!it || it.status === "ignored" || it.status === "resolved" || it.status === "manual") continue;
-            const docReason = documentOnlyReason(it);
-            if (docReason) { skipped.push({ index: idx, reason: docReason }); continue; }
+            if (!it || it.status === "ignored" || it.status === "resolved") continue;
+            if (isDocumentItem(it)) { docItems.push({ index: idx, item: it }); continue; }
             const ch = forced || resolveItemChapter(chapters, report, it);
-            if (!ch) { skipped.push({ index: idx, reason: "这条没有指向具体正文，请手动改设定/大纲或忽略" }); continue; }
+            if (!ch) { docItems.push({ index: idx, item: it }); continue; }
             if (!ch.current_version_id) { skipped.push({ index: idx, chapter_id: ch.id, chapter_no: ch.chapter_no, reason: `第 ${ch.chapter_no} 章还没有正文` }); continue; }
             if (!groups.has(ch.id)) groups.set(ch.id, { chapter: ch, items: [] });
             groups.get(ch.id).items.push({ index: idx, item: it });
         }
         const job = nt.createConsistencyJob(db, novelId, "fix", { chapterId: null, reportId });
         const groupList = [...groups.values()];
+        const hasDocWork = docItems.length > 0;
+        const totalUnits = groupList.length + (hasDocWork ? 1 : 0);
         const run = async () => {
             try {
                 nt.updateConsistencyJob(db, job.id, { status: "running", stage: "整理待修订章节", progress: 6, message: null });
                 const skippedPatches = {};
                 for (const s of skipped) skippedPatches[s.index] = { status: "manual", manual_reason: s.reason, last_error: null, handled_at: Date.now() };
-                if (!groupList.length) {
+                if (!totalUnits) {
                     if (skipped.length) nt.patchConsistencyItems(db, reportId, skippedPatches);
                     const msg = skipped.length
                         ? (skipped.length === 1 ? `1 条需手动处理：${skipped[0].reason}` : `${skipped.length} 条需手动处理：${skipped[0].reason} 等`)
@@ -653,6 +887,7 @@ ${target.content.slice(0, 12000)}
                     return;
                 }
                 const results = [];
+                const docResults = [];
                 const patches = {};
                 let done = 0;
                 for (const g of groupList) {
@@ -661,8 +896,8 @@ ${target.content.slice(0, 12000)}
                     const cur = ch?.current_version_id ? ns.getVersion(db, ch.current_version_id, novelId) : null;
                     nt.updateConsistencyJob(db, job.id, {
                         status: "running", stage: `AI 修订第 ${g.chapter.chapter_no} 章`,
-                        progress: 10 + Math.round(((done - 1) / groupList.length) * 76),
-                        message: `（${done}/${groupList.length}）《${g.chapter.title || "无题"}》 · 模型返回可能要等一会儿`,
+                        progress: 10 + Math.round(((done - 1) / totalUnits) * 76),
+                        message: `（${done}/${totalUnits}）《${g.chapter.title || "无题"}》 · 模型返回可能要等一会儿`,
                     });
                     try {
                         if (!ch || !cur) throw new Error("这一章没有可修订的正文");
@@ -703,21 +938,47 @@ ${cur.content.slice(0, 40000)}`;
                         log(`[novel] 连贯性修订失败 ${novelId}/${g.chapter.id}: ${msg}`);
                     }
                 }
+                if (hasDocWork) {
+                    nt.updateConsistencyJob(db, job.id, {
+                        status: "running", stage: "AI 修订设定/大纲文档",
+                        progress: 10 + Math.round((groupList.length / totalUnits) * 76),
+                        message: `共 ${docItems.length} 条 · 模型返回可能要等一会儿`,
+                    });
+                    try {
+                        const res = await fixDocItems(novelId, docItems);
+                        Object.assign(patches, res.patches);
+                        docResults.push({ ok: res.ok, item_indices: docItems.map((x) => x.index), failed: res.failed });
+                    } catch (e) {
+                        const msg = e.message || String(e);
+                        for (const { index } of docItems) patches[index] = { status: "open", last_error: msg, handled_at: Date.now() };
+                        docResults.push({ ok: 0, item_indices: docItems.map((x) => x.index), failed: docItems.map((x) => ({ index: x.index, error: msg })) });
+                        log(`[novel] 文档修订任务失败 ${novelId}: ${msg}`);
+                    }
+                }
                 Object.assign(patches, skippedPatches);
                 nt.patchConsistencyItems(db, reportId, patches);
                 const okCount = results.filter((r) => r.ok).length;
                 const failed = results.filter((r) => !r.ok);
+                const docOk = docItems.filter((x) => patches[x.index]?.status === "resolved").length;
+                const docFailed = docItems.filter((x) => patches[x.index]?.status === "open");
+                const successCount = okCount + docOk;
+                const totalFailed = failed.length + docFailed.length;
                 const updatedItems = Object.values(patches).filter((p) => p.status === "resolved").length;
-                let doneMsg = null;
-                if (okCount && !failed.length) doneMsg = `已修订 ${okCount} 章并生成新版本${skipped.length ? `，另有 ${skipped.length} 条需手动处理` : ""}`;
-                if (failed.length && okCount) doneMsg = `已修订 ${okCount} 章，${failed.length} 章失败${skipped.length ? `，${skipped.length} 条需手动处理` : ""}`;
+                const msgParts = [];
+                if (okCount) msgParts.push(`已修订 ${okCount} 章并生成新版本`);
+                if (docOk) msgParts.push(`已修订 ${docOk} 条设定/大纲`);
+                if (failed.length) msgParts.push(`${failed.length} 章���订失败`);
+                if (docFailed.length) msgParts.push(`${docFailed.length} 条文档修改未完成`);
+                if (skipped.length) msgParts.push(`${skipped.length} 条需手动处理`);
+                const doneMsg = msgParts.length ? msgParts.join("，") : null;
+                const firstError = failed[0]?.error || (docFailed[0] ? patches[docFailed[0].index]?.last_error : null) || null;
                 nt.updateConsistencyJob(db, job.id, {
-                    status: !okCount && failed.length ? "failed" : "done",
-                    stage: failed.length ? (okCount ? "部分修订完成" : "修订失败") : (okCount ? "修订完成" : "没有可自动修订的正文"),
+                    status: !successCount && totalFailed ? "failed" : "done",
+                    stage: totalFailed ? (successCount ? "部分修订完成" : "修订失败") : (successCount ? "修订完成" : "没有可自动修订的内容"),
                     progress: 100,
-                    error: !okCount && failed.length ? failed[0].error : null,
+                    error: !successCount && totalFailed ? firstError : null,
                     message: doneMsg,
-                    result: { chapters: results, skipped, updated_items: updatedItems, manual_items: skipped.length },
+                    result: { chapters: results, docs: docResults, skipped, updated_items: updatedItems, manual_items: skipped.length },
                 });
             } catch (e) {
                 log(`[novel] 连贯性修订任务异常 ${novelId}/${job.id}: ${e.message}`);

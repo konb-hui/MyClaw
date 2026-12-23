@@ -18,6 +18,7 @@ const events = [];
 let aiReply = "";
 let lastPrompt = "";
 let fixReplyMode = "append";
+let docFixMode = "ok";
 let consistencyExtraDocItem = false;
 const aiCalls = [];
 const fakeAi = async ({ prompt }) => {
@@ -26,6 +27,23 @@ const fakeAi = async ({ prompt }) => {
     lastPrompt = prompt;
     aiCalls.push(prompt);
     if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");
+    if (prompt.includes("小说设定与大纲修订编辑")) {
+        const itemPart = prompt.slice(prompt.indexOf("【检查项】"));
+        const idx = Number((/#(\d+)/.exec(itemPart) || [0, 0])[1]);
+        if (docFixMode === "not_json") return "我建议这样改：统一描述";
+        if (docFixMode === "bad_find") {
+            return JSON.stringify({ edits: [{ item_index: idx, target: "character", ref: "甲", field: "性格", find: "不存在的原文", replace: "新", reason: "测试" }], unresolved: [] });
+        }
+        return JSON.stringify({
+            edits: [
+                { item_index: idx, target: "character", ref: "甲", field: "性格", find: "勇敢", replace: "沉稳", reason: "统一人物档案" },
+                { item_index: idx, target: "outline", title: "第一卷", field: "content", find: "起步", replace: "谨慎起步", reason: "统一大纲" },
+                { item_index: idx, target: "bible", field: "世界观", find: "不可染血", replace: "不可染血（破例需埋代价）", reason: "补规则代价" },
+                { item_index: idx, target: "chapter", ref: 1, field: "outline", find: "两人第一次见面", replace: "两人在雨夜第一次见面", reason: "细化章节大纲" },
+            ],
+            unresolved: [],
+        });
+    }
     if (prompt.includes("连贯性修订编辑")) {
         if (fixReplyMode === "empty") return "   ";
         if (fixReplyMode === "shrink") return "太短了";
@@ -37,7 +55,7 @@ const fakeAi = async ({ prompt }) => {
             { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
         ];
         if (consistencyExtraDocItem) {
-            items.push({ level: "error", category: "人物档案", location: "人物档案·灰叔 / 第一卷章节大纲", description: "人物档案与章节大纲描述不一致", suggestion: "统一两处描述" });
+            items.push({ level: "error", category: "人物档案", location: "人物档案·甲 / 大纲·第一卷", description: "人物档案与大纲描述不一致", suggestion: "统一两处描述" });
         }
         return JSON.stringify(items);
     }
@@ -94,7 +112,7 @@ ok("归属隔离：别的 user 看不到", () => {
 // 2. 企划版本
 (async () => {
     const b1 = nv.saveBible(novelId, { content: { 基本信息: { 书名: "测试" } }, source: "user" });
-    const b2 = nv.saveBible(novelId, { content: { 基本信息: { 书名: "测试2" } }, source: "ai" });
+    const b2 = nv.saveBible(novelId, { content: { 基本信息: { 书名: "测试2" }, 世界观: "规则A：武器不可染血。", 核心创意: "旧核心" }, source: "ai" });
     assert.equal(b2.version_no, 2);
     assert.equal(nv.bible(novelId).version_no, 2);
     assert.equal(nv.bibles(novelId).length, 2);
@@ -292,7 +310,7 @@ ok("归属隔离：别的 user 看不到", () => {
     fixReplyMode = "append";
     console.log("  ok 异常修订（空/截断）被拒且不产生新版本");
 
-    // 9d-5. 指向设定/大纲或没有正文的条目：标为需手动处理，不静默留在待处理
+    // 9d-5. 指向设定/大纲的条目：AI 直接修改对应文档，不误改正文；旧设定版本保留
     consistencyExtraDocItem = true;
     const docReportJob = await waitJob(nv.startConsistencyCheck(novelId, null).id);
     assert.equal(docReportJob.status, "done");
@@ -300,20 +318,48 @@ ok("归属隔离：别的 user 看不到", () => {
     const docIdx = docReport.items.findIndex((x) => /人物档案/.test(x.location || ""));
     assert.ok(docIdx >= 0, "测试报告里应有指向人物档案的条目");
     const versionsBeforeDocFix = nv.versions(novelId, ch.id).length;
+    const bibleVersionBefore = nv.bible(novelId).version_no;
+    const oldBibleContent = JSON.stringify(nv.bible(novelId).content);
+    docFixMode = "ok";
     const docFixJob = await waitJob(nv.startConsistencyFix(novelId, docReport.id, { itemIndices: [docIdx] }).id);
     assert.equal(docFixJob.status, "done");
-    assert.equal(docFixJob.result.manual_items, 1);
-    assert.equal(docFixJob.result.updated_items, 0);
-    assert.match(docFixJob.message || "", /需手动处理/);
+    assert.equal(docFixJob.result.updated_items, 1);
+    assert.equal(docFixJob.result.manual_items, 0);
+    assert.match(docFixJob.message || "", /设定\/大纲/);
     const docItemAfter = nv.consistencyReports(novelId)[0].items[docIdx];
-    assert.equal(docItemAfter.status, "manual");
-    assert.match(docItemAfter.manual_reason || "", /设定|大纲/);
-    assert.equal(nv.versions(novelId, ch.id).length, versionsBeforeDocFix, "需手动处理的条目不得改正文");
+    assert.equal(docItemAfter.status, "resolved");
+    assert.ok(Array.isArray(docItemAfter.doc_changes) && docItemAfter.doc_changes.length === 4, "应记录 4 处文档修改");
+    assert.equal(nv.versions(novelId, ch.id).length, versionsBeforeDocFix, "设定/大纲条目不得改章节正文");
+    assert.equal(nv.characters(novelId).find((c) => c.name === "甲").profile.性格, "沉稳");
+    assert.equal(nv.outlines(novelId).find((o) => o.title === "第一卷").content, "谨慎起步");
+    assert.equal(nv.chapter(novelId, ch.id).outline, "两人在雨夜第一次见面");
+    const bibleAfter = nv.bible(novelId);
+    assert.equal(bibleAfter.version_no, bibleVersionBefore + 1, "企划修改应生成新版本");
+    assert.equal(bibleAfter.content.世界观, "规则A：武器不可染血（破例需埋代价）。");
+    const oldBible = nv.bibles(novelId).find((b) => b.version_no === bibleVersionBefore);
+    assert.ok(oldBible, "旧企划版本必须保留");
+    assert.equal(JSON.stringify(oldBible.content), oldBibleContent, "旧企划内容不得被覆盖");
+    // 无法定位原文时拒绝整条修改，不静默改坏文档
+    nv.markConsistencyItem(novelId, docReport.id, docIdx, "open");
+    const charBeforeBad = JSON.stringify(nv.characters(novelId).find((c) => c.name === "甲").profile);
+    docFixMode = "bad_find";
+    const badDocJob = await waitJob(nv.startConsistencyFix(novelId, docReport.id, { itemIndices: [docIdx] }).id);
+    assert.equal(badDocJob.status, "failed");
+    const badItem = nv.consistencyReports(novelId)[0].items[docIdx];
+    assert.equal(badItem.status, "open");
+    assert.match(badItem.last_error || "", /找不到/);
+    assert.equal(JSON.stringify(nv.characters(novelId).find((c) => c.name === "甲").profile), charBeforeBad, "校验失败不得改动任何文档");
+    nv.markConsistencyItem(novelId, docReport.id, docIdx, "open");
+    docFixMode = "not_json";
+    const nonJsonJob = await waitJob(nv.startConsistencyFix(novelId, docReport.id, { itemIndices: [docIdx] }).id);
+    assert.equal(nonJsonJob.status, "failed");
+    assert.match(nv.consistencyReports(novelId)[0].items[docIdx].last_error || "", /不是合法 JSON/);
+    docFixMode = "ok";
     const reopenedDoc = nv.markConsistencyItem(novelId, docReport.id, docIdx, "open");
     assert.equal(reopenedDoc.items[docIdx].status, "open");
     assert.equal(reopenedDoc.items[docIdx].manual_reason, undefined);
     consistencyExtraDocItem = false;
-    console.log("  ok 指向设定/大纲的条目转需手动处理，不误改正文、可恢复待处理");
+    console.log("  ok 指向设定/大纲的条目由 AI 直接修订文档，校验从严且旧企划版本保留");
 
     // 9e. Phase 3：研究资料版权守卫 + 技法卡提炼
     const src = nv.addResearch(novelId, {

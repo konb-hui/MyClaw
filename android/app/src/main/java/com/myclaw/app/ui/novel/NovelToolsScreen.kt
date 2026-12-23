@@ -195,7 +195,7 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
                     item {
                         Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("检查先出报告；可逐条点「AI 处理」或整份修订，生成新版本后旧版仍可回退。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                Text("检查先出报告；可逐条点「AI 处理」或整份修订：涉及正文会生成新版本，涉及设定/大纲会直接改文档。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                                 Button(enabled = !busy, onClick = { vm.runConsistencyCheck(novelId, chapterId) }) {
                                     Text(if (checkJob?.isActive == true && checkJob?.kind == "check") "检查中…" else "检查")
                                 }
@@ -340,7 +340,7 @@ private fun JobProgressCard(job: ConsistencyJobDto) {
                 } ?: 0
                 val text = job.message ?: if (okChapters > 0) "已修订 $okChapters 章并生成新版本，旧版仍可在章节历史里回退" else "没有生成新版本"
                 Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (okChapters == 0 && skipped > 0) Text("有 $skipped 条需手动处理：它们指向设定/大纲或还没有正文的章节，已标成「需手动处理」，可手动改文档或忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (okChapters == 0 && skipped > 0) Text("有 $skipped 条需手动处理：它们指向还没有正文的章节，已标成「需手动处理」，可补正文或忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -421,11 +421,21 @@ private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, on
         }
         when (status) {
             "resolved" -> {
-                val suffix = buildString {
-                    it.handledChapterNo?.let { no -> append("第 $no 章 ") }
-                    it.newVersionNo?.let { v -> append("v$v ") }
-                }.trim()
-                Text(if (suffix.isNotEmpty()) "已处理 · $suffix 已生成新版本，旧版可在章节历史回退" else "已处理 · 已生成新版本，旧版可在章节历史回退", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                val docChanges = it.docChanges.orEmpty()
+                if (docChanges.isNotEmpty()) {
+                    Text("已处理 · 已修改 ${docChanges.size} 处设定/大纲", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    docChanges.take(4).forEach { c ->
+                        val label = c.label ?: c.target ?: "文档"
+                        val newText = (c.new ?: "").replace("\n", " ").take(80)
+                        Text("· $label：$newText", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    val suffix = buildString {
+                        it.handledChapterNo?.let { no -> append("第 $no 章 ") }
+                        it.newVersionNo?.let { v -> append("v$v ") }
+                    }.trim()
+                    Text(if (suffix.isNotEmpty()) "已处理 · $suffix 已生成新版本，旧版可在章节历史回退" else "已处理 · 已生成新版本，旧版可在章节历史回退", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
             }
             "manual" -> Text("需手动处理：${it.manualReason ?: it.lastError ?: "这条没有可直接修订的正文"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
             "open" -> it.lastError?.takeIf { it.isNotBlank() }?.let {
@@ -439,6 +449,7 @@ private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, on
             }
             "manual" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(enabled = !busy, onClick = onIgnore) { Text("忽略") }
+                TextButton(enabled = !busy, onClick = onFix) { Text("AI 处理") }
                 TextButton(enabled = !busy, onClick = onResolve) { Text("标为已处理") }
             }
             "ignored" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
