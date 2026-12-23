@@ -15,6 +15,7 @@ import * as ng from "./novel-growth.mjs";
 import * as nm from "./novel-memory.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
+import { STYLE_PROMPT } from "./style.mjs";
 
 const SYS = `你是「MyClaw 小说工作室」的创作助手。你与用户长期合作写小说：用户管创意与最终决定，你负责策划、写作、修改、研究、检查。
 严格遵守：不要替用户决定已经确认的重要设定；不确定的设定作为「候选」提出而不是直接写入；输出用中文；只输出要求的内容，不要解释你的过程。`;
@@ -235,7 +236,9 @@ ${String(discussion || "").slice(0, 12000)}`;
             return { ok: false, task_id: task.id, task: ns.getRevisionTask(db, task.id, novelId), error: "章节不存在" };
         }
         const prompt = `请按下面的小说设定与章节大纲，写出这一章的正文。
-要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；遵守下面列出的小说 Skill 规则；不要复述本提示词；直接输出正文。
+要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；遵守下面列出的小说 Skill 规则与去 AI 腔规则；不要复述本提示词；直接输出正文。
+
+${STYLE_PROMPT}
 
 ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} ${ch.outline || ""}` })}
 【本章标题】${ch.title || "（无标题）"}
@@ -501,7 +504,10 @@ ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} 
 
 ${contextText(novelId, ch.id, { task: taskFor, taskText: `${anno.opinion || ""} ${anno.quote || ""}` })}
 【修改模式】${anno.mode}：${MODE_INSTRUCTION[anno.mode] || MODE_INSTRUCTION.custom}
-${localRule}【用户意见】${anno.opinion}
+${localRule}
+${STYLE_PROMPT}
+
+【用户意见】${anno.opinion}
 【选中的原文】
 ${anno.quote}
 【该段所在完整正文（供理解上下文）】
@@ -934,7 +940,9 @@ ${itemLines}`;
                         if (!ch || !cur) throw new Error("这一章没有可修订的正文");
                         const issueLines = g.items.map((x, k) => `${k + 1}. 【${x.item.category || "连贯性"}｜${x.item.location || "未指明"}】${x.item.description}${x.item.suggestion ? `\n   建议：${x.item.suggestion}` : ""}`).join("\n");
                         const prompt = `你是小说连贯性修订编辑。下面是连贯性检查指出的问题，请据此修订这一章正文。
-要求：只针对这些问题做最小必要修改；其余剧情、人物、文风、篇幅尽量保持原样；不要扩写无关情节；不要违反企划与人物设定；直接输出修订后的完整正文，不要解释，不要输出 JSON 或标记。
+要求：只针对这些问题做最小必要修改；其余剧情、人物、篇幅尽量保持原样；不要扩写无关情节；不要违反企划与人物设定；直接输出修订后的完整正文，不要解释，不要输出 JSON 或标记。
+
+${STYLE_PROMPT}
 
 ${contextText(novelId, ch.id, { task: "polish", taskText: issueLines }).slice(0, 12000)}
 【本章标题】${ch.title || "（无）"}

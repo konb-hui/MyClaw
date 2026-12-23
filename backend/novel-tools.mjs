@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import * as ns from "./novel-store.mjs";
 import { tx } from "./db.mjs";
+import { styleLocalChecks, STYLE_PROMPT, STYLE_AI_FOCUS } from "./style.mjs";
 
 const now = () => Date.now();
 const newId = () => crypto.randomUUID();
@@ -535,8 +536,14 @@ export async function runConsistencyCheck(db, novelId, ai, { chapterId = null, o
     }).join("\n\n");
 
     await Promise.resolve();
-    onProgress("本地规则检查", 22, "版本状态 / 伏笔超期 / 时间线顺序");
+    onProgress("本地规则检查", 22, "版本状态 / 伏笔超期 / 时间线顺序 / 文风体检");
     const items = localChecks({ chapters, foreshadows, timeline });
+    for (const c of targets) {
+        const v = c.current_version_id ? ns.getVersion(db, c.current_version_id, novelId) : null;
+        if (v?.content) {
+            items.push(...styleLocalChecks({ chapterNo: c.chapter_no, title: c.title, content: v.content }));
+        }
+    }
     const contextBlock = `【企划】${JSON.stringify(bible).slice(0, 4000)}
 【人物】${chars.map((c) => `${c.name}(${c.role || ""}):${JSON.stringify(c.profile)}`).join("\n").slice(0, 3000)}
 【关系】${relations.map((r) => `${r.relation}`).join("、").slice(0, 1000)}
@@ -550,8 +557,13 @@ ${snippets.slice(0, 10000)}`;
             focus: "检查项：人物性格前后矛盾、人物关系突变、人物掌握不应知道的信息、偏离已确认大纲、世界观规则被违反。",
         },
         {
-            stage: "AI 审查正文与时间线（第二段）", progress: 70, label: "正文/时间线/伏笔",
-            focus: "检查项：能力体系不一致、时间线矛盾、地理位置不合理、道具丢失或重复、伏笔被遗忘、正文细节与已确认设定冲突。",
+            stage: "AI 审查正文与时间线（第二段）", progress: 64, label: "正文/时间线/伏笔",
+            focus: "检查项：能力体系不一致、时间线矛盾、地理位置不合理、道具丢失或重复、伏笔被遗忘、正文细节与已确认设定冲突、前后句自相矛盾（如已认出人却说没认出）。",
+        },
+        {
+            stage: "AI 审查文风与表达（第三段）", progress: 78, label: "文风/表达",
+            focus: STYLE_AI_FOCUS,
+            extra: STYLE_PROMPT,
         },
     ];
     const aiErrors = [];
@@ -563,6 +575,7 @@ ${snippets.slice(0, 10000)}`;
 按下面四类分级检查：error（确定错误）、high_risk（高风险疑点）、needs_confirm（需要用户确认）、suggestion（普通建议）。
 ${ph.focus}
 每项格式：{"level":"...","category":"...","location":"...","description":"...","suggestion":"..."}
+${ph.extra ? `\n${ph.extra}` : ""}
 没有发现就输出 []。
 
 ${contextBlock}`,
