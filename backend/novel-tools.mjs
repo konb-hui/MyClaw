@@ -640,6 +640,24 @@ export function markConsistencyItem(db, novelId, reportId, index, status) {
     };
 }
 
+/** 删除检查报告中的某一条目：只删这一条并重算分级计数，不改正文与历史版本。 */
+export function deleteConsistencyItem(db, novelId, reportId, index) {
+    const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
+    if (!row) throw Object.assign(new Error("检查报告不存在"), { status: 404 });
+    const items = uj(row.items, []);
+    if (!Number.isInteger(index) || index < 0 || index >= items.length) throw Object.assign(new Error("检查项不存在"), { status: 404 });
+    items.splice(index, 1);
+    const counts = { error: 0, high_risk: 0, needs_confirm: 0, suggestion: 0 };
+    for (const x of items) counts[x?.level] = (counts[x?.level] || 0) + 1;
+    const summary = { ...uj(row.summary, {}), counts };
+    db.prepare("UPDATE novel_consistency_reports SET items = ?, summary = ? WHERE id = ?").run(j(items), j(summary), row.id);
+    const fresh = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ?").get(row.id);
+    return {
+        id: fresh.id, novel_id: fresh.novel_id, chapter_id: fresh.chapter_id, scope: fresh.scope,
+        items: uj(fresh.items, []), summary: uj(fresh.summary, {}), created_at: fresh.created_at,
+    };
+}
+
 /** 供修订任务回写报告条目状态与结果。 */
 export function patchConsistencyItems(db, reportId, patches) {
     const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ?").get(reportId);

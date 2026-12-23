@@ -37,6 +37,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -111,6 +112,7 @@ fun NovelReaderScreen(
     val chapters by vm.chapters.collectAsStateWithLifecycle()
     val versions by vm.versions.collectAsStateWithLifecycle()
     val annotations by vm.annotations.collectAsStateWithLifecycle()
+    val revisionTasks by vm.revisionTasks.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
 
     var prefs by remember { mutableStateOf(vm.readerPrefs()) }
@@ -364,6 +366,38 @@ fun NovelReaderScreen(
                 }
             }
 
+            val applyingAnns = annotations.filter { it.status == "applying" }
+            if (applyingAnns.isNotEmpty() && !editMode) {
+                val task = applyingAnns.mapNotNull { revisionTasks[it.id] }.maxByOrNull { it.progress ?: 0 }
+                val p = (task?.progress ?: 10).coerceIn(0, 100)
+                Surface(
+                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(10.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp,
+                    shadowElevation = 4.dp,
+                ) {
+                    Column(Modifier.padding(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (applyingAnns.size > 1) "AI 正在按批注改稿（${applyingAnns.size} 条）" else "AI 正在按批注改稿",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text("$p%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(progress = { p / 100f }, modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "点右上角批注图标可看每条状态；完成后会生成新版本，旧版可在历史里回退。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             if (panel != ReaderPanel.NONE) {
                 Box(
                     Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f))
@@ -390,7 +424,7 @@ fun NovelReaderScreen(
                                 panel = ReaderPanel.NONE
                             })
                             ReaderPanel.ANNOTATIONS -> AnnotationsPanel(
-                                annotations, busy,
+                                annotations, busy, revisionTasks,
                                 onApply = { lastApplyId = it; vm.applyAnnotation(novelId, it) { result = it }; panel = ReaderPanel.NONE },
                                 onAccept = { vm.patchAnnotation(novelId, it, "accepted") },
                                 onReject = { vm.patchAnnotation(novelId, it, "rejected") },
@@ -588,6 +622,7 @@ private fun VersionsPanel(
 private fun AnnotationsPanel(
     annotations: List<AnnotationDto>,
     busy: Boolean,
+    revisionTasks: Map<String, com.myclaw.app.data.RevisionTaskDto>,
     onApply: (String) -> Unit,
     onAccept: (String) -> Unit,
     onReject: (String) -> Unit,
@@ -607,6 +642,7 @@ private fun AnnotationsPanel(
                         onAccept = { onAccept(a.id) },
                         onReject = { onReject(a.id) },
                         onDelete = { onDelete(a.id) },
+                        task = revisionTasks[a.id],
                     )
                 }
             }

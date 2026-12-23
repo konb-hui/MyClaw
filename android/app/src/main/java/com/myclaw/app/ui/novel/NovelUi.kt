@@ -24,6 +24,19 @@ fun novelStatusLabel(status: String): String = when (status) {
     "planning" -> "企划中"
     "writing" -> "创作中"
     "archived" -> "已归档"
+    "open" -> "待处理"
+    "applying" -> "AI 修改中"
+    "applied" -> "已改好"
+    "failed" -> "修改失败"
+    "conflict" -> "版本冲突"
+    "accepted" -> "已接受"
+    "rejected" -> "已拒绝"
+    "ignored" -> "已忽略"
+    "resolved" -> "已处理"
+    "manual" -> "需手动处理"
+    "queued" -> "排队中"
+    "running" -> "进行中"
+    "done" -> "已完成"
     else -> status
 }
 

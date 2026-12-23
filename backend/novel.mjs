@@ -454,8 +454,8 @@ ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} 
         custom: "严格遵照用户提出的修改要求。",
     };
 
-    /** 应用批注修改：生成新版本 + 差异 + AI 理由；绝不覆盖原稿。 */
-    async function applyAnnotation(novelId, annoId, { signal, branchFromStale = false } = {}) {
+    /** 应用批注修改：生成新版本 + 差异 + AI 理由；绝不覆盖原稿。asyncMode=true 时立刻返回 task，后台继续跑并可轮询进度。 */
+    async function applyAnnotation(novelId, annoId, { signal, branchFromStale = false, asyncMode = false } = {}) {
         const anno = ns.getAnnotation(db, annoId, novelId);
         if (!anno) throw Object.assign(new Error("批注不存在"), { status: 404 });
         const ch = ns.getChapter(db, anno.chapter_id, novelId);
@@ -511,8 +511,19 @@ ${target.content.slice(0, 12000)}
 1) 修改后的完整正文（整段输出，不要省略未改部分；若用户要求给出方案而非改文，则只输出方案）。
 2) 另起一段以「===AI_META===」开头，用 JSON 给出：修改理由、连贯性检查、是否只改动了目标片段。只输出正文与该段 JSON。`;
 
+        const runCore = async () => {
+        let progress = 12;
+        const heartbeat = setInterval(() => {
+            progress = Math.min(80, progress + 5);
+            try { ns.updateRevisionTask(db, task.id, novelId, { progress }); } catch { /* 任务行可能已被清理 */ }
+        }, 1200);
+        heartbeat.unref?.();
+        const stopHeartbeat = () => clearInterval(heartbeat);
         try {
+            ns.updateRevisionTask(db, task.id, novelId, { progress: 15 });
             const raw = await ai({ prompt, maxChars: 30000, signal });
+            stopHeartbeat();
+            ns.updateRevisionTask(db, task.id, novelId, { progress: 88 });
             const cut = raw.indexOf("===AI_META===");
             const rawContent = cut >= 0 ? raw.slice(0, cut) : raw;
             const newContent = rawContent.trim();
@@ -550,6 +561,7 @@ ${target.content.slice(0, 12000)}
                 }
             }
             const diff = simpleDiff(target.content, finalContent);
+            ns.updateRevisionTask(db, task.id, novelId, { progress: 92 });
             const result = tx(db, () => {
                 const v = ns.addVersion(db, novelId, ch.id, {
                     content: finalContent, source: anno.mode === "local" ? "ai_local" : anno.mode === "polish" ? "ai_polish" : "ai_restructure",
@@ -568,6 +580,7 @@ ${target.content.slice(0, 12000)}
             notifyMemory(novelId, ch.id, result.id);
             return { ok: true, version: result, diff, meta, task, task_id: task.id };
         } catch (e) {
+            stopHeartbeat();
             ns.updateAnnotation(db, annoId, novelId, { status: "failed", ai_result: { error: e.message || String(e), code: e.code || "failed" } });
             ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: e.message || String(e) });
             emit("revision.failed", novelId, { chapter_id: ch.id, task_id: task.id, error: e.message });
@@ -575,6 +588,12 @@ ${target.content.slice(0, 12000)}
             log(`[novel] 批注修改失败 ${novelId}/${annoId}: ${e.message}`);
             return { ok: false, code: e.code || "failed", error: e.message || String(e), task, task_id: task.id };
         }
+        };
+        if (asyncMode) {
+            setImmediate(() => { runCore().catch(() => {}); });
+            return { ok: true, pending: true, task, task_id: task.id };
+        }
+        return runCore();
     }
 
     /* ───────── Phase 2：Skill / 连贯性 / 伏笔 / 时间线 / 摘要 ───────── */
@@ -590,6 +609,7 @@ ${target.content.slice(0, 12000)}
     const consistencyJob = (novelId, id) => nt.getConsistencyJob(db, novelId, id);
     const startConsistencyCheck = (novelId, chapterId) => nt.startConsistencyCheck(db, novelId, ai, { chapterId, log });
     const markConsistencyItem = (novelId, reportId, index, status) => nt.markConsistencyItem(db, novelId, reportId, index, status);
+    const deleteConsistencyItem = (novelId, reportId, index) => nt.deleteConsistencyItem(db, novelId, reportId, index);
 
     /** 解析某条检查项指向的章节：优先报告自身章节，其次按 location/描述里的「第N章」或《标题》匹配。 */
     function resolveItemChapter(chapters, report, item) {
@@ -1076,7 +1096,7 @@ ${cur.content.slice(0, 40000)}`;
         annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation, reviewAnnotation,
         skills, recommendedSkills, installSkill, toggleSkill, uninstallSkill, upgradeSkill,
         consistencyReports, consistencyCheck,
-        consistencyJobs, consistencyJob, startConsistencyCheck, markConsistencyItem, startConsistencyFix,
+        consistencyJobs, consistencyJob, startConsistencyCheck, markConsistencyItem, deleteConsistencyItem, startConsistencyFix,
         foreshadows, addForeshadow, setForeshadowStatus,
         timeline, addTimelineEvent, summarize,
         researchList, addResearch, confirmResearch, deleteResearch, analyzeResearch,

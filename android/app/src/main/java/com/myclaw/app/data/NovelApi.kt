@@ -157,6 +157,11 @@ interface NovelApi {
         @Body body: ConsistencyItemStatusRequest,
     ): CheckResponse
 
+    @DELETE("api/novels/{id}/consistency/reports/{rid}/items/{idx}")
+    suspend fun deleteConsistencyItem(
+        @Path("id") id: String, @Path("rid") rid: String, @Path("idx") idx: Int,
+    ): CheckResponse
+
     @POST("api/novels/{id}/consistency/reports/{rid}/fix")
     suspend fun fixConsistency(
         @Path("id") id: String, @Path("rid") rid: String,

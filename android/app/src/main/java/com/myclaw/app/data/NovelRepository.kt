@@ -78,8 +78,8 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun patchAnnotation(id: String, aid: String, status: String) =
         safe { api.patchAnnotation(id, aid, AnnotationPatchRequest(status)).annotation }
     suspend fun deleteAnnotation(id: String, aid: String) = safe { api.deleteAnnotation(id, aid).ok }
-    suspend fun applyAnnotation(id: String, aid: String, branchFromStale: Boolean = false) = try {
-        Result.success(api.applyAnnotation(id, aid, ApplyAnnotationRequest(branchFromStale)))
+    suspend fun applyAnnotation(id: String, aid: String, branchFromStale: Boolean = false, background: Boolean = false) = try {
+        Result.success(api.applyAnnotation(id, aid, ApplyAnnotationRequest(branchFromStale, background)))
     } catch (e: HttpException) {
         // 409 版本冲突 / 422 安全闸拒收等：把服务端 JSON 解析成 RevisionResult，界面显示明确原因。
         val bodyText = runCatching { e.response()?.errorBody()?.string() }.getOrNull()
@@ -114,6 +114,8 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun consistencyJob(id: String, jid: String) = safe { api.consistencyJob(id, jid).job }
     suspend fun patchConsistencyItem(id: String, rid: String, idx: Int, status: String) =
         safe { api.patchConsistencyItem(id, rid, idx, ConsistencyItemStatusRequest(status)).report }
+    suspend fun deleteConsistencyItem(id: String, rid: String, idx: Int) =
+        safe { api.deleteConsistencyItem(id, rid, idx).report }
     suspend fun fixConsistency(id: String, rid: String, indices: List<Int>, chapterId: String? = null) =
         safe { api.fixConsistency(id, rid, ConsistencyFixRequest(indices, chapterId)).job }
     suspend fun foreshadows(id: String, status: String? = null) = safe { api.foreshadows(id, status).foreshadows }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -352,6 +353,7 @@ private fun ReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: Str
     val resolvedCount = r.items.count { it.status == "resolved" }
     val manualCount = r.items.count { it.status == "manual" }
     val ignoredCount = r.items.count { it.status == "ignored" }
+    var pendingDelete by remember(r.id) { mutableStateOf<Int?>(null) }
     NovelCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -385,14 +387,29 @@ private fun ReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: Str
                     onIgnore = { vm.markConsistencyItem(novelId, r.id, idx, "ignored") },
                     onReopen = { vm.markConsistencyItem(novelId, r.id, idx, "open") },
                     onResolve = { vm.markConsistencyItem(novelId, r.id, idx, "resolved") },
+                    onDelete = { pendingDelete = idx },
                 )
             }
+        }
+        pendingDelete?.let { idx ->
+            AlertDialog(
+                onDismissRequest = { pendingDelete = null },
+                title = { Text("删除这条检查项？") },
+                text = { Text("删除后这条不会再出现在报告里，正文和历史版本不受影响。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        pendingDelete = null
+                        vm.deleteConsistencyItem(novelId, r.id, idx)
+                    }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+            )
         }
     }
 }
 
 @Composable
-private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, onIgnore: () -> Unit, onReopen: () -> Unit, onResolve: () -> Unit) {
+private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, onIgnore: () -> Unit, onReopen: () -> Unit, onResolve: () -> Unit, onDelete: () -> Unit) {
     val status = it.status ?: "open"
     val label = when (it.level) {
         "error" -> "确定错误"
@@ -413,6 +430,9 @@ private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, on
                 "manual" -> Text("需手动处理", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary)
                 "ignored" -> Text("已忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 else -> Text("待处理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+            }
+            IconButton(enabled = !busy, onClick = onDelete, modifier = Modifier.padding(start = 4.dp)) {
+                Icon(Icons.Filled.Delete, "删除这条检查项", tint = MaterialTheme.colorScheme.error)
             }
         }
         Text(it.description, style = MaterialTheme.typography.bodySmall, color = if (status == "ignored" || status == "resolved") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)

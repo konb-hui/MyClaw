@@ -27,6 +27,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -57,6 +58,7 @@ import com.myclaw.app.data.OutlineDto
 import com.myclaw.app.data.OutlineSaveRequest
 import com.myclaw.app.data.RelationSaveRequest
 import com.myclaw.app.data.RevisionResult
+import com.myclaw.app.data.RevisionTaskDto
 import com.myclaw.app.ui.EmptyState
 import com.myclaw.app.ui.formatDayTime
 import kotlinx.serialization.json.Json
@@ -65,6 +67,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.encodeToString
 
@@ -102,6 +105,7 @@ fun NovelDetailScreen(
     val chapters by vm.chapters.collectAsStateWithLifecycle()
     val chapter by vm.chapter.collectAsStateWithLifecycle()
     val annotations by vm.annotations.collectAsStateWithLifecycle()
+    val revisionTasks by vm.revisionTasks.collectAsStateWithLifecycle()
     val loading by vm.detailLoading.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     var tab by remember { mutableStateOf(0) }
@@ -306,6 +310,7 @@ fun NovelDetailScreen(
                                 onAccept = { vm.patchAnnotation(novelId, a.id, "accepted") },
                                 onReject = { vm.patchAnnotation(novelId, a.id, "rejected") },
                                 onDelete = { vm.deleteAnnotation(novelId, a.id) },
+                                task = revisionTasks[a.id],
                             )
                         }
                     }
@@ -393,6 +398,12 @@ private fun OutlineCard(o: OutlineDto, isVolume: Boolean) {
     }
 }
 
+private fun annotationErrorText(el: JsonElement?): String? {
+    val obj = el as? JsonObject ?: return null
+    val pick = obj["error"] ?: obj["message"]
+    return (pick as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+}
+
 @Composable
 internal fun AnnotationCard(
     a: AnnotationDto,
@@ -401,6 +412,7 @@ internal fun AnnotationCard(
     onAccept: () -> Unit,
     onReject: () -> Unit,
     onDelete: () -> Unit,
+    task: RevisionTaskDto? = null,
 ) {
     NovelCard {
         Text("「${a.quote.take(120)}」", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -413,13 +425,41 @@ internal fun AnnotationCard(
             Text("${a.mode} · ${formatDayTime(a.createdAt)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.weight(1f))
             if (a.status == "open" || a.status == "failed" || a.status == "conflict") {
-                TextButton(enabled = !busy, onClick = onApply) { Text("交给 AI") }
+                TextButton(enabled = !busy, onClick = onApply) { Text(if (a.status == "open") "交给 AI" else "再让 AI 试") }
             }
             if (a.status == "applied" || a.status == "accepted") {
                 TextButton(onClick = onAccept) { Text("接受") }
                 TextButton(onClick = onReject) { Text("拒绝") }
             }
             IconButton(onClick = onDelete) { Icon(Icons.Filled.Delete, "删除批注", tint = MaterialTheme.colorScheme.error) }
+        }
+        when (a.status) {
+            "applying" -> {
+                val p = (task?.progress ?: 10).coerceIn(0, 100)
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (task?.status == "queued") "AI 修改排队中" else "AI 正在按批注改稿",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f),
+                    )
+                    Text("$p%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                Spacer(Modifier.height(4.dp))
+                LinearProgressIndicator(progress = { p / 100f }, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(4.dp))
+                Text("已提交给模型，返回后会校验并生成新版本；完成前旧正文不动。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            "applied" -> Text(
+                "AI 已按批注改好并生成新版本，可在「版本」里对比或回退旧版。",
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+            "failed", "conflict" -> {
+                val err = annotationErrorText(a.aiResult)
+                if (err != null) {
+                    Text("原因：$err", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp))
+                }
+            }
         }
     }
 }

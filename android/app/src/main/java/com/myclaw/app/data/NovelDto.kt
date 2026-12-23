@@ -179,7 +179,10 @@ data class AnnotationCreateRequest(
 )
 
 @Serializable data class AnnotationPatchRequest(val status: String)
-@Serializable data class ApplyAnnotationRequest(@SerialName("branch_from_stale") val branchFromStale: Boolean = false)
+@Serializable data class ApplyAnnotationRequest(
+    @SerialName("branch_from_stale") val branchFromStale: Boolean = false,
+    @SerialName("async") val background: Boolean = false,
+)
 @Serializable data class AnnotationsResponse(val annotations: List<AnnotationDto> = emptyList())
 @Serializable data class AnnotationResponse(val annotation: AnnotationDto)
 @Serializable data class DiffDto(val added: List<String> = emptyList(), val removed: List<String> = emptyList())
@@ -187,6 +190,7 @@ data class AnnotationCreateRequest(
 @Serializable
 data class RevisionResult(
     val ok: Boolean = true,
+    val pending: Boolean = false,
     val version: VersionDto? = null,
     val diff: DiffDto? = null,
     val meta: JsonElement? = null,

@@ -818,7 +818,10 @@ export function createHttpRoutes(svc, ctx) {
                     if (!hasNovel(id)) return true;
                     let body; try { body = await readJson(req); } catch { body = {}; }
                     try {
-                        const r = await nv.applyAnnotation(id, aid, { branchFromStale: body?.branch_from_stale === true });
+                        const r = await nv.applyAnnotation(id, aid, { branchFromStale: body?.branch_from_stale === true, asyncMode: body?.async === true });
+                        if (r.pending) {
+                            return send(res, 202, { ok: true, pending: true, task_id: r.task_id, task: r.task }), true;
+                        }
                         if (r.ok) return send(res, 200, r), true;
                         if (r.conflict) {
                             return send(res, 409, {
@@ -909,6 +912,14 @@ export function createHttpRoutes(svc, ctx) {
                     let body; try { body = await readJson(req); } catch { body = {}; }
                     try {
                         const report = nv.markConsistencyItem(id, decodeURIComponent(mm[2]), Number(mm[3]), String(body.status || "ignored"));
+                        return send(res, 200, { report }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                if (mm && m === "DELETE") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    try {
+                        const report = nv.deleteConsistencyItem(id, decodeURIComponent(mm[2]), Number(mm[3]));
                         return send(res, 200, { report }), true;
                     } catch (e) { return fail(res, e.status || 500, e.message), true; }
                 }

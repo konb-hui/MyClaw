@@ -267,6 +267,24 @@ ok("归属隔离：别的 user 看不到", () => {
     }
     console.log("  ok 检查项可单独忽略并持久化");
 
+    // 9d-2b. 检查项可删除，并重算分级计数
+    const delReport = await nv.consistencyCheck(novelId);
+    assert.ok(delReport.items.length > 0);
+    const delCountBefore = delReport.items.length;
+    const removedLevel = delReport.items[0].level;
+    const levelBefore = delReport.summary.counts[removedLevel] || 0;
+    const removedDesc = delReport.items[0].description;
+    const delAfter = nv.deleteConsistencyItem(novelId, delReport.id, 0);
+    assert.equal(delAfter.items.length, delCountBefore - 1);
+    assert.equal(delAfter.summary.counts[removedLevel], levelBefore - 1);
+    const countSum = Object.values(delAfter.summary.counts).reduce((a, b) => a + b, 0);
+    assert.equal(countSum, delAfter.items.length);
+    const delPersisted = nv.consistencyReports(novelId).find((r) => r.id === delReport.id);
+    assert.equal(delPersisted.items.length, delCountBefore - 1);
+    assert.throws(() => nv.deleteConsistencyItem(novelId, delReport.id, 999), /检查项不存在/);
+    assert.throws(() => nv.deleteConsistencyItem(novelId, "no-such-report", 0), /检查报告不存在/);
+    console.log("  ok 检查项可删除并重算分级计数");
+
     // 9d-3. 让 AI 按检查项修订：生成新版本、保留旧版、条目标已处理
     const beforeFixVersions = nv.versions(novelId, ch.id);
     const beforeFixCurrent = beforeFixVersions[0].id;
@@ -285,7 +303,7 @@ ok("归属隔离：别的 user 看不到", () => {
     const fixedVersion = nv.version(novelId, afterFixVersions[0].id);
     assert.match(fixedVersion.content, /已按检查意见修订/);
     assert.equal(nv.chapter(novelId, ch.id).current_version_id, afterFixVersions[0].id);
-    const reportAfterFix = nv.consistencyReports(novelId)[0];
+    const reportAfterFix = nv.consistencyReports(novelId).find((x) => x.id === reportForFix.id);
     assert.equal(reportAfterFix.items[openIdx].status, "resolved");
     assert.equal(reportAfterFix.items[openIdx].new_version_id, afterFixVersions[0].id);
     assert.equal(reportAfterFix.items[openIdx].new_version_no, fixedVersion.version_no);
@@ -805,8 +823,41 @@ ok("归属隔离：别的 user 看不到", () => {
     }
     assert.equal(httpTask.status, "done");
     assert.ok(httpTask.result_version_id);
+
+    // HTTP 删除检查报告条目：本人 200、越权 404、无效下标 404
+    const httpReport = nv.consistencyReports(novelId).find((r) => r.items.length > 0);
+    const httpDelCount = httpReport.items.length;
+    const dResp = await httpApi("DELETE", `/api/novels/${novelId}/consistency/reports/${httpReport.id}/items/0`, { token: ownerToken });
+    assert.equal(dResp.status, 200);
+    assert.equal(dResp.json.report.items.length, httpDelCount - 1);
+    assert.equal((await httpApi("DELETE", `/api/novels/${novelId}/consistency/reports/${httpReport.id}/items/999`, { token: ownerToken })).status, 404);
+    assert.equal((await httpApi("DELETE", `/api/novels/${novelId}/consistency/reports/${httpReport.id}/items/0`, { token: intruderToken })).status, 404);
+
+    // HTTP 批注异步修改：立刻返回 task_id，轮询进度到 done，批注变 applied 且生成新版本
+    const httpChCur = nv.chapter(novelId, chHttp.id);
+    const asyncAnno = nv.createAnnotation(novelId, {
+        chapter_id: chHttp.id, target_version_id: httpChCur.current_version_id,
+        quote: "HTTP 异步正文", opinion: "改写一下", mode: "local",
+    });
+    aiReply = "HTTP 异步改写后的正文。\n===AI_META===\n{\"修改理由\":\"异步测试\"}";
+    const aResp = await httpApi("POST", `/api/novels/${novelId}/annotations/${asyncAnno.id}/apply`, { token: ownerToken, body: { async: true } });
+    assert.equal(aResp.status, 202, "异步批注修改应立刻返回 202");
+    assert.equal(aResp.json.pending, true);
+    assert.ok(aResp.json.task_id);
+    let annoTask = aResp.json.task || null;
+    for (let i = 0; i < 120; i++) {
+        const tr = await httpApi("GET", `/api/novels/${novelId}/revision-tasks/${aResp.json.task_id}`, { token: ownerToken });
+        annoTask = tr.json?.task || null;
+        if (annoTask && (annoTask.status === "done" || annoTask.status === "failed")) break;
+        await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(annoTask.status, "done");
+    assert.ok(annoTask.result_version_id);
+    assert.equal(nv.annotation(novelId, asyncAnno.id).status, "applied");
+    assert.match(nv.version(novelId, annoTask.result_version_id).content, /异步改写/);
+    assert.equal((await httpApi("POST", `/api/novels/${novelId}/annotations/${asyncAnno.id}/apply`, { token: intruderToken, body: { async: true } })).status, 404);
     await new Promise((resolve) => server.close(resolve));
-    console.log("  ok HTTP API：登录认证 / 跨用户隔离 / 无效章节与版本 ID / 写章返回 task_id");
+    console.log("  ok HTTP API：登录认证 / 跨用户隔离 / 无效章节与版本 ID / 写章返回 task_id / 删除检查项 / 批注异步修改进度");
 
     // 10. 归档不永久删除
     assert.ok(nv.archive(novelId, uid).archived_at);

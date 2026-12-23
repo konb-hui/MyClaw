@@ -37,6 +37,7 @@ import com.myclaw.app.data.OutlineSaveRequest
 import com.myclaw.app.data.RelationDto
 import com.myclaw.app.data.RelationSaveRequest
 import com.myclaw.app.data.RevisionResult
+import com.myclaw.app.data.RevisionTaskDto
 import com.myclaw.app.data.VersionDto
 import com.myclaw.app.data.ComparisonDto
 import com.myclaw.app.data.CompareRequest
@@ -66,6 +67,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 
 class NovelViewModel(app: Application) : AndroidViewModel(app) {
     private val repo: NovelRepository
@@ -103,6 +105,10 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     val versions: StateFlow<List<VersionDto>> = _versions.asStateFlow()
     val _annotations = MutableStateFlow<List<AnnotationDto>>(emptyList())
     val annotations: StateFlow<List<AnnotationDto>> = _annotations.asStateFlow()
+    /** 批注 AI 修改任务的实时状态与进度：key = annotation id */
+    val _revisionTasks = MutableStateFlow<Map<String, RevisionTaskDto>>(emptyMap())
+    val revisionTasks: StateFlow<Map<String, RevisionTaskDto>> = _revisionTasks.asStateFlow()
+    private val watchedRevisionTasks = mutableSetOf<String>()
 
     val _recommendedSkills = MutableStateFlow<List<RecommendedSkillDto>>(emptyList())
     val recommendedSkills: StateFlow<List<RecommendedSkillDto>> = _recommendedSkills.asStateFlow()
@@ -209,7 +215,12 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadAnnotationList(novelId: String) = viewModelScope.launch {
-        repo.annotations(novelId, null).onSuccess { _annotations.value = it }
+        repo.annotations(novelId, null).onSuccess { list ->
+            _annotations.value = list
+            list.filter { it.status == "applying" && !it.revisionTaskId.isNullOrBlank() }.forEach { a ->
+                watchAnnotationRevision(novelId, a.chapterId, a.id, a.revisionTaskId!!) {}
+            }
+        }
     }
 
     fun loadChapter(novelId: String, chapterId: String) = viewModelScope.launch {
@@ -221,7 +232,13 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
             }
             .onFailure { fail(it, "章节加载失败") }
         repo.annotations(novelId, chapterId)
-            .onSuccess { _annotations.value = it }
+            .onSuccess { list ->
+                _annotations.value = list
+                // 重新进入阅读器时，继续跟进还在改的批注任务，不让状态停在「修改中」
+                list.filter { it.status == "applying" && !it.revisionTaskId.isNullOrBlank() }.forEach { a ->
+                    watchAnnotationRevision(novelId, chapterId, a.id, a.revisionTaskId!!) {}
+                }
+            }
     }
 
     /**
@@ -487,6 +504,15 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             .onFailure { fail(it, "标记失败") }
+    }
+
+    fun deleteConsistencyItem(novelId: String, reportId: String, index: Int) = viewModelScope.launch {
+        repo.deleteConsistencyItem(novelId, reportId, index)
+            .onSuccess { r ->
+                _reports.value = _reports.value.map { if (it.id == r.id) r else it }
+                _toast.tryEmit("已删除这条检查项")
+            }
+            .onFailure { fail(it, "删除失败") }
     }
 
     private suspend fun refreshAfterJob(novelId: String) {
@@ -871,20 +897,91 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
         _busy.value = false
     }
 
-    /** 提交批注给 AI 修改；结果返回给界面显示原文/修改稿/差异/理由。 */
+    /** 提交批注给 AI 修改：立刻返回任务并在后台轮询进度；完成后回传结果，界面展示正文/新版本/失败原因。 */
     fun applyAnnotation(
         id: String,
         aid: String,
         branchFromStale: Boolean = false,
         onResult: (RevisionResult) -> Unit,
     ) = viewModelScope.launch {
-        _busy.value = true
-        repo.applyAnnotation(id, aid, branchFromStale)
+        _annotations.value = _annotations.value.map { if (it.id == aid) it.copy(status = "applying") else it }
+        repo.applyAnnotation(id, aid, branchFromStale, background = true)
             .onSuccess { r ->
-                onResult(r)
-                loadChapter(id, _chapter.value?.id ?: "")
+                val tid = r.taskId
+                if (r.pending && tid != null) {
+                    r.task?.let { t -> _revisionTasks.value = _revisionTasks.value + (aid to t) }
+                    watchAnnotationRevision(id, _chapter.value?.id, aid, tid, onResult)
+                } else {
+                    onResult(r)
+                    if (r.ok) loadChapter(id, _chapter.value?.id ?: "") else refreshAnnotations(id)
+                }
             }
-            .onFailure { fail(it, "修改失败") }
-        _busy.value = false
+            .onFailure {
+                fail(it, "修改失败")
+                refreshAnnotations(id)
+            }
+    }
+
+    private fun refreshAnnotations(novelId: String) = viewModelScope.launch {
+        val cid = _chapter.value?.id
+        repo.annotations(novelId, cid).onSuccess { _annotations.value = it }
+    }
+
+    /** 轮询批注修改任务：实时更新进度，终态后刷新批注与章节版本并回调结果。 */
+    private fun watchAnnotationRevision(
+        novelId: String,
+        chapterId: String?,
+        aid: String,
+        taskId: String,
+        onResult: (RevisionResult) -> Unit,
+    ) = viewModelScope.launch {
+        if (!watchedRevisionTasks.add(taskId)) return@launch
+        try {
+            var wait = 700L
+            while (isActive) {
+                val t = repo.revisionTask(novelId, taskId).getOrNull()
+                if (t == null) {
+                    _revisionTasks.value = _revisionTasks.value - aid
+                    fail(IllegalStateException("批注修改进度查询失败，请刷新看看"), "修改状态查询失败")
+                    break
+                }
+                _revisionTasks.value = _revisionTasks.value + (aid to t)
+                if (t.status != "queued" && t.status != "running") {
+                    val cid = chapterId ?: _chapter.value?.id
+                    val detail = cid?.let { repo.chapterDetail(novelId, it).getOrNull() }
+                    if (detail != null) {
+                        _chapter.value = detail.chapter
+                        _versions.value = detail.versions
+                        _chapters.value = _chapters.value.map { if (it.id == detail.chapter.id) detail.chapter else it }
+                    }
+                    val list = cid?.let { repo.annotations(novelId, it).getOrNull() }
+                    if (list != null) _annotations.value = list
+                    val anno = list?.firstOrNull { it.id == aid } ?: _annotations.value.firstOrNull { it.id == aid }
+                    _revisionTasks.value = _revisionTasks.value - aid
+                    if (t.status == "done") {
+                        val version = detail?.versions?.firstOrNull { it.id == t.resultVersionId }
+                            ?: detail?.versions?.firstOrNull { it.id == detail?.chapter?.currentVersionId }
+                        onResult(RevisionResult(ok = true, version = version, task = t, taskId = t.id))
+                    } else {
+                        val msg = t.error?.takeIf { it.isNotBlank() }
+                            ?: annotationErrorText(anno?.aiResult)
+                            ?: "AI 修改失败"
+                        onResult(RevisionResult(ok = false, error = msg, code = "failed", task = t, taskId = t.id))
+                    }
+                    break
+                }
+                delay(wait)
+                wait = (wait + 150L).coerceAtMost(1200L)
+            }
+        } finally {
+            watchedRevisionTasks.remove(taskId)
+        }
+    }
+
+    private fun annotationErrorText(aiResult: kotlinx.serialization.json.JsonElement?): String? {
+        val obj = aiResult as? JsonObject ?: return null
+        return (obj["error"] ?: obj["message"])?.let { el ->
+            (el as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+        }
     }
 }
