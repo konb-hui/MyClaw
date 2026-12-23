@@ -600,6 +600,15 @@ ${target.content.slice(0, 12000)}
         return null;
     }
 
+    /** 判断检查项是否只在说设定/大纲文档：这类不能靠改正文解决，标为需手动处理。 */
+    function documentOnlyReason(item) {
+        const loc = String(item?.location || "");
+        if (/人物档案|章节大纲|大纲条目|世界观|人物关系|主悬念|序章目标|章纲|时间线|关系红线|关系阶段|关系六阶段|关系锚点/.test(loc)) {
+            return "这条涉及设定/大纲文档，AI 不会改正文，请手动修改对应文档，或忽略";
+        }
+        return null;
+    }
+
     /** 按检查报告修订正文：只针对选中条目，生成新版本，旧版本保留；异步任务返回进度可轮询。 */
     function startConsistencyFix(novelId, reportId, opts = {}) {
         const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
@@ -615,9 +624,11 @@ ${target.content.slice(0, 12000)}
         const skipped = [];
         for (const idx of [...new Set(requested)]) {
             const it = report.items[idx];
-            if (!it || it.status === "ignored" || it.status === "resolved") continue;
+            if (!it || it.status === "ignored" || it.status === "resolved" || it.status === "manual") continue;
+            const docReason = documentOnlyReason(it);
+            if (docReason) { skipped.push({ index: idx, reason: docReason }); continue; }
             const ch = forced || resolveItemChapter(chapters, report, it);
-            if (!ch) { skipped.push({ index: idx, reason: "这条没有指向具体章节，请手动改设定/大纲或忽略" }); continue; }
+            if (!ch) { skipped.push({ index: idx, reason: "这条没有指向具体正文，请手动改设定/大纲或忽略" }); continue; }
             if (!ch.current_version_id) { skipped.push({ index: idx, chapter_id: ch.id, chapter_no: ch.chapter_no, reason: `第 ${ch.chapter_no} 章还没有正文` }); continue; }
             if (!groups.has(ch.id)) groups.set(ch.id, { chapter: ch, items: [] });
             groups.get(ch.id).items.push({ index: idx, item: it });
@@ -627,10 +638,17 @@ ${target.content.slice(0, 12000)}
         const run = async () => {
             try {
                 nt.updateConsistencyJob(db, job.id, { status: "running", stage: "整理待修订章节", progress: 6, message: null });
+                const skippedPatches = {};
+                for (const s of skipped) skippedPatches[s.index] = { status: "manual", manual_reason: s.reason, last_error: null, handled_at: Date.now() };
                 if (!groupList.length) {
+                    if (skipped.length) nt.patchConsistencyItems(db, reportId, skippedPatches);
+                    const msg = skipped.length
+                        ? (skipped.length === 1 ? `1 条需手动处理：${skipped[0].reason}` : `${skipped.length} 条需手动处理：${skipped[0].reason} 等`)
+                        : "没有可处理的项";
                     nt.updateConsistencyJob(db, job.id, {
                         status: "done", stage: "没有可自动修订的正文", progress: 100,
-                        result: { chapters: [], skipped, updated_items: 0, message: skipped[0]?.reason || "没有可处理的项" },
+                        message: msg,
+                        result: { chapters: [], skipped, updated_items: 0, manual_items: skipped.length, message: msg },
                     });
                     return;
                 }
@@ -674,7 +692,7 @@ ${cur.content.slice(0, 40000)}`;
                             ns.updateChapter(db, ch.id, novelId, { status: "review", current_version_id: created.id });
                             return created;
                         });
-                        for (const x of g.items) patches[x.index] = { status: "resolved", new_version_id: v.id, handled_at: Date.now() };
+                        for (const x of g.items) patches[x.index] = { status: "resolved", new_version_id: v.id, new_version_no: v.version_no, handled_chapter_no: g.chapter.chapter_no, handled_at: Date.now() };
                         notifyMemory(novelId, ch.id, v.id);
                         emit("consistency.fixed", novelId, { report_id: reportId, chapter_id: ch.id, version_no: v.version_no });
                         results.push({ chapter_id: ch.id, chapter_no: ch.chapter_no, title: ch.title || "", ok: true, version_id: v.id, version_no: v.version_no, item_indices: g.items.map((x) => x.index) });
@@ -685,17 +703,21 @@ ${cur.content.slice(0, 40000)}`;
                         log(`[novel] 连贯性修订失败 ${novelId}/${g.chapter.id}: ${msg}`);
                     }
                 }
+                Object.assign(patches, skippedPatches);
                 nt.patchConsistencyItems(db, reportId, patches);
                 const okCount = results.filter((r) => r.ok).length;
                 const failed = results.filter((r) => !r.ok);
                 const updatedItems = Object.values(patches).filter((p) => p.status === "resolved").length;
+                let doneMsg = null;
+                if (okCount && !failed.length) doneMsg = `已修订 ${okCount} 章并生成新版本${skipped.length ? `，另有 ${skipped.length} 条需手动处理` : ""}`;
+                if (failed.length && okCount) doneMsg = `已修订 ${okCount} 章，${failed.length} 章失败${skipped.length ? `，${skipped.length} 条需手动处理` : ""}`;
                 nt.updateConsistencyJob(db, job.id, {
                     status: !okCount && failed.length ? "failed" : "done",
-                    stage: failed.length ? (okCount ? "部分修订完成" : "修订失败") : "修订完成",
+                    stage: failed.length ? (okCount ? "部分修订完成" : "修订失败") : (okCount ? "修订完成" : "没有可自动修订的正文"),
                     progress: 100,
                     error: !okCount && failed.length ? failed[0].error : null,
-                    message: failed.length && okCount ? `已修订 ${okCount} 章，${failed.length} 章失败` : null,
-                    result: { chapters: results, skipped, updated_items: updatedItems },
+                    message: doneMsg,
+                    result: { chapters: results, skipped, updated_items: updatedItems, manual_items: skipped.length },
                 });
             } catch (e) {
                 log(`[novel] 连贯性修订任务异常 ${novelId}/${job.id}: ${e.message}`);

@@ -621,14 +621,17 @@ export function startConsistencyCheck(db, novelId, ai, { chapterId = null, log =
     return getConsistencyJob(db, novelId, job.id);
 }
 
-/** 把检查报告里的某一条标为已忽略/已处理（open | ignored | resolved）。 */
+/** 把检查报告里的某一条标为已忽略/已处理（open | ignored | resolved | manual）。 */
 export function markConsistencyItem(db, novelId, reportId, index, status) {
-    if (!["open", "ignored", "resolved"].includes(status)) throw Object.assign(new Error("状态不合法"), { status: 400 });
+    if (!["open", "ignored", "resolved", "manual"].includes(status)) throw Object.assign(new Error("状态不合法"), { status: 400 });
     const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
     if (!row) throw Object.assign(new Error("检查报告不存在"), { status: 404 });
     const items = uj(row.items, []);
     if (!Number.isInteger(index) || index < 0 || index >= items.length) throw Object.assign(new Error("检查项不存在"), { status: 404 });
-    items[index] = { ...items[index], status, status_updated_at: now() };
+    const prev = items[index] || {};
+    const next = { ...prev, status, status_updated_at: now() };
+    if (status === "open") { delete next.manual_reason; delete next.last_error; }
+    items[index] = next;
     db.prepare("UPDATE novel_consistency_reports SET items = ? WHERE id = ?").run(j(items), row.id);
     const fresh = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ?").get(row.id);
     return {

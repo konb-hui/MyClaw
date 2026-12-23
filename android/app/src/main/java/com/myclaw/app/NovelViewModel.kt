@@ -478,7 +478,13 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
         repo.patchConsistencyItem(novelId, reportId, index, status)
             .onSuccess { r ->
                 _reports.value = _reports.value.map { if (it.id == r.id) r else it }
-                _toast.tryEmit(if (status == "ignored") "已忽略这条" else "已标记")
+                _toast.tryEmit(
+                    when (status) {
+                        "ignored" -> "已忽略这条"
+                        "resolved" -> "已标为已处理"
+                        else -> "已恢复待处理"
+                    }
+                )
             }
             .onFailure { fail(it, "标记失败") }
     }

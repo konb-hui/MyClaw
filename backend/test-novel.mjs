@@ -18,6 +18,7 @@ const events = [];
 let aiReply = "";
 let lastPrompt = "";
 let fixReplyMode = "append";
+let consistencyExtraDocItem = false;
 const aiCalls = [];
 const fakeAi = async ({ prompt }) => {
     // 长篇小说记忆提取任务单独响应，不计入旧用例的 AI 调用计数
@@ -31,9 +32,15 @@ const fakeAi = async ({ prompt }) => {
         const m = /【当前正文】\n([\s\S]*)$/.exec(prompt);
         return (m ? m[1] : "正文") + "\n（已按检查意见修订）";
     }
-    if (prompt.includes("连贯性审查员")) return JSON.stringify([
-        { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
-    ]);
+    if (prompt.includes("连贯性审查员")) {
+        const items = [
+            { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
+        ];
+        if (consistencyExtraDocItem) {
+            items.push({ level: "error", category: "人物档案", location: "人物档案·灰叔 / 第一卷章节大纲", description: "人物档案与章节大纲描述不一致", suggestion: "统一两处描述" });
+        }
+        return JSON.stringify(items);
+    }
     if (prompt.includes("结构化摘要")) return JSON.stringify({
         摘要: "两人初次相遇并交换信物", 重要剧情事件: ["初次相遇"], 新增伏笔: ["一枚旧戒指"], 时间线: ["雨夜"],
     });
@@ -263,6 +270,7 @@ ok("归属隔离：别的 user 看不到", () => {
     const reportAfterFix = nv.consistencyReports(novelId)[0];
     assert.equal(reportAfterFix.items[openIdx].status, "resolved");
     assert.equal(reportAfterFix.items[openIdx].new_version_id, afterFixVersions[0].id);
+    assert.equal(reportAfterFix.items[openIdx].new_version_no, fixedVersion.version_no);
     console.log("  ok 检查后 AI 修订：新建版本 / 旧版保留 / 条目回写已处理");
 
     // 9d-4. AI 返回空或明显变短时拒绝生成新版本
@@ -283,6 +291,29 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.equal(nv.consistencyReports(novelId)[0].items[rejIdx].status, "open");
     fixReplyMode = "append";
     console.log("  ok 异常修订（空/截断）被拒且不产生新版本");
+
+    // 9d-5. 指向设定/大纲或没有正文的条目：标为需手动处理，不静默留在待处理
+    consistencyExtraDocItem = true;
+    const docReportJob = await waitJob(nv.startConsistencyCheck(novelId, null).id);
+    assert.equal(docReportJob.status, "done");
+    const docReport = nv.consistencyReports(novelId)[0];
+    const docIdx = docReport.items.findIndex((x) => /人物档案/.test(x.location || ""));
+    assert.ok(docIdx >= 0, "测试报告里应有指向人物档案的条目");
+    const versionsBeforeDocFix = nv.versions(novelId, ch.id).length;
+    const docFixJob = await waitJob(nv.startConsistencyFix(novelId, docReport.id, { itemIndices: [docIdx] }).id);
+    assert.equal(docFixJob.status, "done");
+    assert.equal(docFixJob.result.manual_items, 1);
+    assert.equal(docFixJob.result.updated_items, 0);
+    assert.match(docFixJob.message || "", /需手动处理/);
+    const docItemAfter = nv.consistencyReports(novelId)[0].items[docIdx];
+    assert.equal(docItemAfter.status, "manual");
+    assert.match(docItemAfter.manual_reason || "", /设定|大纲/);
+    assert.equal(nv.versions(novelId, ch.id).length, versionsBeforeDocFix, "需手动处理的条目不得改正文");
+    const reopenedDoc = nv.markConsistencyItem(novelId, docReport.id, docIdx, "open");
+    assert.equal(reopenedDoc.items[docIdx].status, "open");
+    assert.equal(reopenedDoc.items[docIdx].manual_reason, undefined);
+    consistencyExtraDocItem = false;
+    console.log("  ok 指向设定/大纲的条目转需手动处理，不误改正文、可恢复待处理");
 
     // 9e. Phase 3：研究资料版权守卫 + 技法卡提炼
     const src = nv.addResearch(novelId, {

@@ -340,7 +340,7 @@ private fun JobProgressCard(job: ConsistencyJobDto) {
                 } ?: 0
                 val text = job.message ?: if (okChapters > 0) "已修订 $okChapters 章并生成新版本，旧版仍可在章节历史里回退" else "没有生成新版本"
                 Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (okChapters == 0 && skipped > 0) Text("有 $skipped 条没有指向有正文的章节，请手动改设定/大纲或忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (okChapters == 0 && skipped > 0) Text("有 $skipped 条需手动处理：它们指向设定/大纲或还没有正文的章节，已标成「需手动处理」，可手动改文档或忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -349,13 +349,24 @@ private fun JobProgressCard(job: ConsistencyJobDto) {
 @Composable
 private fun ReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: String, busy: Boolean) {
     val openCount = r.items.count { (it.status ?: "open") == "open" }
+    val resolvedCount = r.items.count { it.status == "resolved" }
+    val manualCount = r.items.count { it.status == "manual" }
+    val ignoredCount = r.items.count { it.status == "ignored" }
     NovelCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("检查报告 · ${formatDayTime(r.createdAt)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 val c = r.summary.counts
                 Text("确定错误 ${c.error} · 高风险 ${c.highRisk} · 待确认 ${c.needsConfirm} · 建议 ${c.suggestion}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                if (openCount != r.items.size) Text("待处理 $openCount / 共 ${r.items.size} 条", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (r.items.isNotEmpty()) {
+                    val parts = buildList {
+                        add("待处理 $openCount")
+                        if (resolvedCount > 0) add("已处理 $resolvedCount")
+                        if (manualCount > 0) add("需手动 $manualCount")
+                        if (ignoredCount > 0) add("已忽略 $ignoredCount")
+                    }
+                    Text(parts.joinToString(" · "), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             if (openCount > 0) {
                 TextButton(enabled = !busy, onClick = { vm.fixConsistency(novelId, r.id, emptyList(), r.chapterId) }) { Text("AI 修订待处理") }
@@ -373,6 +384,7 @@ private fun ReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: Str
                     onFix = { vm.fixConsistency(novelId, r.id, listOf(idx), r.chapterId) },
                     onIgnore = { vm.markConsistencyItem(novelId, r.id, idx, "ignored") },
                     onReopen = { vm.markConsistencyItem(novelId, r.id, idx, "open") },
+                    onResolve = { vm.markConsistencyItem(novelId, r.id, idx, "resolved") },
                 )
             }
         }
@@ -380,7 +392,7 @@ private fun ReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: Str
 }
 
 @Composable
-private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, onIgnore: () -> Unit, onReopen: () -> Unit) {
+private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, onIgnore: () -> Unit, onReopen: () -> Unit, onResolve: () -> Unit) {
     val status = it.status ?: "open"
     val label = when (it.level) {
         "error" -> "确定错误"
@@ -397,24 +409,39 @@ private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, on
                 modifier = Modifier.weight(1f),
             )
             when (status) {
-                "resolved" -> Text("已处理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                "resolved" -> Text("已处理", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                "manual" -> Text("需手动处理", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary)
                 "ignored" -> Text("已忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                else -> Text("待处理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
         }
-        Text(it.description, style = MaterialTheme.typography.bodySmall, color = if (status == "ignored") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
+        Text(it.description, style = MaterialTheme.typography.bodySmall, color = if (status == "ignored" || status == "resolved") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
         it.suggestion?.takeIf { it.isNotBlank() }?.let {
             Text("建议：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        it.lastError?.takeIf { it.isNotBlank() }?.let {
-            Text("上次处理失败：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+        when (status) {
+            "resolved" -> {
+                val suffix = buildString {
+                    it.handledChapterNo?.let { no -> append("第 $no 章 ") }
+                    it.newVersionNo?.let { v -> append("v$v ") }
+                }.trim()
+                Text(if (suffix.isNotEmpty()) "已处理 · $suffix 已生成新版本，旧版可在章节历史回退" else "已处理 · 已生成新版本，旧版可在章节历史回退", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+            }
+            "manual" -> Text("需手动处理：${it.manualReason ?: it.lastError ?: "这条没有可直接修订的正文"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+            "open" -> it.lastError?.takeIf { it.isNotBlank() }?.let {
+                Text("上次处理失败：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+            }
         }
-        if (status == "open") {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        when (status) {
+            "open" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(enabled = !busy, onClick = onIgnore) { Text("忽略") }
                 TextButton(enabled = !busy, onClick = onFix) { Text("AI 处理") }
             }
-        } else if (status == "ignored") {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            "manual" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(enabled = !busy, onClick = onIgnore) { Text("忽略") }
+                TextButton(enabled = !busy, onClick = onResolve) { Text("标为已处理") }
+            }
+            "ignored" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(enabled = !busy, onClick = onReopen) { Text("恢复待处理") }
             }
         }

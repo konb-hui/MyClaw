@@ -274,6 +274,9 @@ data class ConsistencyItemDto(
     val suggestion: String? = null,
     val status: String? = null,
     @SerialName("new_version_id") val newVersionId: String? = null,
+    @SerialName("new_version_no") val newVersionNo: Int? = null,
+    @SerialName("handled_chapter_no") val handledChapterNo: Int? = null,
+    @SerialName("manual_reason") val manualReason: String? = null,
     @SerialName("last_error") val lastError: String? = null,
 )
 @Serializable
