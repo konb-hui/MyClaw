@@ -426,7 +426,7 @@ export function listConsistencyReports(db, novelId, limit = 10) {
     return db.prepare("SELECT * FROM novel_consistency_reports WHERE novel_id = ? ORDER BY created_at DESC LIMIT ?")
         .all(novelId, limit).map((r) => ({
             id: r.id, novel_id: r.novel_id, chapter_id: r.chapter_id, scope: r.scope,
-            items: uj(r.items, []), summary: r.summary, created_at: r.created_at,
+            items: uj(r.items, []), summary: uj(r.summary, {}), created_at: r.created_at,
         }));
 }
 

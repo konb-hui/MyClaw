@@ -203,7 +203,11 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.ok(report.items.some((x) => x.level === "high_risk"));
     assert.equal(report.summary.mode, "ai+local");
     assert.equal(nv.versions(novelId, ch.id).length, beforeCheck);
-    assert.equal(nv.consistencyReports(novelId).length, 1);
+    const listedReports = nv.consistencyReports(novelId);
+    assert.equal(listedReports.length, 1);
+    assert.equal(typeof listedReports[0].summary, "object");
+    assert.equal(listedReports[0].summary.mode, "ai+local");
+    assert.equal(typeof listedReports[0].summary.counts.high_risk, "number");
     console.log("  ok 连贯性检查分级报告 + 不修改正文");
 
     // 9d-1. 异步检查任务：进度可轮询、完成后产出报告
