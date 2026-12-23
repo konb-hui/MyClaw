@@ -31,8 +31,10 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -286,12 +288,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _downloads.value = _downloads.value + (id to st)
     }
 
+    /** 本次进程里已经另存到手机「下载」文件夹的附件，避免重复写。 */
+    private val exportedDownloads = mutableSetOf<String>()
+
+    /**
+     * 把附件另存到手机公共「下载」目录（Download），文件管理器里能直接找到。
+     * 只存一次；失败会提示，不影响从缓存里点开。
+     */
+    fun ensureExportedToDownloads(id: String, name: String, file: File? = null) {
+        val f = file ?: repo.cachedFile(id, name) ?: return
+        if (!exportedDownloads.add(id)) return
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { repo.exportToPhoneDownloads(f, name) }
+                repo.toast("已保存到手机「下载」文件夹")
+            } catch (e: Exception) {
+                exportedDownloads.remove(id)
+                repo.toast("存到手机「下载」失败：${e.message ?: "未知原因"}")
+            }
+        }
+    }
+
     /** 点一下下载：缓存里已有就秒开，否则流式下载并更新进度。下载完由界面弹出打开动作。 */
     fun downloadAttachment(id: String, name: String) {
         val cur = _downloads.value[id]
         if (cur?.status == DownloadStatus.RUNNING || cur?.status == DownloadStatus.DONE) return
         repo.cachedFile(id, name)?.let {
             setDownload(id, DownloadState(DownloadStatus.DONE, 1f, it, it.length()))
+            ensureExportedToDownloads(id, name, it)
             return
         }
         setDownload(id, DownloadState(DownloadStatus.RUNNING, 0f))
@@ -301,6 +325,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     setDownload(id, DownloadState(DownloadStatus.RUNNING, p, bytes = b))
                 }
                 setDownload(id, DownloadState(DownloadStatus.DONE, 1f, file, file.length()))
+                ensureExportedToDownloads(id, name, file)
             } catch (e: Exception) {
                 setDownload(id, DownloadState(DownloadStatus.FAILED, 0f))
                 repo.toast(e.message ?: "下载失败")

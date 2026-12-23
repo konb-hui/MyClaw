@@ -949,8 +949,11 @@ private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: Stri
                     DownloadStatus.RUNNING -> Unit
                     DownloadStatus.DONE -> {
                         val file = state.file ?: vm.repo.cachedFile(mediaId, name)
-                        if (file != null) openFile(ctx, file, mime, name)
-                        else vm.downloadAttachment(mediaId, name)
+                        if (file != null) {
+                            // 已经下过的旧附件，点开时也补存一份到手机「下载」文件夹，方便去文件管理器找。
+                            vm.ensureExportedToDownloads(mediaId, name, file)
+                            openFile(ctx, file, mime, name)
+                        } else vm.downloadAttachment(mediaId, name)
                     }
                     else -> {
                         startedHere = true
@@ -970,7 +973,7 @@ private fun FileCard(vm: AppViewModel, mediaId: String, name: String, mime: Stri
                             DownloadStatus.RUNNING ->
                                 if (state.progress < 0f) "下载中 · ${fmtBytes(state.bytes)}"
                                 else "下载中 ${(state.progress * 100).toInt()}% · ${fmtBytes(state.bytes)}"
-                            DownloadStatus.DONE -> "已下载 · 点开"
+                            DownloadStatus.DONE -> "已存到「下载」· 点开"
                             DownloadStatus.FAILED -> "下载失败 · 点重试"
                             DownloadStatus.IDLE -> "点一下下载"
                         },

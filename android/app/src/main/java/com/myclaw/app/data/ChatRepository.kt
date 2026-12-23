@@ -1,9 +1,13 @@
 package com.myclaw.app.data
 
 import android.content.ContentResolver
+import android.content.ContentValues
 import android.net.Uri
+import android.os.Environment
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import com.myclaw.app.AppContainer
 import com.myclaw.app.MyClawApp
 import com.myclaw.app.Notify
@@ -1102,6 +1106,39 @@ class ChatRepository(private val c: AppContainer) {
             onProgress(1f, written)
         }
         file
+    }
+
+    /**
+     * 把下载好的附件另存一份到手机公共「下载」目录（Download），
+     * 文件管理器里直接能看到，不用再翻 App 私有缓存。
+     * Android 10+ 走 MediaStore，不需要存储权限。
+     */
+    fun exportToPhoneDownloads(file: File, name: String): String {
+        val display = name.ifBlank { file.name }.replace(Regex("[\\/:*?\"<>|]"), "_")
+        val ext = display.substringAfterLast('.', "").lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        val resolver = c.appContext.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, display)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw RepoException("无法写入手机「下载」目录")
+        try {
+            val written = resolver.openOutputStream(uri)?.use { out ->
+                file.inputStream().use { input -> input.copyTo(out) }
+                true
+            } ?: false
+            if (!written) throw RepoException("写入手机「下载」目录失败")
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        return "${Environment.DIRECTORY_DOWNLOADS}/$display"
     }
 
     /** 缓存里是否已经有这个附件（下载完成后点开用，不再重新下载）。 */
