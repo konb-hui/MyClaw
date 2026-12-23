@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.41-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.42-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -71,7 +71,7 @@ MyClaw 由两部分组成：
 
 ### 小说工作室
 
-- [x] 书架与作品详情：作品状态、字数、章节列表，入口「研究与学习」「持续成长」
+- [x] 书架与作品详情：作品状态、字数、章节列表，入口「长篇记忆」「研究与学习」「持续成长」
 - [x] 企划（Bible）多版本：世界观、人物档案、人物关系、主线、分卷与章节大纲、时间线、伏笔、叙事视角、写作风格与红线；卡片式可读排版，大纲按卷分组
 - [x] 章节正文：AI 写章（当前需切在 OpenAI 兼容 API 通道；共享 ACP 会话有 busy 锁，留 `novelAi` 一次性推理注入口）、阅读器、段落批注
 - [x] 局部修改安全闸：AI 若改丢选区之外的正文直接拒收，保住原稿
@@ -81,6 +81,7 @@ MyClaw 由两部分组成：
 - [x] 研究与学习：研究资料（来源/作者/授权状态可追溯，单次摘录 ≤3000 字）、技法卡库、写作成长记录（反馈分为长期偏好/作品专属/章节临时/通用经验）
 - [x] 学习审批与审计：归纳只停在候选；应用经验、覆盖核心 Skill、删除重要资料需确认，变更留审计可回滚
 - [x] 持续成长：写作质量评估（只出报告）、Skill 自动测试、多模型写作对比（采纳才写成新版本）、Dreaming 式后台整理（只给候选建议）、长期成长记录与快照
+- [x] 长篇小说记忆系统（Phase 1）：独立于模型的本地结构化记忆（人物/状态/关系/事件/世界规则/地点/物品/组织/伏笔/章节摘要/人物认知），每条可追溯到章节版本与原文证据；章节保存后后台自动提取（失败重试不影响正文，改稿旧记忆只标 stale 不删除）；低风险自动接受、中风险暂存审核、高风险必须确认，冲突单独记录绝不自动废弃旧设定；写作前按任务检索并按优先级组装有限长度上下文（结构化 SQL + 实体关系 + FTS5）；App 内「长篇记忆」页提供总览/人物/时间线/伏笔/审核/搜索
 
 ### 通知与后台
 
@@ -364,7 +365,7 @@ MyClaw/
 │   ├── brain.mjs                大脑（CLI/API）与适配器切换
 │   ├── presets.mjs              自动识别已装 CLI
 │   ├── agentapi.mjs             她的设定 / Skills / MCP 清单
-│   ├── novel*.mjs               小说工作室（存储/工具/学习/成长四阶段）
+│   ├── novel*.mjs               小说工作室（存储/工具/学习/成长/长篇记忆）
 │   └── patch-*.mjs              给宿主 server.mjs 打补丁
 ├── docs/                        API_SPEC / BUILD / CONFIG / PROJECT_ANALYSIS
 ├── tools/                       本机辅助脚本（投递 APK、只读查库）
@@ -385,6 +386,8 @@ node test-reliability.mjs  # 一轮回复原子性：16 项（回滚/通知/广�
 node test-e2e.mjs          # 端到端：93 项（认证/权限/同步/断线/多设备/老协议回归）
 node test-brain.mjs        # 大脑切换与适配器状态
 node test-novel.mjs        # 小说工作室：企划/章节/版本/批注/连贯性/Skill/研究/成长
+node test-novel-memory.mjs # 长篇小说记忆：数据/提取/冲突/检索/版本重建/50 章长篇模拟/HTTP
+node test-novel-memory-live.mjs # 可选：真实模型调用集成验证（未配通道时 SKIP）
 ```
 
 Android：
@@ -454,6 +457,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.42 | 长篇小说记忆系统 Phase 1：新增 7 张记忆表 + FTS5（schema v7 向前兼容迁移）；章节保存后台提取 + 原文证据校验 + 低/中/高风险审核与冲突记录 + 改稿 stale/依赖标记/重建任务；写作前按任务检索并注入有限长度记忆上下文（保留章节来源）；App 新增「长篇记忆」页（总览/人物/时间线/伏笔/审核/搜索，支持接受/拒绝/手改）；补 Mock 回归与 50 章模拟测试并接入 CI，另附真实模型集成验证脚本 |
 | 0.1.40 | 小说工作室代码审查修复：局部修改安全闸（选区精确偏移/半句选区/空行分段/重复文本歧义拒绝/选区外逐字符校验，移除 80% 保留率）；写作真实注入启用 Skill 内容并按任务筛选、区分全局/作品专属；写章返回 revision task ID、App 按 task done/failed 判定并保留旧稿；研究资料嵌套文本计入 3000 字、unknown 授权默认禁分析需用户确认；旧版本批注冲突默认拒绝并可明确基于旧版建分支；小说测试接入 CI 并补 HTTP API 与 Android 单测；schema v6 向前兼容迁移 |
 | 0.1.41 | 生图记录支持删除：App「我的生图」与「其他来源」都能删单条记录（含结果图文件），进行中的任务需先停止；后端补 `DELETE /api/image/jobs/{id}` 代理与生图服务删除接口 |
 | 0.1.39 | 附件下载后自动另存一份到手机公共「下载」文件夹（`Download`），文件管理器可见；已缓存的旧附件点开时补存 |

@@ -5,7 +5,8 @@
   "description": "MyClaw backend (embedded in acp-ws) — 仅测试需要的依赖",
   "type": "module",
   "scripts": {
-    "test": "node backend/test-store.mjs && node backend/test-segments.mjs && node backend/test-reliability.mjs && node backend/test-e2e.mjs && node backend/test-brain.mjs && node backend/test-novel.mjs"
+    "test": "node backend/test-store.mjs && node backend/test-segments.mjs && node backend/test-reliability.mjs && node backend/test-e2e.mjs && node backend/test-brain.mjs && node backend/test-novel.mjs && node backend/test-novel-memory.mjs",
+    "test:novel-memory-live": "node backend/test-novel-memory-live.mjs"
   },
   "devDependencies": {
     "ws": "^8.18.0"

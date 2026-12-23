@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -474,6 +474,125 @@ CREATE TABLE IF NOT EXISTS novel_growth_snapshots (
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_growth_novel ON novel_growth_snapshots(novel_id, created_at);
+
+-- Phase 5（长篇记忆系统）：独立于模型的结构化小说记忆，全部可追溯到章节版本与原文证据
+CREATE TABLE IF NOT EXISTS novel_memory_items (
+    id                TEXT PRIMARY KEY,
+    project_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    type              TEXT NOT NULL,              -- character | character_state | character_relationship | event | world_rule | location | item | faction | foreshadowing | chapter_summary | character_knowledge
+    subject_id        TEXT,
+    predicate         TEXT,
+    value_json        TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending', -- active | pending | uncertain | superseded | invalidated | stale | rejected
+    confidence        REAL NOT NULL DEFAULT 0.5,
+    importance        INTEGER NOT NULL DEFAULT 3,
+    source_chapter_id TEXT,
+    source_version    TEXT,
+    source_chapter_no INTEGER,
+    evidence_text     TEXT,
+    story_time_start  TEXT,
+    story_time_end    TEXT,
+    dedupe_key        TEXT,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_items_project ON novel_memory_items(project_id, type, status);
+CREATE INDEX IF NOT EXISTS idx_mem_items_subject ON novel_memory_items(project_id, subject_id, type);
+CREATE INDEX IF NOT EXISTS idx_mem_items_chapter ON novel_memory_items(project_id, source_chapter_id, source_version);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_items_dedupe ON novel_memory_items(project_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS novel_memory_sources (
+    id              TEXT PRIMARY KEY,
+    memory_id       TEXT NOT NULL REFERENCES novel_memory_items(id) ON DELETE CASCADE,
+    project_id      TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    chapter_version TEXT,
+    evidence_text   TEXT,
+    evidence_start  INTEGER,
+    evidence_end    INTEGER,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_sources_memory ON novel_memory_sources(memory_id);
+CREATE INDEX IF NOT EXISTS idx_mem_sources_project ON novel_memory_sources(project_id, chapter_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mem_sources_unique ON novel_memory_sources(memory_id, chapter_id, chapter_version);
+
+CREATE TABLE IF NOT EXISTS novel_memory_relations (
+    id                TEXT PRIMARY KEY,
+    project_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    source_entity_id  TEXT NOT NULL,
+    relation_type     TEXT NOT NULL,
+    target_entity_id  TEXT NOT NULL,
+    source_memory_id  TEXT REFERENCES novel_memory_items(id) ON DELETE SET NULL,
+    status            TEXT NOT NULL DEFAULT 'active', -- active | superseded | invalidated | stale
+    created_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_rel_project ON novel_memory_relations(project_id, source_entity_id, status);
+
+CREATE TABLE IF NOT EXISTS novel_memory_proposals (
+    id                  TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    operation           TEXT NOT NULL,             -- create | update | supersede | invalidate
+    target_memory_id    TEXT,
+    proposed_data_json  TEXT NOT NULL,
+    source_chapter_id   TEXT,
+    source_version      TEXT,
+    risk_level          TEXT NOT NULL DEFAULT 'medium', -- low | medium | high
+    review_status       TEXT NOT NULL DEFAULT 'pending', -- pending | accepted | rejected | auto_accepted
+    conflict_reason     TEXT,
+    created_at          INTEGER NOT NULL,
+    reviewed_at         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mem_prop_project ON novel_memory_proposals(project_id, review_status, created_at);
+
+CREATE TABLE IF NOT EXISTS novel_memory_conflicts (
+    id                    TEXT PRIMARY KEY,
+    project_id            TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    memory_id             TEXT,
+    conflicting_memory_id TEXT,
+    source_chapter_id     TEXT,
+    source_version        TEXT,
+    description           TEXT,
+    severity              TEXT NOT NULL DEFAULT 'medium', -- low | medium | high
+    status                TEXT NOT NULL DEFAULT 'open',     -- open | resolved | dismissed
+    created_at            INTEGER NOT NULL,
+    resolved_at           INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mem_conf_project ON novel_memory_conflicts(project_id, status, created_at);
+
+CREATE TABLE IF NOT EXISTS novel_memory_jobs (
+    id              TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    chapter_version TEXT,
+    job_type        TEXT NOT NULL,                 -- extract | rebuild | reindex
+    status          TEXT NOT NULL DEFAULT 'queued', -- queued | running | done | failed | cancelled
+    retry_count     INTEGER NOT NULL DEFAULT 0,
+    error_message   TEXT,
+    result_json     TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    completed_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mem_jobs_project ON novel_memory_jobs(project_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_mem_jobs_chapter ON novel_memory_jobs(project_id, chapter_id, chapter_version, job_type);
+
+CREATE TABLE IF NOT EXISTS novel_memory_snapshots (
+    id              TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    chapter_id      TEXT,
+    chapter_version TEXT,
+    snapshot_json   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_snap_project ON novel_memory_snapshots(project_id, created_at);
+
+-- SQLite FTS5 全文索引：search_text 里 CJK 单字用空格隔开，支持中文子串短语检索
+CREATE VIRTUAL TABLE IF NOT EXISTS novel_memory_fts USING fts5(
+    memory_id UNINDEXED,
+    project_id UNINDEXED,
+    search_text,
+    tokenize='unicode61'
+);
 `;
 
 /** 打开库并确保 schema 就位。返回 DatabaseSync。 */
@@ -508,6 +627,10 @@ export function openDb(dbPath, { log = () => {} } = {}) {
 
 /** v1 → v5：消息状态、任务归属、Novel Studio、连贯性、Phase 4 持续成长。 */
 function migrate(db, from, log) {
+    if (from < 7) {
+        // v6→v7：长篇记忆系统 7 张表 + FTS5 由 SCHEMA_SQL 的 IF NOT EXISTS 补齐，不改旧表旧数据。
+        log("[myclaw] 迁移 v6→v7：长篇记忆表 / 来源 / 关系 / 提案 / 冲突 / 任务 / 快照 / FTS5 已就位（未动现有数据）");
+    }
     if (from < 6) {
         // v5→v6：批注保存选区精确偏移；研究资料记录「用户已确认合法使用」。只加列，不改旧数据。
         const annoCols = db.prepare("PRAGMA table_info(novel_annotations)").all().map((r) => r.name);

@@ -19,6 +19,8 @@ let aiReply = "";
 let lastPrompt = "";
 const aiCalls = [];
 const fakeAi = async ({ prompt }) => {
+    // 长篇小说记忆提取任务单独响应，不计入旧用例的 AI 调用计数
+    if (prompt.includes("小说记忆提取员")) return JSON.stringify({ chapter_summary: { one_line: "测试章节摘要", detail: "测试章节摘要" }, memories: [] });
     lastPrompt = prompt;
     aiCalls.push(prompt);
     if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");

@@ -12,6 +12,7 @@ import * as ns from "./novel-store.mjs";
 import * as nt from "./novel-tools.mjs";
 import * as nl from "./novel-learning.mjs";
 import * as ng from "./novel-growth.mjs";
+import * as nm from "./novel-memory.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
 
@@ -47,6 +48,12 @@ export function createNovelService(svc, ctx = {}) {
     const emit = (eventType, novelId, payload) => {
         try { ns.emitNovelEvent(db, novelId, eventType, payload); } catch (e) { log(`[novel] 事件落库失败 ${eventType}: ${e.message}`); }
         try { ctx.broadcast?.({ type: `novel.${eventType}`, novel_id: novelId, ...(payload || {}) }); } catch { /* 广播失败不影响落库 */ }
+    };
+
+    // 长篇小说记忆系统：Phase 1（与模型无关，本地 SQLite；提取任务与正文保存解耦）
+    const memory = nm.createMemoryService({ db, ai, log, emit, autoRun: ctx.memoryAutoRun !== false });
+    const notifyMemory = (novelId, chapterId, versionId) => {
+        try { memory.onVersionSaved(novelId, chapterId, versionId); } catch (e) { log(`[novel] 记忆入队失败（不影响正文）: ${e.message}`); }
     };
 
     // 启动恢复：不能让章节永久停在 writing、修改任务永久 running。
@@ -142,6 +149,7 @@ ${String(discussion || "").slice(0, 12000)}`;
             content: `第 ${ch.chapter_no} 章手动改写：${String(content ?? "").slice(0, 300)}`,
         });
         emit("chapter.updated", novelId, { chapter_id: chapterId, version_no: v.version_no });
+        notifyMemory(novelId, chapterId, v.id);
         return v;
     }
 
@@ -158,6 +166,7 @@ ${String(discussion || "").slice(0, 12000)}`;
             content: `恢复第 ${(ns.getChapter(db, chapterId, novelId)?.chapter_no) || "?"} 章的 v${target.version_no}，相当于放弃后续版本`,
         });
         emit("version.restored", novelId, { chapter_id: chapterId, version_no: v.version_no });
+        notifyMemory(novelId, chapterId, v.id);
         return v;
     }
 
@@ -178,15 +187,22 @@ ${String(discussion || "").slice(0, 12000)}`;
         return { bible, chars, outlines, cur, prevSummaries, excerpt };
     }
 
-    function contextText(novelId, chapterId, { task = "write" } = {}) {
+    function contextText(novelId, chapterId, { task = "write", taskText = "" } = {}) {
         const c = buildContext(novelId, chapterId);
         const pick = (o, keys) => keys.map((k) => (o[k] ? `${k}：${typeof o[k] === "string" ? o[k] : JSON.stringify(o[k])}` : "")).filter(Boolean).join("\n");
         const skillSection = nt.skillsPromptSection(db, novelId, task);
+        // 写作前按当前任务检索长篇小说记忆，组装成有限长度上下文；不塞整本小说。
+        const memoryText = nm.buildMemoryContextText(db, novelId, {
+            chapterId: chapterId || null,
+            taskText: `${taskText} ${c.cur?.title || ""} ${c.cur?.outline || ""}`.trim(),
+            budgetChars: nm.MEMORY_CONTEXT_DEFAULT_BUDGET,
+        });
         return [
             "【小说企划（当前生效）】", pick(c.bible, ["基本信息", "核心创意", "世界观", "主线剧情", "叙事视角", "写作风格要求", "用户明确禁止的写作方向"]),
             "【人物档案】", c.chars.map((x) => `${x.name}（${x.role || "角色"}）：${JSON.stringify(x.profile)}`).join("\n"),
             "【分卷/章节大纲】", c.outlines.map((x) => `${x.kind === "volume" ? "卷" : "章"}·${x.title}：${x.content || ""}`).join("\n"),
             "【前文摘要】", c.prevSummaries.join("\n"),
+            "【长篇小说记忆（按当前任务检索 · 正式事实必须遵守）】", memoryText || "（暂无记忆）",
             "【当前章节大纲】", c.cur?.outline || c.cur?.title || "（无）",
             "【正文最近片段（衔接用）】", c.excerpt || "（无）",
             "【已启用的小说 Skill（按本次任务筛选，必须遵守）】", skillSection || "（无）",
@@ -215,7 +231,7 @@ ${String(discussion || "").slice(0, 12000)}`;
         const prompt = `请按下面的小说设定与章节大纲，写出这一章的正文。
 要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；遵守下面列出的小说 Skill 规则；不要复述本提示词；直接输出正文。
 
-${contextText(novelId, chapterId, { task: "write" })}
+${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} ${ch.outline || ""}` })}
 【本章标题】${ch.title || "（无标题）"}
 【本章大纲】${ch.outline || "（无大纲，按主线合理推进）"}
 
@@ -244,6 +260,7 @@ ${contextText(novelId, chapterId, { task: "write" })}
             if (nv) ns.updateNovel(db, novelId, nv.user_id, { status: "writing" });
             nt.syncMeta(db, novelId, chapterId, ch.chapter_no, changeNote);
             emit("revision.completed", novelId, { chapter_id: chapterId, task_id: task.id, version_no: result.version_no });
+            notifyMemory(novelId, chapterId, result.id);
             return { ok: true, task_id: task.id, task: ns.getRevisionTask(db, task.id, novelId), version: result };
         } catch (e) {
             // 失败保留旧版本/旧正文/current_version_id，并把章节恢复到写作前的状态（不误报成功）。
@@ -473,7 +490,7 @@ ${contextText(novelId, chapterId, { task: "write" })}
             : "";
         const prompt = `你在修改一段小说正文。用户选中了一段并给出意见，请按要求修改。
 
-${contextText(novelId, ch.id, { task: taskFor })}
+${contextText(novelId, ch.id, { task: taskFor, taskText: `${anno.opinion || ""} ${anno.quote || ""}` })}
 【修改模式】${anno.mode}：${MODE_INSTRUCTION[anno.mode] || MODE_INSTRUCTION.custom}
 ${localRule}【用户意见】${anno.opinion}
 【选中的原文】
@@ -531,6 +548,7 @@ ${target.content.slice(0, 12000)}
                 return v;
             });
             emit("revision.completed", novelId, { chapter_id: ch.id, task_id: task.id, version_no: result.version_no });
+            notifyMemory(novelId, ch.id, result.id);
             return { ok: true, version: result, diff, meta, task, task_id: task.id };
         } catch (e) {
             ns.updateAnnotation(db, annoId, novelId, { status: "failed", ai_result: { error: e.message || String(e), code: e.code || "failed" } });
@@ -594,8 +612,30 @@ ${target.content.slice(0, 12000)}
     const growthSnapshots = (novelId) => ng.growthSnapshots(db, novelId);
     const saveGrowthSnapshot = (novelId) => ng.saveGrowthSnapshot(db, novelId);
 
+    /* ───────── Phase 5：长篇小说记忆系统 ───────── */
+    const memoryOverview = (novelId) => nm.memoryOverview(db, novelId);
+    const memoryItems = (novelId, opts) => nm.listMemoryItems(db, novelId, opts || {});
+    const memoryCharacters = (novelId) => nm.memoryCharacters(db, novelId);
+    const memoryEvents = (novelId) => nm.memoryEvents(db, novelId);
+    const memoryForeshadowing = (novelId) => nm.memoryForeshadowing(db, novelId);
+    const memorySearch = (novelId, q) => nm.naturalLanguageSearch(db, novelId, q);
+    const memoryProposals = (novelId, opts) => nm.listProposals(db, novelId, opts || {});
+    const memoryAcceptProposal = (novelId, pid, opts) => nm.acceptProposal(db, novelId, pid, opts || {});
+    const memoryRejectProposal = (novelId, pid) => nm.rejectProposal(db, novelId, pid);
+    const memoryConflicts = (novelId, opts) => nm.listConflicts(db, novelId, opts || {});
+    const memoryResolveConflict = (novelId, cid, status) => nm.resolveConflict(db, novelId, cid, status);
+    const memoryUpdateItem = (novelId, id, patch) => nm.updateMemoryItem(db, novelId, id, patch);
+    const memoryRebuild = (novelId, opts) => memory.rebuild(novelId, opts || {});
+    const memoryJobs = (novelId, opts) => memory.listJobs(novelId, opts || {});
+    const memoryRetryJob = (novelId, id) => memory.retryJob(novelId, id);
+    const memorySnapshots = (novelId) => memory.snapshots(novelId);
+    const memoryContext = (novelId, opts) => nm.buildMemoryContext(db, novelId, opts || {});
+    const drainMemoryJobs = () => memory.drainAll();
+    const memoryRelations = (novelId, opts) => nm.listMemoryRelations(db, novelId, opts || {});
+
     return {
         ai, emit,
+        closeMemory: () => memory.close(),
         list, get, create, update, archive, unarchive, remove,
         bible, bibles, saveBible, organizeBible,
         characters, saveCharacter, removeCharacter,
@@ -615,6 +655,11 @@ ${target.content.slice(0, 12000)}
         qualityReports, evaluateQuality, runSkillTestSuite, runAllSkillTests, skillTestHistory,
         comparisons, getComparison, compareModels, selectComparisonItem,
         dreamingLogs, runDreaming, growthOverview, growthSnapshots, saveGrowthSnapshot,
+        memoryOverview, memoryItems, memoryCharacters, memoryEvents, memoryForeshadowing,
+        memorySearch, memoryProposals, memoryAcceptProposal, memoryRejectProposal,
+        memoryConflicts, memoryResolveConflict, memoryUpdateItem, memoryRebuild, memoryJobs,
+        memoryRetryJob, memorySnapshots, memoryContext, memoryRelations, drainMemoryJobs,
+        memory,
         revisionTask: (novelId, id) => ns.getRevisionTask(db, id, novelId),
         events: (novelId, afterId) => ns.listNovelEvents(db, novelId, { afterId }),
     };

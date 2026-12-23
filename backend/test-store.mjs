@@ -22,7 +22,11 @@ const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").a
 for (const t of ["devices", "auth_tokens", "conversations", "messages", "tasks", "task_events", "notification_events", "outbox_events", "audit_log", "login_attempts"]) {
     ok(`表 ${t} 存在`, tables.includes(t));
 }
-ok("schema_version=6", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "6");
+ok("schema_version=7", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "7");
+for (const t of ["novel_memory_items", "novel_memory_sources", "novel_memory_relations", "novel_memory_proposals", "novel_memory_conflicts", "novel_memory_jobs", "novel_memory_snapshots"]) {
+    ok(`记忆表 ${t} 存在`, db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t) !== undefined);
+}
+ok("FTS5 记忆索引表存在", db.prepare("SELECT name FROM sqlite_master WHERE name='novel_memory_fts'").get() !== undefined);
 ok("novel_annotations 有 selection_start/selection_end 列", (() => { const c = db.prepare("PRAGMA table_info(novel_annotations)").all().map((x) => x.name); return c.includes("selection_start") && c.includes("selection_end"); })());
 ok("novel_research_sources 有 legal_confirmed 列", db.prepare("PRAGMA table_info(novel_research_sources)").all().some((c) => c.name === "legal_confirmed"));
 ok("messages 有 status 列", db.prepare("PRAGMA table_info(messages)").all().some((c) => c.name === "status"));
@@ -165,7 +169,8 @@ console.log("== v5→v6 向前兼容迁移 ==");
     const rc = migrated.prepare("PRAGMA table_info(novel_research_sources)").all().map((x) => x.name);
     ok("迁移后研究资料表补齐 legal_confirmed", rc.includes("legal_confirmed"));
     ok("迁移保留旧资料数据且默认未确认", migrated.prepare("SELECT name, legal_confirmed FROM novel_research_sources WHERE id='r1'").get().legal_confirmed === 0);
-    ok("迁移后 schema_version=6", migrated.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "6");
+    ok("迁移后 schema_version=7", migrated.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "7");
+    ok("迁移后创建全部记忆表", ["novel_memory_items", "novel_memory_sources", "novel_memory_relations", "novel_memory_proposals", "novel_memory_conflicts", "novel_memory_jobs", "novel_memory_snapshots"].every((t) => migrated.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(t) !== undefined));
     migrated.close();
 }
 

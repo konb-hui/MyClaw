@@ -243,4 +243,63 @@ interface NovelApi {
 
     @POST("api/novels/{id}/dreaming/run")
     suspend fun runDreaming(@Path("id") id: String): DreamingRunResponse
+
+    /* Phase 5：长篇小说记忆系统 */
+    @GET("api/novels/{id}/memory/overview")
+    suspend fun memoryOverview(@Path("id") id: String): MemoryOverviewResponse
+
+    @GET("api/novels/{id}/memory/items")
+    suspend fun memoryItems(
+        @Path("id") id: String,
+        @Query("type") type: String? = null,
+        @Query("subject") subject: String? = null,
+        @Query("status") status: String? = null,
+        @Query("limit") limit: Int? = null,
+    ): MemoryItemsResponse
+
+    @PATCH("api/novels/{id}/memory/items/{itemId}")
+    suspend fun patchMemoryItem(@Path("id") id: String, @Path("itemId") itemId: String, @Body body: MemoryItemPatchRequest): MemoryItemResponse
+
+    @GET("api/novels/{id}/memory/characters")
+    suspend fun memoryCharacters(@Path("id") id: String): MemoryCharactersResponse
+
+    @GET("api/novels/{id}/memory/events")
+    suspend fun memoryEvents(@Path("id") id: String): MemoryEventsResponse
+
+    @GET("api/novels/{id}/memory/foreshadowing")
+    suspend fun memoryForeshadowing(@Path("id") id: String): MemoryForeshadowingResponse
+
+    @GET("api/novels/{id}/memory/search")
+    suspend fun memorySearch(@Path("id") id: String, @Query("q") q: String): MemorySearchResponse
+
+    @GET("api/novels/{id}/memory/proposals")
+    suspend fun memoryProposals(@Path("id") id: String, @Query("status") status: String? = null): MemoryProposalsResponse
+
+    @POST("api/novels/{id}/memory/proposals/{pid}/accept")
+    suspend fun acceptMemoryProposal(@Path("id") id: String, @Path("pid") pid: String): MemoryProposalActionResponse
+
+    @POST("api/novels/{id}/memory/proposals/{pid}/reject")
+    suspend fun rejectMemoryProposal(@Path("id") id: String, @Path("pid") pid: String): MemoryProposalActionResponse
+
+    @POST("api/novels/{id}/memory/proposals/{pid}/modify")
+    suspend fun modifyMemoryProposal(@Path("id") id: String, @Path("pid") pid: String, @Body body: MemoryProposalModifyRequest): MemoryProposalActionResponse
+
+    @GET("api/novels/{id}/memory/conflicts")
+    suspend fun memoryConflicts(@Path("id") id: String, @Query("status") status: String? = null): MemoryConflictsResponse
+
+    @POST("api/novels/{id}/memory/rebuild")
+    suspend fun rebuildMemory(@Path("id") id: String, @Body body: MemoryRebuildRequest = MemoryRebuildRequest()): MemoryRebuildResponse
+
+    @GET("api/novels/{id}/memory/jobs")
+    suspend fun memoryJobs(@Path("id") id: String, @Query("chapter_id") chapterId: String? = null): MemoryJobsResponse
+
+    @POST("api/novels/{id}/memory/jobs/{jid}/retry")
+    suspend fun retryMemoryJob(@Path("id") id: String, @Path("jid") jid: String): MemoryJobResponse
+
+    @GET("api/novels/{id}/memory/context")
+    suspend fun memoryContext(
+        @Path("id") id: String,
+        @Query("chapter_id") chapterId: String? = null,
+        @Query("task_text") taskText: String? = null,
+    ): MemoryContextResponse
 }

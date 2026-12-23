@@ -48,6 +48,7 @@ export function createMyClaw(ctx) {
         },
         verifyAccess: (raw) => svc.auth.verifyAccess(raw),
         close() {
+            try { novel.closeMemory?.(); } catch { /* 已关 */ }
             stopPush();
             ws2.close();
             try { svc.db.close(); } catch { /* 已关 */ }

@@ -151,6 +151,28 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun dreamingLogs(id: String) = safe { api.dreamingLogs(id).logs }
     suspend fun runDreaming(id: String) = safe { api.runDreaming(id).log }
 
+    /* ───────── Phase 5：长篇小说记忆 ───────── */
+    suspend fun memoryOverview(id: String) = safe { api.memoryOverview(id).overview }
+    suspend fun memoryItems(id: String, type: String? = null, subject: String? = null, status: String? = null, limit: Int? = null) =
+        safe { api.memoryItems(id, type, subject, status, limit).items }
+    suspend fun patchMemoryItem(id: String, itemId: String, body: MemoryItemPatchRequest) =
+        safe { api.patchMemoryItem(id, itemId, body).item }
+    suspend fun memoryCharacters(id: String) = safe { api.memoryCharacters(id).characters }
+    suspend fun memoryEvents(id: String) = safe { api.memoryEvents(id).events }
+    suspend fun memoryForeshadowing(id: String) = safe { api.memoryForeshadowing(id).foreshadowing }
+    suspend fun memorySearch(id: String, q: String) = safe { api.memorySearch(id, q) }
+    suspend fun memoryProposals(id: String, status: String? = null) = safe { api.memoryProposals(id, status).proposals }
+    suspend fun acceptMemoryProposal(id: String, pid: String) = safe { api.acceptMemoryProposal(id, pid) }
+    suspend fun rejectMemoryProposal(id: String, pid: String) = safe { api.rejectMemoryProposal(id, pid) }
+    suspend fun modifyMemoryProposal(id: String, pid: String, proposedData: JsonObject) =
+        safe { api.modifyMemoryProposal(id, pid, MemoryProposalModifyRequest(proposedData)) }
+    suspend fun memoryConflicts(id: String, status: String? = null) = safe { api.memoryConflicts(id, status).conflicts }
+    suspend fun rebuildMemory(id: String, chapterId: String? = null) = safe { api.rebuildMemory(id, MemoryRebuildRequest(chapterId)).jobs }
+    suspend fun memoryJobs(id: String, chapterId: String? = null) = safe { api.memoryJobs(id, chapterId).jobs }
+    suspend fun retryMemoryJob(id: String, jid: String) = safe { api.retryMemoryJob(id, jid).job }
+    suspend fun memoryContext(id: String, chapterId: String? = null, taskText: String? = null) =
+        safe { api.memoryContext(id, chapterId, taskText).context }
+
     /* ───────── 阅读器本地偏好与书签 ───────── */
 
     data class ReaderPrefs(val fontSize: Float = 18f, val lineHeight: Float = 1.7f, val background: String = "paper")

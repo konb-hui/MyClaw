@@ -47,6 +47,14 @@ import com.myclaw.app.data.NovelWriteStatus
 import com.myclaw.app.data.WriteOutcome
 import com.myclaw.app.data.SkillTestAllResultDto
 import com.myclaw.app.data.SkillTestRunDto
+import com.myclaw.app.data.MemoryCharacterDto
+import com.myclaw.app.data.MemoryConflictDto
+import com.myclaw.app.data.MemoryEventDto
+import com.myclaw.app.data.MemoryForeshadowDto
+import com.myclaw.app.data.MemoryJobDto
+import com.myclaw.app.data.MemoryOverviewDto
+import com.myclaw.app.data.MemoryProposalDto
+import com.myclaw.app.data.MemorySearchResponse
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -132,6 +140,26 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     val comparisons: StateFlow<List<ComparisonDto>> = _comparisons.asStateFlow()
     val _dreamingLogs = MutableStateFlow<List<DreamingLogDto>>(emptyList())
     val dreamingLogs: StateFlow<List<DreamingLogDto>> = _dreamingLogs.asStateFlow()
+
+    /* Phase 5：长篇小说记忆 */
+    val _memoryOverview = MutableStateFlow(MemoryOverviewDto())
+    val memoryOverview: StateFlow<MemoryOverviewDto> = _memoryOverview.asStateFlow()
+    val _memoryCharacters = MutableStateFlow<List<MemoryCharacterDto>>(emptyList())
+    val memoryCharacters: StateFlow<List<MemoryCharacterDto>> = _memoryCharacters.asStateFlow()
+    val _memoryEvents = MutableStateFlow<List<MemoryEventDto>>(emptyList())
+    val memoryEvents: StateFlow<List<MemoryEventDto>> = _memoryEvents.asStateFlow()
+    val _memoryForeshadowing = MutableStateFlow<List<MemoryForeshadowDto>>(emptyList())
+    val memoryForeshadowing: StateFlow<List<MemoryForeshadowDto>> = _memoryForeshadowing.asStateFlow()
+    val _memoryProposals = MutableStateFlow<List<MemoryProposalDto>>(emptyList())
+    val memoryProposals: StateFlow<List<MemoryProposalDto>> = _memoryProposals.asStateFlow()
+    val _memoryConflicts = MutableStateFlow<List<MemoryConflictDto>>(emptyList())
+    val memoryConflicts: StateFlow<List<MemoryConflictDto>> = _memoryConflicts.asStateFlow()
+    val _memoryJobs = MutableStateFlow<List<MemoryJobDto>>(emptyList())
+    val memoryJobs: StateFlow<List<MemoryJobDto>> = _memoryJobs.asStateFlow()
+    val _memorySearch = MutableStateFlow<MemorySearchResponse?>(null)
+    val memorySearch: StateFlow<MemorySearchResponse?> = _memorySearch.asStateFlow()
+    val _memoryLoading = MutableStateFlow(false)
+    val memoryLoading: StateFlow<Boolean> = _memoryLoading.asStateFlow()
 
     val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -673,6 +701,85 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
                 _toast.tryEmit("整理出 ${r.suggestions.size} 条候选建议")
             }
             .onFailure { fail(it, "整理失败") }
+        _busy.value = false
+    }
+
+    /* ───────── Phase 5：长篇小说记忆 ───────── */
+
+    fun loadMemory(novelId: String) = viewModelScope.launch {
+        _memoryLoading.value = true
+        repo.memoryOverview(novelId)
+            .onSuccess { _memoryOverview.value = it }
+            .onFailure { fail(it, "记忆总览加载失败") }
+        repo.memoryCharacters(novelId).onSuccess { _memoryCharacters.value = it }
+        repo.memoryEvents(novelId).onSuccess { _memoryEvents.value = it }
+        repo.memoryForeshadowing(novelId).onSuccess { _memoryForeshadowing.value = it }
+        repo.memoryProposals(novelId).onSuccess { _memoryProposals.value = it }
+        repo.memoryConflicts(novelId).onSuccess { _memoryConflicts.value = it }
+        repo.memoryJobs(novelId).onSuccess { _memoryJobs.value = it }
+        _memoryLoading.value = false
+    }
+
+    fun searchMemory(novelId: String, query: String) = viewModelScope.launch {
+        if (query.isBlank()) return@launch
+        _memoryLoading.value = true
+        repo.memorySearch(novelId, query.trim())
+            .onSuccess { _memorySearch.value = it }
+            .onFailure { fail(it, "记忆搜索失败") }
+        _memoryLoading.value = false
+    }
+
+    fun clearMemorySearch() { _memorySearch.value = null }
+
+    fun acceptMemoryProposal(novelId: String, pid: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.acceptMemoryProposal(novelId, pid)
+            .onSuccess { _toast.tryEmit("已接受，记忆已更新"); loadMemory(novelId) }
+            .onFailure { fail(it, "接受失败") }
+        _busy.value = false
+    }
+
+    fun rejectMemoryProposal(novelId: String, pid: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.rejectMemoryProposal(novelId, pid)
+            .onSuccess { _toast.tryEmit("已拒绝，原记忆保持不变"); loadMemory(novelId) }
+            .onFailure { fail(it, "拒绝失败") }
+        _busy.value = false
+    }
+
+    fun modifyMemoryProposal(novelId: String, pid: String, proposedData: JsonObject) = viewModelScope.launch {
+        _busy.value = true
+        repo.modifyMemoryProposal(novelId, pid, proposedData)
+            .onSuccess { _toast.tryEmit("已按修改后的内容保存"); loadMemory(novelId) }
+            .onFailure { fail(it, "保存失败") }
+        _busy.value = false
+    }
+
+    fun updateMemoryItem(novelId: String, itemId: String, body: com.myclaw.app.data.MemoryItemPatchRequest) = viewModelScope.launch {
+        _busy.value = true
+        repo.patchMemoryItem(novelId, itemId, body)
+            .onSuccess { _toast.tryEmit("记忆已修正"); loadMemory(novelId) }
+            .onFailure { fail(it, "修正失败") }
+        _busy.value = false
+    }
+
+    fun rebuildMemory(novelId: String, chapterId: String? = null) = viewModelScope.launch {
+        _busy.value = true
+        repo.rebuildMemory(novelId, chapterId)
+            .onSuccess { jobs ->
+                _toast.tryEmit("已加入重建队列（${jobs.size} 章）")
+                repo.memoryJobs(novelId).onSuccess { _memoryJobs.value = it }
+                repo.memoryOverview(novelId).onSuccess { _memoryOverview.value = it }
+            }
+            .onFailure { fail(it, "重建失败") }
+        _busy.value = false
+    }
+
+    fun retryMemoryJob(novelId: String, jobId: String) = viewModelScope.launch {
+        _busy.value = true
+        repo.retryMemoryJob(novelId, jobId)
+            .onSuccess { _toast.tryEmit("已重新排队"); loadMemory(novelId) }
+            .onFailure { fail(it, "重试失败") }
         _busy.value = false
     }
 

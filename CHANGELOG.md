@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.42
+
+- 长篇小说记忆系统 Phase 1（与模型无关，全部存本机 SQLite；schema v7 仅新增表/索引/FTS5，不重建旧库）：
+  - 新增 `novel_memory_items / sources / relations / proposals / conflicts / jobs / snapshots` 与 `novel_memory_fts`。
+  - 章节保存后后台自动创建提取任务：支持失败重试、同章节同版本幂等、旧版本迟到结果丢弃、新版本任务优先；提取失败不影响正文保存。
+  - 原文证据校验：`evidence_text` 必须能在对应章节版本中找到并记录精确偏移，找不到的只标 uncertain 不自动成为正式事实。
+  - 风险分级：低风险自动接受，中风险暂存审核，高风险（死亡/复活/身份变化/核心规则冲突等）必须用户确认；新旧设定不一致只生成冲突记录，绝不自动废弃旧记忆。
+  - 检索与上下文：结构化 SQL + 实体关系 + FTS5 中文检索；写作/修改前按任务识别人物/地点/物品/组织/关键词并组装分区上下文（必须遵守的事实/当前人物状态/关系/事件/地点物品/世界规则/未回收伏笔/人物认知限制/存在争议记忆），带章节来源与字符预算，预算不足先丢低优先级辅助信息。
+  - 旧章节修改：旧版本记忆标 stale 保留，重新提取新版本，依赖同实体的后续章节记忆标 stale 并生成待审核提案；不改写后续章节。
+  - 后端接口：`/api/novels/:id/memory/{overview,items,characters,events,foreshadowing,search,proposals,conflicts,rebuild,jobs,snapshots,context}`，含鉴权与跨用户隔离。
+  - App 新增「长篇记忆」页：总览、人物、时间线、伏笔、审核（接受/拒绝/手动修改）、自然语言搜索；书架顶栏入口。
+  - 测试：新增 `backend/test-novel-memory.mjs`（含 50 章模拟）接入 `npm test` 与 CI；新增 `backend/test-novel-memory-live.mjs` 真实模型集成验证。
+
 ## 0.1.41
 
 - 生图页支持删除记录：任一记录（「我的生图」或「其他来源」）卡片和详情页都有删除入口，带确认提示；删除记录时一并清掉对应的结果图文件，进行中的任务需先停止再删。

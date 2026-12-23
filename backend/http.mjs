@@ -1112,6 +1112,123 @@ export function createHttpRoutes(svc, ctx) {
                     try { return send(res, 200, { log: await nv.runDreaming(id) }), true; }
                     catch (e) { return fail(res, e.status || 500, e.message), true; }
                 }
+
+                /* Phase 5：长篇小说记忆系统（与模型无关；项目隔离、鉴权沿用现有规则） */
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/overview$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { overview: nv.memoryOverview(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/items$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, {
+                        items: nv.memoryItems(id, {
+                            type: url.searchParams.get("type") || null,
+                            subject: url.searchParams.get("subject") || null,
+                            status: url.searchParams.get("status") || null,
+                            limit: int(url.searchParams.get("limit"), 300, 1, 1000),
+                        }),
+                    }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/memory\/items\/([^/]+)$/.exec(p);
+                if (mm && m === "PATCH") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
+                    try { return send(res, 200, { item: nv.memoryUpdateItem(id, decodeURIComponent(mm[2]), body) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/characters$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { characters: nv.memoryCharacters(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/events$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { events: nv.memoryEvents(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/foreshadowing$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { foreshadowing: nv.memoryForeshadowing(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/search$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    const q = str(url.searchParams.get("q"), 500);
+                    if (!q) return fail(res, 400, "搜索内容不能为空"), true;
+                    return send(res, 200, nv.memorySearch(id, q)), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/proposals$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    const status = url.searchParams.get("status") || null;
+                    return send(res, 200, { proposals: nv.memoryProposals(id, { status }) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/memory\/proposals\/([^/]+)\/(accept|reject|modify)$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]), pid = decodeURIComponent(mm[2]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        if (mm[3] === "reject") return send(res, 200, nv.memoryRejectProposal(id, pid)), true;
+                        if (mm[3] === "modify") {
+                            const modified = body.proposed_data && typeof body.proposed_data === "object" ? body.proposed_data : body;
+                            return send(res, 200, nv.memoryAcceptProposal(id, pid, { modifiedData: modified })), true;
+                        }
+                        return send(res, 200, nv.memoryAcceptProposal(id, pid)), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/conflicts$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { conflicts: nv.memoryConflicts(id, { status: url.searchParams.get("status") || null }) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/memory\/conflicts\/([^/]+)\/resolve$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const ok = nv.memoryResolveConflict(id, decodeURIComponent(mm[2]), str(body.status, 20) || "resolved");
+                        return ok ? send(res, 200, { ok: true }) : fail(res, 404, "冲突不存在"), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/memory\/rebuild$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const jobs = nv.memoryRebuild(id, { chapterId: str(body.chapter_id, 120) || null });
+                        return send(res, 202, { jobs }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/jobs$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { jobs: nv.memoryJobs(id, { chapterId: url.searchParams.get("chapter_id") || null }) }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/memory\/jobs\/([^/]+)\/retry$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    try { return send(res, 200, { job: nv.memoryRetryJob(id, decodeURIComponent(mm[2])) }), true; }
+                    catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/snapshots$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { snapshots: nv.memorySnapshots(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/memory\/context$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    const chapterId = url.searchParams.get("chapter_id") || null;
+                    const taskText = url.searchParams.get("task_text") || "";
+                    return send(res, 200, { context: nv.memoryContext(id, { chapterId, taskText }) }), true;
+                }
             }
 
             return fail(res, 404, "接口不存在", { code: "not_found" }), true;
