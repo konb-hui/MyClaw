@@ -22,6 +22,20 @@ const uj = (v, fallback = null) => {
 };
 const sha1 = (s) => crypto.createHash("sha1").update(String(s)).digest("hex");
 
+/** 完整快照周期：增量记录达到该数量才写一次完整快照；历史只保留最近 N 个完整快照。 */
+export const SNAPSHOT_FULL_EVERY_DELTAS = 200;
+export const SNAPSHOT_KEEP_FULL = 8;
+export const EXTRACTION_CHUNK_MAX_CHARS = 24000;
+export const EXTRACTION_CHUNK_OVERLAP = 800;
+
+/** 当前正在记录的增量上下文（单线程同步调用，事务内直接随事务提交/回滚）。 */
+let deltaCtx = null;
+function withDeltaCtx(ctx, fn) {
+    const prev = deltaCtx;
+    deltaCtx = ctx;
+    try { return fn(); } finally { deltaCtx = prev; }
+}
+
 export const MEMORY_TYPES = [
     "character", "character_state", "character_relationship", "event",
     "world_rule", "location", "item", "faction", "foreshadowing",
@@ -127,7 +141,7 @@ function rowToItem(r) {
         status: r.status, confidence: r.confidence, importance: r.importance,
         source_chapter_id: r.source_chapter_id, source_version: r.source_version, source_chapter_no: r.source_chapter_no,
         evidence_text: r.evidence_text, story_time_start: r.story_time_start, story_time_end: r.story_time_end,
-        dedupe_key: r.dedupe_key, created_at: r.created_at, updated_at: r.updated_at,
+        dedupe_key: r.dedupe_key, pre_stale_status: r.pre_stale_status || null, created_at: r.created_at, updated_at: r.updated_at,
     };
 }
 
@@ -200,6 +214,49 @@ export function listMemoryItems(db, projectId, { type = null, subject = null, st
     return attachSources(db, rows.map(rowToItem));
 }
 
+function serializeItemForDelta(item) {
+    return {
+        id: item.id, type: item.type, subject_id: item.subject_id, predicate: item.predicate, value: item.value,
+        status: item.status, confidence: item.confidence, importance: item.importance,
+        source_chapter_id: item.source_chapter_id, source_version: item.source_version, source_chapter_no: item.source_chapter_no,
+        evidence_text: item.evidence_text, story_time_start: item.story_time_start, story_time_end: item.story_time_end,
+        dedupe_key: item.dedupe_key,
+    };
+}
+
+/** 记录一条增量变更（记忆条目或关系）。失败不阻断主流程。 */
+function recordDelta(db, projectId, kind, op, memoryId, data) {
+    const pid = deltaCtx?.projectId || projectId;
+    if (!pid) return;
+    try {
+        // 序号必须单调递增：增量被保留策略清理后，要从完整快照的 last_seq 接着往下编，不能从 0 重来
+        const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM novel_memory_snapshot_deltas WHERE project_id = ?").get(pid);
+        const snapRow = db.prepare("SELECT COALESCE(MAX(last_seq), 0) AS m FROM novel_memory_snapshots WHERE project_id = ?").get(pid);
+        const seq = Math.max(Number(row?.m || 0), Number(snapRow?.m || 0)) + 1;
+        db.prepare(`INSERT INTO novel_memory_snapshot_deltas
+            (id, project_id, seq, chapter_id, chapter_version, kind, op, memory_id, data_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            .run(newId(), pid, seq, deltaCtx?.chapterId || null, deltaCtx?.versionId || null, kind, op || "upsert",
+                memoryId || null, j(data), now());
+    } catch { /* 增量记录失败不影响主流程 */ }
+}
+
+function serializeRelationForDelta(r) {
+    return {
+        id: r.id, source_entity_id: r.source_entity_id, relation_type: r.relation_type,
+        target_entity_id: r.target_entity_id, source_memory_id: r.source_memory_id, status: r.status,
+    };
+}
+
+function setRelationsStatus(db, projectId, memoryIds, status) {
+    const ids = (memoryIds || []).filter(Boolean);
+    if (!ids.length) return;
+    const ph = ids.map(() => "?").join(",");
+    const rows = db.prepare(`SELECT * FROM novel_memory_relations WHERE project_id = ? AND source_memory_id IN (${ph})`).all(projectId, ...ids);
+    db.prepare(`UPDATE novel_memory_relations SET status = ? WHERE project_id = ? AND source_memory_id IN (${ph})`).run(status, projectId, ...ids);
+    for (const r of rows) recordDelta(db, projectId, "relation", "upsert", r.id, { ...serializeRelationForDelta(r), status });
+}
+
 function insertItem(db, input) {
     const id = input.id || newId();
     const at = now();
@@ -214,7 +271,10 @@ function insertItem(db, input) {
             input.source_chapter_no ?? null, input.evidence_text || null, input.story_time_start || null,
             input.story_time_end || null, input.dedupe_key || null, at, at);
     const item = getMemoryItem(db, input.project_id, id);
-    if (item) ftsUpsert(db, item);
+    if (item) {
+        ftsUpsert(db, item);
+        recordDelta(db, input.project_id, "item", "upsert", id, serializeItemForDelta(item));
+    }
     return item;
 }
 
@@ -224,14 +284,17 @@ function updateItemRow(db, projectId, id, patch) {
     const fields = [], args = [];
     for (const k of ["type", "subject_id", "predicate", "status", "confidence", "importance",
         "source_chapter_id", "source_version", "source_chapter_no", "evidence_text",
-        "story_time_start", "story_time_end", "dedupe_key"]) {
+        "story_time_start", "story_time_end", "dedupe_key", "pre_stale_status"]) {
         if (patch[k] !== undefined) { fields.push(`${k} = ?`); args.push(patch[k]); }
     }
     if (patch.value !== undefined) { fields.push("value_json = ?"); args.push(j(patch.value)); }
     fields.push("updated_at = ?"); args.push(now(), id, projectId);
     db.prepare(`UPDATE novel_memory_items SET ${fields.join(", ")} WHERE id = ? AND project_id = ?`).run(...args);
     const next = getMemoryItem(db, projectId, id);
-    if (next) ftsUpsert(db, next);
+    if (next) {
+        ftsUpsert(db, next);
+        recordDelta(db, projectId, "item", "upsert", id, serializeItemForDelta(next));
+    }
     return next;
 }
 
@@ -256,7 +319,9 @@ function addRelation(db, projectId, { source, relationType, target, memoryId }) 
     db.prepare(`INSERT INTO novel_memory_relations (id, project_id, source_entity_id, relation_type, target_entity_id, source_memory_id, status, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, 'active', ?)`)
         .run(id, projectId, source, relationType || "关联", target, memoryId || null, now());
-    return db.prepare("SELECT * FROM novel_memory_relations WHERE id = ?").get(id);
+    const row = db.prepare("SELECT * FROM novel_memory_relations WHERE id = ?").get(id);
+    recordDelta(db, projectId, "relation", "upsert", id, serializeRelationForDelta(row));
+    return row;
 }
 
 export function listMemoryRelations(db, projectId, { status = "active", entity = null } = {}) {
@@ -271,13 +336,19 @@ export function listMemoryRelations(db, projectId, { status = "active", entity =
     }));
 }
 
-function saveSnapshot(db, projectId, chapterId, versionId) {
+function maxDeltaSeq(db, projectId) {
+    const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM novel_memory_snapshot_deltas WHERE project_id = ?").get(projectId);
+    return Number(row?.m || 0);
+}
+
+function createFullSnapshot(db, projectId, chapterId, versionId) {
     const items = db.prepare("SELECT * FROM novel_memory_items WHERE project_id = ? AND status IN ('active','pending','uncertain') ORDER BY created_at")
         .all(projectId).map(rowToItem);
     const relations = listMemoryRelations(db, projectId);
     const counts = {};
     for (const it of items) counts[it.type] = (counts[it.type] || 0) + 1;
     const id = newId();
+    const seq = maxDeltaSeq(db, projectId);
     const snap = {
         counts, items: items.map((it) => ({
             id: it.id, type: it.type, subject_id: it.subject_id, predicate: it.predicate, value: it.value,
@@ -287,14 +358,112 @@ function saveSnapshot(db, projectId, chapterId, versionId) {
         })),
         relations: relations.map((r) => ({ source: r.source_entity_id, relation: r.relation_type, target: r.target_entity_id })),
     };
-    db.prepare("INSERT INTO novel_memory_snapshots (id, project_id, chapter_id, chapter_version, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(id, projectId, chapterId || null, versionId || null, j(snap), now());
+    db.prepare("INSERT INTO novel_memory_snapshots (id, project_id, chapter_id, chapter_version, snapshot_json, last_seq, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(id, projectId, chapterId || null, versionId || null, j(snap), seq, now());
     return id;
+}
+
+/** 测试/运维入口：手动执行一次快照保留清理。 */
+export function pruneMemorySnapshots(db, projectId) {
+    pruneSnapshots(db, projectId);
+}
+
+/** 保留最近 N 个完整快照，清理已被最老保留快照覆盖的增量记录（不动记忆与来源）。 */
+function pruneSnapshots(db, projectId) {
+    const rows = db.prepare("SELECT id, last_seq FROM novel_memory_snapshots WHERE project_id = ? ORDER BY rowid DESC").all(projectId);
+    if (rows.length > SNAPSHOT_KEEP_FULL) {
+        for (const r of rows.slice(SNAPSHOT_KEEP_FULL)) {
+            db.prepare("DELETE FROM novel_memory_snapshots WHERE id = ? AND project_id = ?").run(r.id, projectId);
+        }
+    }
+    const kept = rows.slice(0, SNAPSHOT_KEEP_FULL);
+    if (kept.length) {
+        const oldest = kept[kept.length - 1];
+        db.prepare("DELETE FROM novel_memory_snapshot_deltas WHERE project_id = ? AND seq <= ?").run(projectId, Number(oldest.last_seq || 0));
+    }
+}
+
+/**
+ * 快照维护：不再每次全量写快照。
+ * - 每次变更已由 insertItem/updateItemRow/addRelation 记入增量表；
+ * - 只有在还没有任何完整快照、或距上次完整快照的增量数达到 SNAPSHOT_FULL_EVERY_DELTAS 时才写完整快照；
+ * - 写完整快照后清理旧的完整快照与已覆盖增量，避免无限增长。
+ */
+function maintainSnapshots(db, projectId, chapterId, versionId) {
+    try {
+        const seq = maxDeltaSeq(db, projectId);
+        const last = db.prepare("SELECT id, last_seq FROM novel_memory_snapshots WHERE project_id = ? ORDER BY rowid DESC LIMIT 1").get(projectId);
+        if (!last || seq - Number(last.last_seq || 0) >= SNAPSHOT_FULL_EVERY_DELTAS) {
+            createFullSnapshot(db, projectId, chapterId, versionId);
+            pruneSnapshots(db, projectId);
+        }
+    } catch { /* 快照失败不阻断主流程 */ }
+}
+
+/**
+ * 用「最近的完整快照 + 之后的增量记录」恢复某个时间点/序号/快照的记忆状态。
+ * 返回重建出的条目与关系统计；不修改数据库。
+ */
+export function reconstructMemoryState(db, projectId, { snapshotId = null, atTime = null, upToSeq = null } = {}) {
+    let seqLimit = upToSeq;
+    if (seqLimit == null && atTime != null) {
+        const row = db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM novel_memory_snapshot_deltas WHERE project_id = ? AND created_at <= ?").get(projectId, atTime);
+        seqLimit = Number(row?.m || 0);
+    }
+    let snap = null;
+    if (snapshotId) {
+        snap = db.prepare("SELECT * FROM novel_memory_snapshots WHERE id = ? AND project_id = ?").get(snapshotId, projectId);
+    } else if (seqLimit != null) {
+        // 取不晚于目标序号的最近完整快照，避免用到「未来」的快照
+        snap = db.prepare("SELECT * FROM novel_memory_snapshots WHERE project_id = ? AND last_seq <= ? ORDER BY rowid DESC LIMIT 1").get(projectId, seqLimit);
+    } else {
+        snap = db.prepare("SELECT * FROM novel_memory_snapshots WHERE project_id = ? ORDER BY rowid DESC LIMIT 1").get(projectId);
+    }
+    const base = snap ? uj(snap.snapshot_json, {}) : {};
+    const itemMap = new Map();
+    for (const it of base.items || []) itemMap.set(it.id, { ...it });
+    const relKey = (r) => `${r.source}|${r.relation}|${r.target}`;
+    const relMap = new Map();
+    for (const r of base.relations || []) relMap.set(relKey(r), r);
+
+    const afterSeq = snap ? Number(snap.last_seq || 0) : 0;
+    let deltas = db.prepare("SELECT * FROM novel_memory_snapshot_deltas WHERE project_id = ? AND seq > ? ORDER BY seq ASC").all(projectId, afterSeq);
+    if (seqLimit != null) deltas = deltas.filter((d) => d.seq <= seqLimit);
+    for (const d of deltas) {
+        const data = uj(d.data_json, null);
+        if (!data) continue;
+        if (d.kind === "item") {
+            if (d.op === "delete") itemMap.delete(d.memory_id || data.id);
+            else if (data.id) itemMap.set(data.id, data);
+        } else if (d.kind === "relation") {
+            const k = relKey({ source: data.source_entity_id, relation: data.relation_type, target: data.target_entity_id });
+            if (d.op === "delete") relMap.delete(k);
+            else relMap.set(k, { source: data.source_entity_id, relation: data.relation_type, target: data.target_entity_id, status: data.status });
+        }
+    }
+    const items = [...itemMap.values()].filter((it) => ["active", "pending", "uncertain"].includes(it.status));
+    const counts = {};
+    for (const it of items) counts[it.type] = (counts[it.type] || 0) + 1;
+    const relations = [...relMap.values()].filter((r) => r.status === undefined || r.status === "active")
+        .map((r) => ({ source: r.source, relation: r.relation, target: r.target }));
+    return {
+        snapshot_id: snap?.id || null,
+        snapshot_created_at: snap?.created_at || null,
+        applied_deltas: deltas.length,
+        seq: seqLimit != null ? seqLimit : maxDeltaSeq(db, projectId),
+        counts,
+        items,
+        relations,
+    };
 }
 
 /* ───────────── 提取：模型 Prompt 与输出校验 ───────────── */
 
-export function buildExtractionPrompt(chapter, content) {
+export function buildExtractionPrompt(chapter, content, { chunk = null } = {}) {
+    const body = String(content || "").slice(0, EXTRACTION_CHUNK_MAX_CHARS);
+    const chunkNote = chunk && chunk.total > 1
+        ? `\n（本章正文共 ${chunk.total} 段，当前为第 ${chunk.index + 1} 段；只提取本段正文中出现的记忆，evidence_text 仍从本段正文逐字复制）`
+        : "";
     return `你是小说记忆提取员。请从下面这一章正文中提取结构化记忆候选，只输出一个 JSON 对象，不要解释、不要 Markdown、不要输出正文。
 要求：所有字段齐全；evidence_text 必须是从正文逐字复制的连续片段，不能改写、不能概括、不能编造。
 
@@ -333,8 +502,76 @@ export function buildExtractionPrompt(chapter, content) {
 - 人物认知限制用 character_knowledge：subject 写知情人物，value 写 {"secret":"秘密","knower":"谁知道"}。
 - 找不到原文证据的内容不要写成确定事实；没有可提取的内容时 memories 返回 []。
 
-【第${chapter.chapter_no}章 ${chapter.title || ""}】
-${String(content || "").slice(0, 24000)}`;
+【第${chapter.chapter_no}章 ${chapter.title || ""}】${chunkNote}
+${body}`;
+}
+
+/**
+ * 长章节分块：超过 maxChars 时优先在段落/句子边界切分，相邻块保留 overlap 字符重叠，
+ * 避免跨段事件被拆断。返回的每块带 index/total/start/end（相对完整正文）。
+ */
+export function splitExtractionChunks(content, { maxChars = EXTRACTION_CHUNK_MAX_CHARS, overlap = EXTRACTION_CHUNK_OVERLAP } = {}) {
+    const text = String(content || "");
+    if (text.length <= maxChars) return [{ index: 0, total: 1, start: 0, end: text.length, text }];
+    const raw = [];
+    let pos = 0;
+    while (pos < text.length) {
+        let end = Math.min(text.length, pos + maxChars);
+        if (end < text.length) {
+            const minEnd = pos + Math.floor(maxChars * 0.6);
+            const seg = text.slice(pos, end);
+            const nl = seg.lastIndexOf("\n");
+            if (nl >= 0 && pos + nl >= minEnd) end = pos + nl + 1;
+            else {
+                const p = Math.max(seg.lastIndexOf("。"), seg.lastIndexOf("！"), seg.lastIndexOf("？"), seg.lastIndexOf(". "));
+                if (p >= 0 && pos + p >= minEnd) end = pos + p + 1;
+            }
+        }
+        raw.push({ start: pos, end, text: text.slice(pos, end) });
+        if (end >= text.length) break;
+        const next = end - overlap;
+        pos = next > pos ? next : end;
+    }
+    return raw.map((c, i) => ({ ...c, index: i, total: raw.length }));
+}
+
+/** 合并多个分块的提取结果：摘要合并去重，记忆列表拼接（相同内容只留一条），统一交给 applyExtraction 做证据校验与冲突检测。 */
+export function mergeExtractions(results) {
+    const list = (results || []).filter(Boolean);
+    let summary = null;
+    const memories = [];
+    const seen = new Set();
+    for (const r of list) {
+        const cs = r.chapter_summary;
+        if (cs && typeof cs === "object") {
+            if (!summary) {
+                summary = {
+                    one_line: cs.one_line || "", detail: cs.detail || "",
+                    key_characters: Array.isArray(cs.key_characters) ? [...cs.key_characters] : [],
+                    key_events: Array.isArray(cs.key_events) ? [...cs.key_events] : [],
+                    locations: Array.isArray(cs.locations) ? [...cs.locations] : [],
+                    new_items: Array.isArray(cs.new_items) ? [...cs.new_items] : [],
+                };
+            } else {
+                if (!summary.one_line && cs.one_line) summary.one_line = cs.one_line;
+                const d = String(cs.detail || "").trim();
+                if (d && !String(summary.detail || "").includes(d)) {
+                    summary.detail = [summary.detail, d].filter(Boolean).join(" ").slice(0, 1200);
+                }
+                for (const k of ["key_characters", "key_events", "locations", "new_items"]) {
+                    const src = Array.isArray(cs[k]) ? cs[k] : [];
+                    summary[k] = [...new Set([...(summary[k] || []), ...src])].slice(0, 20);
+                }
+            }
+        }
+        for (const m of r.memories || []) {
+            const key = `${m?.type}|${m?.subject}|${m?.predicate}|${JSON.stringify(m?.value)}|${m?.evidence_text || m?.evidence || ""}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            memories.push(m);
+        }
+    }
+    return { chapter_summary: summary, memories };
 }
 
 /** 解析并校验模型返回的 JSON；不合法直接抛错，交给任务层安全失败与重试。 */
@@ -471,8 +708,48 @@ function createRelationsFor(db, projectId, item, candidate) {
  * 返回统计信息；同一章节同一版本重复执行不会产生重复记忆。
  */
 export function applyExtraction(db, projectId, chapter, versionId, content, parsed, { jobType = "extract" } = {}) {
+    return withDeltaCtx({ projectId, chapterId: chapter.id, versionId }, () =>
+        applyExtractionInner(db, projectId, chapter, versionId, content, parsed, { jobType }));
+}
+
+/** 旧章节重建时恢复一条 stale 记忆：仅当证据在新版本正文中重新定位成功时调用。保留旧来源（sources 表只增不删）。 */
+function restoreStaleMemory(db, projectId, item, chapter, versionId, evidence) {
+    const prevStatus = ["active", "pending", "uncertain"].includes(item.pre_stale_status) ? item.pre_stale_status : "active";
+    const next = updateItemRow(db, projectId, item.id, {
+        status: prevStatus,
+        pre_stale_status: null,
+        source_version: versionId,
+        source_chapter_id: chapter.id,
+        source_chapter_no: chapter.chapter_no,
+        evidence_text: evidence.text,
+    });
+    attachSource(db, item.id, projectId, {
+        chapterId: chapter.id, versionId, evidenceText: evidence.text,
+        start: evidence.start, end: evidence.end,
+    });
+    // 只恢复因本轮 stale 而挂起的关系
+    const staleRels = db.prepare("SELECT * FROM novel_memory_relations WHERE project_id = ? AND source_memory_id = ? AND status = 'stale'").all(projectId, item.id);
+    if (staleRels.length) {
+        db.prepare("UPDATE novel_memory_relations SET status = 'active' WHERE project_id = ? AND source_memory_id = ? AND status = 'stale'").run(projectId, item.id);
+        for (const r of staleRels) recordDelta(db, projectId, "relation", "upsert", r.id, { ...serializeRelationForDelta(r), status: "active" });
+    }
+    try {
+        const pid = newId();
+        const at = now();
+        db.prepare(`INSERT INTO novel_memory_proposals
+            (id, project_id, operation, target_memory_id, proposed_data_json, source_chapter_id, source_version, risk_level, review_status, conflict_reason, created_at, reviewed_at)
+            VALUES (?, ?, 'update', ?, ?, ?, ?, 'low', 'auto_accepted', ?, ?, ?)`)
+            .run(pid, projectId, item.id,
+                j({ restored_from_stale: true, memory_id: item.id, chapter_id: chapter.id, version_id: versionId, status: prevStatus }),
+                chapter.id, versionId,
+                "章节重建：同内容旧记忆在新版本正文中证据有效，已恢复有效状态并绑定新版本来源", at, at);
+    } catch { /* 提案留痕失败不影响恢复 */ }
+    return next;
+}
+
+function applyExtractionInner(db, projectId, chapter, versionId, content, parsed, { jobType = "extract" } = {}) {
     const stats = {
-        summary: null, created: 0, supplemented: 0, auto_accepted: 0, pending: 0,
+        summary: null, created: 0, supplemented: 0, restored: 0, auto_accepted: 0, pending: 0,
         conflicts: 0, evidence_missing: 0, skipped: 0, affected: 0, proposals: [],
     };
     const at = now();
@@ -508,7 +785,22 @@ export function applyExtraction(db, projectId, chapter, versionId, content, pars
                 VALUES (?, ?, 'create', ?, ?, ?, ?, 'low', 'auto_accepted', NULL, ?, ?)`)
                 .run(pid, projectId, item.id, j({ ...cand, memory_id: item.id }), chapter.id, versionId, at, at);
             stats.created++; stats.auto_accepted++; stats.proposals.push(pid);
+        } else if (exists.source_chapter_id === chapter.id && exists.source_version === versionId) {
+            // 同章节同版本重复提取：幂等跳过
+        } else if (exists.source_chapter_id === chapter.id && exists.status === "stale") {
+            // 章节摘要内容相同，但旧版本记录已被标 stale：在新版本正文中重新验证摘要证据后恢复并绑定新版本来源
+            const snippet = String(content || "").slice(0, 120);
+            const ev = locateEvidence(content, snippet) || { start: 0, end: snippet.length, text: snippet };
+            restoreStaleMemory(db, projectId, exists, chapter, versionId, ev);
+            stats.restored++;
+        } else if (exists.source_chapter_id === chapter.id && ["active", "pending", "uncertain"].includes(exists.status)) {
+            // 已有有效摘要（例如重建时未先标 stale）：只补绑新版本来源，不重复建条目
+            const snippet = String(content || "").slice(0, 120);
+            const ev = locateEvidence(content, snippet) || { start: 0, end: snippet.length, text: snippet };
+            attachSource(db, exists.id, projectId, { chapterId: chapter.id, versionId, evidenceText: ev.text, start: ev.start, end: ev.end });
+            stats.supplemented++;
         }
+        // 其他章节的同内容摘要：不触碰
     }
 
     /* 2) 逐条候选记忆 */
@@ -525,6 +817,18 @@ export function applyExtraction(db, projectId, chapter, versionId, content, pars
         const same = getItemByDedupe(db, projectId, cand.key);
         if (same) {
             if (same.source_chapter_id === chapter.id && same.source_version === versionId) { stats.skipped++; continue; }
+            if (same.source_chapter_id === chapter.id && same.status === "stale") {
+                // 旧章节重建：同内容在旧版本被标 stale。只有属于当前重建章节、且证据能在新版本正文中重新定位时才恢复；
+                // 其他章节的同内容记忆不进入这一分支，绝不误恢复。
+                const ev = evidence || (same.evidence_text ? locateEvidence(content, same.evidence_text) : null);
+                if (ev) {
+                    restoreStaleMemory(db, projectId, same, chapter, versionId, ev);
+                    stats.restored++;
+                } else {
+                    stats.skipped++; // 证据无效：保持 stale，等待人工核对
+                }
+                continue;
+            }
             if (["active", "uncertain", "pending"].includes(same.status)) {
                 // 已有信息的补充来源：低风险自动接受
                 attachSource(db, same.id, projectId, {
@@ -619,6 +923,20 @@ export function applyExtraction(db, projectId, chapter, versionId, content, pars
         stats.pending++; stats.proposals.push(pid);
     }
 
+    /* 2.5) rebuild：模型本次未再返回、但旧证据仍能在新版本正文中逐字定位的本章 stale 记忆，也按证据恢复 */
+    if (jobType === "rebuild") {
+        const remaining = db.prepare(`SELECT * FROM novel_memory_items
+            WHERE project_id = ? AND source_chapter_id = ? AND status = 'stale'
+              AND (source_version IS NULL OR source_version != ?)`).all(projectId, chapter.id, versionId).map(rowToItem);
+        for (const st of remaining) {
+            if (st.type === "chapter_summary" || !st.evidence_text) continue;
+            const ev = locateEvidence(content, st.evidence_text);
+            if (!ev) continue; // 证据不在了：继续保持 stale
+            restoreStaleMemory(db, projectId, st, chapter, versionId, ev);
+            stats.restored++;
+        }
+    }
+
     /* 3) 旧章节修改后的依赖识别（仅 rebuild 任务做） */
     if (jobType === "rebuild") {
         const staleOld = db.prepare("SELECT * FROM novel_memory_items WHERE project_id = ? AND source_chapter_id = ? AND source_version != ? AND status = 'stale'")
@@ -633,7 +951,7 @@ export function applyExtraction(db, projectId, chapter, versionId, content, pars
         stats.affected = markDependentStale(db, projectId, chapter, versionId, [...changedSubjects]);
     }
 
-    saveSnapshot(db, projectId, chapter.id, versionId);
+    maintainSnapshots(db, projectId, chapter.id, versionId);
     return stats;
 }
 
@@ -653,8 +971,7 @@ function supersedeOld(db, projectId, oldItems, cand, endLabel) {
             });
         }
     }
-    db.prepare("UPDATE novel_memory_relations SET status = 'superseded' WHERE project_id = ? AND source_memory_id IN ("
-        + oldItems.map(() => "?").join(",") + ")").run(projectId, ...oldItems.map((x) => x.id));
+    setRelationsStatus(db, projectId, oldItems.map((x) => x.id), "superseded");
 }
 
 /** 修改旧章节后：把后续章节里依赖同一实体/主体的记忆标为 stale，并生成待审核提案（绝不直接删除）。 */
@@ -670,8 +987,8 @@ function markDependentStale(db, projectId, chapter, versionId, subjects) {
         const hay = `${item.subject_id || ""} ${item.predicate || ""} ${valueText(item.value)} ${item.evidence_text || ""}`;
         const hit = clean.find((s) => item.subject_id === s || hay.includes(s));
         if (!hit) continue;
-        updateItemRow(db, projectId, item.id, { status: "stale" });
-        db.prepare("UPDATE novel_memory_relations SET status = 'stale' WHERE project_id = ? AND source_memory_id = ?").run(projectId, item.id);
+        updateItemRow(db, projectId, item.id, { status: "stale", pre_stale_status: item.status });
+        setRelationsStatus(db, projectId, [item.id], "stale");
         const dup = db.prepare(`SELECT 1 FROM novel_memory_proposals WHERE project_id = ? AND operation = 'invalidate'
             AND target_memory_id = ? AND source_chapter_id = ? AND review_status = 'pending'`).get(projectId, item.id, chapter.id);
         if (!dup) {
@@ -726,7 +1043,7 @@ export function acceptProposal(db, projectId, proposalId, { modifiedData = null 
         if (data.type && !MEMORY_TYPES.includes(data.type)) throw Object.assign(new Error("无效的记忆类型"), { status: 400 });
     }
     const at = now();
-    const out = tx(db, () => {
+    const out = withDeltaCtx({ projectId, chapterId: p.source_chapter_id, versionId: p.source_version }, () => tx(db, () => {
         let candidate = data.memory_id ? getMemoryItem(db, projectId, data.memory_id) : null;
         let existing = p.target_memory_id ? getMemoryItem(db, projectId, p.target_memory_id) : null;
 
@@ -757,7 +1074,7 @@ export function acceptProposal(db, projectId, proposalId, { modifiedData = null 
                 updateItemRow(db, projectId, target.id, {
                     status: "invalidated", story_time_end: data.story_time || `第${data.changed_chapter_no || "?"}章核对`,
                 });
-                db.prepare("UPDATE novel_memory_relations SET status = 'invalidated' WHERE project_id = ? AND source_memory_id = ?").run(projectId, target.id);
+                setRelationsStatus(db, projectId, [target.id], "invalidated");
             }
             if (candidate && candidate.id !== target?.id) updateItemRow(db, projectId, candidate.id, { status: "rejected" });
         } else {
@@ -810,9 +1127,9 @@ export function acceptProposal(db, projectId, proposalId, { modifiedData = null 
               (? IS NOT NULL AND conflicting_memory_id = ?) OR
               (? IS NOT NULL AND memory_id = ? AND ? IS NOT NULL AND conflicting_memory_id = ?)
             )`).run(at, projectId, candId, candId, p.target_memory_id, p.target_memory_id, candId, candId);
-        saveSnapshot(db, projectId, p.source_chapter_id, p.source_version);
+        maintainSnapshots(db, projectId, p.source_chapter_id, p.source_version);
         return { proposal: getProposalRow(db, projectId, proposalId), candidate, existing };
-    });
+    }));
     return out;
 }
 
@@ -828,7 +1145,7 @@ export function rejectProposal(db, projectId, proposalId) {
     const p = rowToProposal(r);
     const data = p.proposed_data || {};
     const at = now();
-    tx(db, () => {
+    withDeltaCtx({ projectId, chapterId: p.source_chapter_id, versionId: p.source_version }, () => tx(db, () => {
         const candId = data.memory_id || null;
         if (candId) {
             const cand = getMemoryItem(db, projectId, candId);
@@ -840,8 +1157,8 @@ export function rejectProposal(db, projectId, proposalId) {
             .run(at, projectId, candId, candId, p.target_memory_id, candId);
         db.prepare("UPDATE novel_memory_proposals SET review_status = 'rejected', reviewed_at = ? WHERE id = ? AND project_id = ?")
             .run(at, proposalId, projectId);
-        saveSnapshot(db, projectId, p.source_chapter_id, p.source_version);
-    });
+        maintainSnapshots(db, projectId, p.source_chapter_id, p.source_version);
+    }));
     return { proposal: getProposalRow(db, projectId, proposalId) };
 }
 
@@ -897,11 +1214,11 @@ export function updateMemoryItem(db, projectId, itemId, patch = {}) {
     const predicate = p.predicate !== undefined ? p.predicate : cur.predicate;
     const value = p.value !== undefined ? p.value : cur.value;
     p.dedupe_key = dedupeKey(projectId, type, subject, predicate, value);
-    return tx(db, () => {
+    return withDeltaCtx({ projectId, chapterId: cur.source_chapter_id, versionId: cur.source_version }, () => tx(db, () => {
         const next = updateItemRow(db, projectId, itemId, p);
-        saveSnapshot(db, projectId, cur.source_chapter_id, cur.source_version);
+        maintainSnapshots(db, projectId, cur.source_chapter_id, cur.source_version);
         return attachSources(db, [next])[0];
-    });
+    }));
 }
 
 /* ───────────── 检索与上下文组装（统一检索接口，Phase 2 可替换为语义检索） ───────────── */
@@ -912,21 +1229,36 @@ export function updateMemoryItem(db, projectId, itemId, patch = {}) {
  */
 export function searchMemory(db, projectId, { query = "", types = null, subject = null, statuses = null, limit = 20, terms = null, includeStale = false } = {}) {
     const q = String(query || "").trim();
-    const where = ["project_id = ?"];
-    const args = [projectId];
     const sts = statuses || ["active"];
-    where.push(`status IN (${sts.map(() => "?").join(",")})`);
-    args.push(...sts);
-    if (types && types.length) { where.push(`type IN (${types.map(() => "?").join(",")})`); args.push(...types); }
-    if (subject) { where.push("subject_id = ?"); args.push(subject); }
-    if (!includeStale) where.push("status != 'stale'");
-    let rows = db.prepare(`SELECT * FROM novel_memory_items WHERE ${where.join(" AND ")} ORDER BY importance DESC, updated_at DESC LIMIT 1500`)
-        .all(...args).map(rowToItem);
-    if (!q && !(terms && terms.length)) {
+    const baseWhere = ["project_id = ?", `status IN (${sts.map(() => "?").join(",")})`];
+    const baseArgs = [projectId, ...sts];
+    if (types && types.length) { baseWhere.push(`type IN (${types.map(() => "?").join(",")})`); baseArgs.push(...types); }
+    if (subject) { baseWhere.push("subject_id = ?"); baseArgs.push(subject); }
+    if (!includeStale) baseWhere.push("status != 'stale'");
+    const t = terms && terms.length ? terms : extractSearchTerms(q);
+    if (!q && !t.length) {
+        const rows = db.prepare(`SELECT * FROM novel_memory_items WHERE ${baseWhere.join(" AND ")} ORDER BY importance DESC, updated_at DESC LIMIT 1500`)
+            .all(...baseArgs).map(rowToItem);
         return rows.slice(0, limit).map((x) => ({ ...x, score: 0 }));
     }
-    const t = terms && terms.length ? terms : extractSearchTerms(q);
+    // 不再先把候选截成最近 1500 条：FTS5 命中 ID + LIKE 兜底，再按相关度排序
+    const byId = new Map();
+    const addRows = (rows) => { for (const r of rows) if (!byId.has(r.id)) byId.set(r.id, rowToItem(r)); };
     const fts = ftsSearch(db, projectId, t);
+    const ids = [...fts.keys()].slice(0, 500);
+    for (let i = 0; i < ids.length; i += 100) {
+        const part = ids.slice(i, i + 100);
+        const ph = part.map(() => "?").join(",");
+        addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE ${baseWhere.join(" AND ")} AND id IN (${ph})`).all(...baseArgs, ...part));
+    }
+    const patterns = [...new Set([q, ...t.filter((x) => String(x).length >= 2)].map(likeSafe).filter(Boolean))].slice(0, 10);
+    if (patterns.length) {
+        const likeStmt = db.prepare(`SELECT * FROM novel_memory_items WHERE ${baseWhere.join(" AND ")}
+            AND (subject_id LIKE ? OR value_json LIKE ? OR evidence_text LIKE ?)
+            ORDER BY importance DESC, updated_at DESC LIMIT 200`);
+        for (const pat of patterns) addRows(likeStmt.all(...baseArgs, `%${pat}%`, `%${pat}%`, `%${pat}%`));
+    }
+    const rows = [...byId.values()];
     const lower = q.toLowerCase();
     const scored = [];
     for (const it of rows) {
@@ -934,7 +1266,7 @@ export function searchMemory(db, projectId, { query = "", types = null, subject 
         const hay = searchableText(it).toLowerCase();
         if (lower && hay.includes(lower)) score += 3;
         for (const term of t) {
-            if (term && hay.includes(term.toLowerCase())) score += 1.5;
+            if (term && hay.includes(String(term).toLowerCase())) score += 1.5;
         }
         if (score > 0) scored.push({ ...it, score: score + (it.importance || 3) * 0.1 });
     }
@@ -1016,13 +1348,92 @@ const SECTION_PRIORITY = {
  * 相关世界规则 / 未回收伏笔 / 人物认知限制 / 存在争议的记忆。每条带章节来源。
  * 预算不足时先丢低相关度的历史摘要/事件/伏笔，绝不丢核心设定与当前人物状态。
  */
+function likeSafe(v) {
+    return String(v || "").replace(/[%_]/g, "");
+}
+
+/**
+ * 多路检索候选集（不再用「最近 2000 条 active」当全集）：
+ * FTS5 命中 + 结构化 SQL（任务实体）+ 主要人物资料/当前状态 + 高重要度世界规则 + 未回收伏笔 + 检索词兜底。
+ * 所有查询都带 project_id 与 status='active' 过滤，结果合并去重后交给相关性排序与预算裁剪。
+ */
+function retrieveMemoryCandidates(db, projectId, analysis) {
+    const map = new Map();
+    const addRows = (rows) => {
+        for (const r of rows) {
+            if (!r || r.status !== "active") continue;
+            const it = rowToItem(r);
+            if (!map.has(it.id)) map.set(it.id, it);
+        }
+    };
+    // 1) FTS5 命中
+    const fts = ftsSearch(db, projectId, analysis.terms);
+    const ftsIds = [...fts.keys()].slice(0, 500);
+    for (let i = 0; i < ftsIds.length; i += 100) {
+        const part = ftsIds.slice(i, i + 100);
+        const ph = part.map(() => "?").join(",");
+        addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active' AND id IN (${ph})`)
+            .all(projectId, ...part));
+    }
+    const ents = [...new Set([...(analysis.matchedEntities || []), ...(analysis.mainCharacters || [])])]
+        .map((x) => String(x || "").trim()).filter(Boolean).slice(0, 30);
+    const mains = [...new Set(analysis.mainCharacters || [])].map((x) => String(x || "").trim()).filter(Boolean).slice(0, 10);
+
+    // 2) 任务涉及的人物、地点、物品、组织（subject 精确或正文/值里出现）
+    const likeStmt = db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+        AND (subject_id = ? OR value_json LIKE ? OR evidence_text LIKE ?)
+        ORDER BY importance DESC, source_chapter_no DESC LIMIT 120`);
+    for (const ent of ents) {
+        const pat = `%${likeSafe(ent)}%`;
+        if (!pat) continue;
+        addRows(likeStmt.all(projectId, ent, pat, pat));
+    }
+
+    // 3) 主要人物：固定资料与当前有效状态（独立检索，不受候选总量限制）
+    if (mains.length) {
+        const ph = mains.map(() => "?").join(",");
+        addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+            AND type = 'character' AND subject_id IN (${ph}) ORDER BY importance DESC, source_chapter_no DESC LIMIT 120`)
+            .all(projectId, ...mains));
+        addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+            AND type = 'character_state' AND subject_id IN (${ph}) ORDER BY source_chapter_no DESC, updated_at DESC LIMIT 400`)
+            .all(projectId, ...mains));
+    }
+
+    // 4) 高重要度/全部世界规则（独立检索，按重要度而非更新时间）
+    addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+        AND type = 'world_rule' AND importance >= 4 ORDER BY importance DESC, source_chapter_no DESC LIMIT 200`).all(projectId));
+    addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+        AND type = 'world_rule' ORDER BY importance DESC, source_chapter_no ASC LIMIT 200`).all(projectId));
+
+    // 5) 伏笔（独立检索，按重要度与首次出现，不按更新时间截断）
+    addRows(db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+        AND type = 'foreshadowing' ORDER BY importance DESC, source_chapter_no ASC LIMIT 500`).all(projectId));
+
+    // 6) 检索词 LIKE 兜底（FTS 不可用或词未命中也尽量召回）
+    const termStmt = db.prepare(`SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active'
+        AND (subject_id LIKE ? OR value_json LIKE ? OR evidence_text LIKE ?)
+        ORDER BY importance DESC, source_chapter_no DESC LIMIT 75`);
+    for (const raw of (analysis.terms || []).slice(0, 8)) {
+        const t = likeSafe(String(raw || "").trim());
+        if (t.length < 2) continue;
+        const pat = `%${t}%`;
+        addRows(termStmt.all(projectId, pat, pat, pat));
+    }
+
+    // 7) 候选仍为空时退回最近 200 条 active，保证空任务也有基础上下文
+    if (!map.size) {
+        addRows(db.prepare("SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 200").all(projectId));
+    }
+    return { map, fts };
+}
+
 export function buildMemoryContext(db, projectId, { chapterId = null, taskText = "", budgetChars = MEMORY_CONTEXT_DEFAULT_BUDGET } = {}) {
     const chapter = chapterId ? ns.getChapter(db, chapterId, projectId) : null;
     const analysis = analyzeTask(db, projectId, taskText, { chapter });
     const limitBudget = Math.max(300, Number(budgetChars) || MEMORY_CONTEXT_DEFAULT_BUDGET);
-    const active = db.prepare("SELECT * FROM novel_memory_items WHERE project_id = ? AND status = 'active' ORDER BY importance DESC, updated_at DESC LIMIT 2000")
-        .all(projectId).map(rowToItem);
-    const fts = ftsSearch(db, projectId, analysis.terms);
+    const { map: candidateMap, fts } = retrieveMemoryCandidates(db, projectId, analysis);
+    const active = [...candidateMap.values()];
     const entitySet = new Set(analysis.matchedEntities);
     const mainSet = new Set(analysis.mainCharacters);
 
@@ -1061,7 +1472,7 @@ export function buildMemoryContext(db, projectId, { chapterId = null, taskText =
     for (const x of rankedByType(["world_rule"])) {
         if (x.it.importance >= 4 || matchesEntity(x.it) || facts.length < 3) facts.push(x.it);
     }
-    for (const name of analysis.mainCharacters) {
+    for (const name of new Set([...analysis.mainCharacters, ...analysis.matchedEntities])) {
         const c = rankedByType(["character"]).filter((x) => x.it.subject_id === name);
         for (const x of c.slice(0, 4)) facts.push(x.it);
     }
@@ -1125,24 +1536,31 @@ export function buildMemoryContext(db, projectId, { chapterId = null, taskText =
     const formatSection = (sec, lines) => `${sec.title}\n${lines.join("\n")}`;
     const budget = limitBudget;
     const rendered = new Map(); // key -> array of lines
+    const marked = new Set(); // 实际保留下来的记忆 id
     for (const sec of sections) rendered.set(sec.key, sec.items.map((it) => itemLine(it, { withEvidence: sec.withEvidence })));
 
     const coreSections = sections.filter((s) => s.priority === 1);
     let coreText = "";
     for (const s of coreSections) {
         const lines = rendered.get(s.key) || [];
-        if (lines.length) coreText += (coreText ? "\n" : "") + formatSection(s, lines);
+        if (lines.length) {
+            coreText += (coreText ? "\n" : "") + formatSection(s, lines);
+            for (const it of s.items) marked.add(it.id);
+        }
     }
     // 核心区如果本身就超预算：逐行截断，但至少保留核心事实与状态的头部
     if (coreText.length > budget) {
         const keep = [];
+        marked.clear();
         let used = 0;
         for (const s of coreSections) {
             const lines = (rendered.get(s.key) || []).map((l) => l.length > 180 ? l.slice(0, 180) + "…" : l);
             const picked = [];
-            for (const l of lines) {
+            for (let i = 0; i < lines.length; i++) {
+                const l = lines[i];
                 if (used + l.length + 2 > budget - 40) break;
                 picked.push(l); used += l.length + 2;
+                if (s.items[i]) marked.add(s.items[i].id);
             }
             if (picked.length) keep.push(formatSection(s, picked));
         }
@@ -1161,10 +1579,12 @@ export function buildMemoryContext(db, projectId, { chapterId = null, taskText =
         if (!lines.length) continue;
         const header = s.title + "\n";
         const picked = [];
-        for (const l of lines) {
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
             const add = l.length + 1;
             if (total + header.length + add > budget) { dropped++; continue; }
             picked.push(l); total += add;
+            if (s.items[i]) marked.add(s.items[i].id);
         }
         if (picked.length) {
             if (total + header.length > budget) { dropped += picked.length; continue; }
@@ -1174,9 +1594,23 @@ export function buildMemoryContext(db, projectId, { chapterId = null, taskText =
     }
     let text = parts.join("\n");
     if (text.length > budget) text = text.slice(0, budget);
+    const selected = [];
+    const seenSel = new Set();
+    for (const s of sections) {
+        for (const it of s.items) {
+            if (!marked.has(it.id) || seenSel.has(it.id)) continue;
+            seenSel.add(it.id);
+            selected.push({
+                id: it.id, type: it.type, subject_id: it.subject_id, predicate: it.predicate, value: it.value,
+                source_chapter_id: it.source_chapter_id, source_version: it.source_version,
+                source_chapter_no: it.source_chapter_no, evidence_text: it.evidence_text, section: s.key,
+            });
+        }
+    }
     return {
         text,
         analysis,
+        selected,
         retained: sections.filter((s) => (rendered.get(s.key) || []).length > 0).map((s) => s.key),
         dropped,
         chars: text.length,
@@ -1424,17 +1858,24 @@ export function createMemoryService({ db, ai, log = () => {}, emit = () => {}, a
             if (!chapter) return null;
             const hadOld = !!db.prepare("SELECT 1 FROM novel_memory_items WHERE project_id = ? AND source_chapter_id = ? AND (source_version IS NULL OR source_version != ?) AND status != 'rejected' LIMIT 1")
                 .get(projectId, chapterId, versionId);
-            tx(db, () => {
+            withDeltaCtx({ projectId, chapterId, versionId }, () => tx(db, () => {
                 db.prepare(`UPDATE novel_memory_jobs SET status = 'cancelled', error_message = '章节已有新版本，旧版本任务作废', updated_at = ?, completed_at = ?
                     WHERE project_id = ? AND chapter_id = ? AND chapter_version != ? AND status IN ('queued','running')`)
                     .run(now(), now(), projectId, chapterId, versionId);
                 if (hadOld) {
-                    db.prepare(`UPDATE novel_memory_items SET status = 'stale', updated_at = ?
+                    const affected = db.prepare(`SELECT * FROM novel_memory_items
+                        WHERE project_id = ? AND source_chapter_id = ? AND status IN ('active','pending','uncertain')
+                          AND (source_version IS NULL OR source_version != ?)`).all(projectId, chapterId, versionId).map(rowToItem);
+                    db.prepare(`UPDATE novel_memory_items SET pre_stale_status = status, status = 'stale', updated_at = ?
                         WHERE project_id = ? AND source_chapter_id = ? AND status IN ('active','pending','uncertain')
                           AND (source_version IS NULL OR source_version != ?)`)
                         .run(now(), projectId, chapterId, versionId);
+                    for (const it of affected) {
+                        const fresh = getMemoryItem(db, projectId, it.id);
+                        if (fresh) recordDelta(db, projectId, "item", "upsert", fresh.id, serializeItemForDelta(fresh));
+                    }
                 }
-            });
+            }));
             const job = enqueueJob(projectId, chapterId, versionId, hadOld ? "rebuild" : "extract");
             safeEmit(projectId, { chapter_id: chapterId, version_id: versionId, job_id: job.id, job_type: job.job_type });
             return job;
@@ -1458,12 +1899,43 @@ export function createMemoryService({ db, ai, log = () => {}, emit = () => {}, a
                 markCancelled(job.id, "章节已有新版本，旧版本任务作废");
                 return;
             }
-            let raw;
+            const content = version.content || "";
+            const chunks = splitExtractionChunks(content);
+            let parsed;
             try {
-                raw = await ai({
-                    prompt: buildExtractionPrompt(chapter, version.content || ""),
-                    maxChars: 20000,
-                });
+                if (chunks.length <= 1) {
+                    const raw = await ai({
+                        prompt: buildExtractionPrompt(chapter, content),
+                        maxChars: 20000,
+                    });
+                    parsed = parseExtraction(raw);
+                } else {
+                    // 长章节：逐块提取。任意一块失败整轮抛错走安全重试，绝不把部分结果当完整成功入库。
+                    const parts = [];
+                    for (const chunk of chunks) {
+                        let raw;
+                        try {
+                            raw = await ai({
+                                prompt: buildExtractionPrompt(chapter, chunk.text, { chunk }),
+                                maxChars: 20000,
+                            });
+                        } catch (e) {
+                            throw new Error(`第 ${chunk.index + 1}/${chunk.total} 块提取失败: ${e.message || String(e)}`);
+                        }
+                        if (closed) return;
+                        const mid = ns.getChapter(db, job.chapter_id, projectId);
+                        if (!mid || mid.current_version_id !== job.chapter_version) {
+                            markCancelled(job.id, "提取期间章节已更新，旧版本结果已丢弃");
+                            return;
+                        }
+                        try {
+                            parts.push(parseExtraction(raw));
+                        } catch (e) {
+                            throw new Error(`第 ${chunk.index + 1}/${chunk.total} 块结果无法解析: ${e.message || String(e)}`);
+                        }
+                    }
+                    parsed = mergeExtractions(parts);
+                }
             } catch (e) {
                 throw new Error(`AI 提取失败: ${e.message || String(e)}`);
             }
@@ -1474,7 +1946,7 @@ export function createMemoryService({ db, ai, log = () => {}, emit = () => {}, a
                 markCancelled(job.id, "提取期间章节已更新，旧版本结果已丢弃");
                 return;
             }
-            const parsed = parseExtraction(raw);
+            if (chunks.length > 1) parsed.chunk_count = chunks.length;
             let stats;
             try {
                 stats = tx(db, () => {

@@ -142,11 +142,38 @@ await ok("数据层：旧数据库（v6）升级后原小说数据完整保留",
     a.db.prepare("UPDATE schema_meta SET value = '6' WHERE key = 'schema_version'").run();
     a.close();
     const b = createMyClaw({ dbPath: p, sharedToken: "t", log: () => {}, novelAi: fakeAi, memoryAutoRun: false });
-    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "7");
+    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "8");
     assert.equal(b.novel.get(n.id, uid).title, "旧库小说");
     assert.equal(b.novel.chapter(n.id, ch.id).current_version_id, v.id);
     assert.equal(b.novel.version(n.id, v.id).content, "旧库正文，必须保留。");
     assert.ok(b.db.prepare("SELECT name FROM sqlite_master WHERE name='novel_memory_items'").get());
+    b.close();
+});
+
+await ok("数据迁移：v7 旧库升级到 v8，旧记忆/来源/快照完整保留且增量表就位", async () => {
+    const p = path.join(dir, "old-v7.db");
+    const a = createMyClaw({ dbPath: p, sharedToken: "t", log: () => {}, novelAi: fakeAi, memoryAutoRun: false });
+    const n = a.novel.create(uid, { title: "v7旧库小说" });
+    const ch = a.novel.createChapter(n.id, { chapterNo: 1, title: "旧章", outline: "" });
+    const v = a.novel.editChapter(n.id, ch.id, "v7旧库正文。");
+    const ts = Date.now();
+    a.db.prepare(`INSERT INTO novel_memory_items
+        (id, project_id, type, subject_id, predicate, value_json, status, confidence, importance, source_chapter_id, source_version, source_chapter_no, evidence_text, created_at, updated_at, dedupe_key)
+        VALUES ('old-item-1', ?, 'character', '旧人物', '身份', '"旧书商"', 'active', 0.9, 3, ?, ?, 1, '旧库正文', ?, ?, 'old-key-1')`).run(n.id, ch.id, v.id, ts, ts);
+    a.db.prepare("INSERT INTO novel_memory_sources (id, memory_id, project_id, chapter_id, chapter_version, evidence_text, created_at) VALUES ('old-src-1', 'old-item-1', ?, ?, ?, '旧库正文', ?)").run(n.id, ch.id, v.id, ts);
+    a.db.prepare("INSERT INTO novel_memory_snapshots (id, project_id, chapter_id, chapter_version, snapshot_json, created_at) VALUES ('old-snap-1', ?, ?, ?, '{\"counts\":{\"character\":1},\"items\":[{\"id\":\"old-item-1\",\"type\":\"character\"}],\"relations\":[]}', ?)").run(n.id, ch.id, v.id, ts);
+    a.db.prepare("UPDATE schema_meta SET value = '7' WHERE key = 'schema_version'").run();
+    a.close();
+    const b = createMyClaw({ dbPath: p, sharedToken: "t", log: () => {}, novelAi: fakeAi, memoryAutoRun: false });
+    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "8");
+    assert.ok(b.db.prepare("SELECT name FROM sqlite_master WHERE name='novel_memory_snapshot_deltas'").get(), "应新增增量记录表");
+    const it = b.db.prepare("SELECT * FROM novel_memory_items WHERE id='old-item-1'").get();
+    assert.ok(it && it.status === "active" && it.pre_stale_status === null, "旧记忆保留，原状态列为空");
+    const snapCols = b.db.prepare("PRAGMA table_info(novel_memory_snapshots)").all().map((r) => r.name);
+    assert.ok(snapCols.includes("last_seq"));
+    const oldSnap = b.db.prepare("SELECT * FROM novel_memory_snapshots WHERE id='old-snap-1'").get();
+    assert.ok(oldSnap && oldSnap.last_seq === 0 && oldSnap.snapshot_json.includes("old-item-1"), "旧快照记录应原样保留");
+    assert.equal(b.novel.version(n.id, v.id).content, "v7旧库正文。");
     b.close();
 });
 
@@ -620,6 +647,275 @@ await ok("HTTP API：登录认证 / 跨用户隔离 / 记忆接口 / 审核 / �
     assert.equal((await api("POST", `/api/novels/${conflictNovel.id}/memory/proposals/${pending.id}/accept`, { token: intruderToken })).status, 404);
     assert.equal((await api("GET", `/api/novels/${simNovel.id}/memory/items?type=character`, { token })).status, 200);
     await new Promise((resolve) => server.close(resolve));
+});
+
+
+/* ═════════ 第二轮审查回归：stale 恢复 / 增量快照 / 3000+ 检索 / 长章节分块 ═════════ */
+
+await ok("重建恢复：修改第10章只改一条事实，不变的记忆与摘要证据复验后恢复并保留新旧来源", async () => {
+    memoryScripts = new Map();
+    const novel = nv.create(uid, { title: "重建恢复测试" });
+    const ch10 = nv.createChapter(novel.id, { chapterNo: 10, title: "码头", outline: "" });
+    const ch15 = nv.createChapter(novel.id, { chapterNo: 15, title: "收摊", outline: "" });
+    const script10 = (place) => ({ chapter_summary: { one_line: "码头之夜", detail: "陈默在码头等人" }, memories: [
+        { type: "event", subject: "陈默等人", predicate: "发生", value: `陈默在${place}等候老渔夫`, evidence_text: `陈默在${place}等候老渔夫`, confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+        { type: "character", subject: "老李", predicate: "身份", value: "码头看守", evidence_text: "老李是码头看守", confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+        { type: "item", subject: "铜哨", predicate: "属性", value: "挂在腰间", evidence_text: "铜哨挂在腰间", confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+        { type: "event", subject: "灯塔传闻", predicate: "发生", value: "北边有座灯塔", evidence_text: "北边有座灯塔", confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+    ] });
+    memoryScripts.set(10, script10("码头"));
+    memoryScripts.set(15, { chapter_summary: { one_line: "老李收摊", detail: "老李在码头收摊" }, memories: [
+        { type: "event", subject: "老李收摊", predicate: "发生", value: "老李在码头收摊", evidence_text: "老李在码头收摊", confidence: 0.9, operation: "create", related_entities: ["老李"], importance: 3 },
+    ] });
+    const v1 = nv.editChapter(novel.id, ch10.id, "第10章正文。陈默在码头等候老渔夫，老李是码头看守，铜哨挂在腰间。潮水很急。北边有座灯塔。");
+    nv.editChapter(novel.id, ch15.id, "第15章正文。老李在码头收摊，天色已晚。");
+    await drainAll();
+
+    const before = nv.memoryItems(novel.id, { limit: 200 });
+    const oldLaoLi = before.find((x) => x.type === "character" && x.subject_id === "老李");
+    const oldWhistle = before.find((x) => x.type === "item" && x.subject_id === "铜哨");
+    const oldDock = before.find((x) => x.type === "event" && x.subject_id === "陈默等人");
+    const oldLighthouse = before.find((x) => x.type === "event" && x.subject_id === "灯塔传闻");
+    const oldSummary = before.find((x) => x.type === "chapter_summary" && x.source_chapter_id === ch10.id);
+    const ch15Before = before.find((x) => x.type === "event" && x.subject_id === "老李收摊");
+    for (const x of [oldLaoLi, oldWhistle, oldDock, oldLighthouse, oldSummary, ch15Before]) assert.ok(x && x.status === "active");
+
+    // 第10章 v2：只把「码头」改成「车站」并删去「北边有座灯塔」，其余两条事实原样保留
+    memoryScripts.set(10, script10("车站"));
+    const v2 = nv.editChapter(novel.id, ch10.id, "第10章正文。陈默在车站等候老渔夫，老李是码头看守，铜哨挂在腰间。潮水很急。");
+    const staleNow = nv.memoryItems(novel.id, { limit: 200 }).filter((x) => x.source_chapter_id === ch10.id && x.status === "stale");
+    assert.ok(staleNow.length >= 4, "保存新版本后旧版本记忆应先标 stale");
+    await drainAll();
+
+    const after = nv.memoryItems(novel.id, { limit: 200 });
+    // 不变事实 1：老李身份恢复有效，新旧版本来源都在，旧来源未被删
+    const laoLi = after.find((x) => x.id === oldLaoLi.id);
+    assert.equal(laoLi.status, "active", "不变的旧记忆应恢复为有效状态");
+    assert.equal(laoLi.source_version, v2.id);
+    const laoLiSrc = laoLi.sources.map((x) => x.chapter_version);
+    assert.ok(laoLiSrc.includes(v1.id) && laoLiSrc.includes(v2.id), "应同时保留旧版本与新版本来源");
+    assert.ok(laoLi.sources.every((x) => x.chapter_id === ch10.id), "来源只应属于第10章");
+    const oldSrc = laoLi.sources.find((x) => x.chapter_version === v1.id);
+    assert.equal(nv.version(novel.id, v1.id).content.slice(oldSrc.evidence_start, oldSrc.evidence_end), "老李是码头看守", "旧来源证据与偏移应保留");
+    // 不变事实 2：铜哨
+    const whistle = after.find((x) => x.id === oldWhistle.id);
+    assert.equal(whistle.status, "active");
+    assert.ok(whistle.sources.some((x) => x.chapter_version === v1.id) && whistle.sources.some((x) => x.chapter_version === v2.id));
+    // 章节摘要内容相同 → 重新绑定新版本来源并恢复
+    const summary = after.find((x) => x.id === oldSummary.id);
+    assert.equal(summary.status, "active", "相同内容的章节摘要应恢复有效");
+    assert.equal(summary.source_version, v2.id);
+    assert.ok(summary.sources.some((x) => x.chapter_version === v1.id) && summary.sources.some((x) => x.chapter_version === v2.id), "摘要应保留新旧来源");
+    // 改动的事实：旧「码头」记录保持 stale，新的「车站」记录生效
+    const dockOld = after.find((x) => x.id === oldDock.id);
+    assert.equal(dockOld.status, "stale");
+    assert.ok(after.some((x) => x.type === "event" && x.subject_id === "陈默等人" && x.status === "active" && String(x.value).includes("车站")));
+    // 证据在新版本中不存在的旧记忆不能无条件恢复
+    const lighthouse = after.find((x) => x.id === oldLighthouse.id);
+    assert.equal(lighthouse.status, "stale", "证据失效的旧记忆必须继续保持 stale");
+    // 其他章节的记忆不受影响
+    const ch15After = after.find((x) => x.id === ch15Before.id);
+    assert.equal(ch15After.status, ch15Before.status);
+    assert.equal(ch15After.source_version, ch15Before.source_version);
+    assert.equal(ch15After.sources.length, ch15Before.sources.length);
+});
+
+await ok("快照增量化：200章×多条记忆，快照数量与存储不平方增长，完整快照+增量可恢复任意时间点状态", async () => {
+    memoryScripts = new Map();
+    const novel = nv.create(uid, { title: "200章快照测试" });
+    const chapters = [];
+    for (let i = 1; i <= 200; i++) {
+        chapters.push(nv.createChapter(novel.id, { chapterNo: i, title: `第${i}章`, outline: "" }));
+        memoryScripts.set(i, { chapter_summary: { one_line: `第${i}章摘要`, detail: `第${i}章剧情` }, memories: [
+            { type: "character", subject: `守夜人${i}号`, predicate: "身份", value: `第${i}站守夜人`, evidence_text: `陈默在第${i}站遇到守夜人${i}号`, confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+            { type: "item", subject: `铜铃${i}`, predicate: "属性", value: "旧铜铃", evidence_text: `他带着铜铃${i}号`, confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+            { type: "event", subject: `守夜${i}`, predicate: "发生", value: "陈默与守夜人碰面", evidence_text: `陈默在第${i}站遇到守夜人${i}号`, confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+        ] });
+    }
+    const contentOf = (i) => `第${i}章正文。陈默在第${i}站遇到守夜人${i}号，他带着铜铃${i}号，说北边有座塔。`;
+    for (let i = 1; i <= 50; i++) nv.editChapter(novel.id, chapters[i - 1].id, contentOf(i));
+    let jobs = (await drainAll()).filter((x) => x.project_id === novel.id);
+    assert.equal(jobs.length, 50);
+    assert.ok(jobs.every((x) => x.status === "done"));
+    const midSeq = db.prepare("SELECT COALESCE(MAX(seq),0) AS m FROM novel_memory_snapshot_deltas WHERE project_id = ?").get(novel.id).m;
+    const midActive = new Set(db.prepare("SELECT id FROM novel_memory_items WHERE project_id = ? AND status = 'active'").all(novel.id).map((r) => r.id));
+    assert.ok(midActive.size >= 200);
+
+    for (let i = 51; i <= 200; i++) nv.editChapter(novel.id, chapters[i - 1].id, contentOf(i));
+    jobs = (await drainAll()).filter((x) => x.project_id === novel.id);
+    assert.equal(jobs.filter((x) => x.status === "done").length, 200);
+
+    const snapStats = db.prepare("SELECT COUNT(*) AS c, COALESCE(SUM(LENGTH(snapshot_json)),0) AS s FROM novel_memory_snapshots WHERE project_id = ?").get(novel.id);
+    const deltaStats = db.prepare("SELECT COUNT(*) AS c FROM novel_memory_snapshot_deltas WHERE project_id = ?").get(novel.id);
+    const lastSnap = db.prepare("SELECT LENGTH(snapshot_json) AS l FROM novel_memory_snapshots WHERE project_id = ? ORDER BY rowid DESC LIMIT 1").get(novel.id);
+    assert.ok(snapStats.c >= 2 && snapStats.c <= 12, `完整快照应按周期生成而非每章一个：${snapStats.c}`);
+    assert.ok(deltaStats.c <= 200 * 8, `增量记录应随章节线性增长：${deltaStats.c}`);
+    assert.ok(snapStats.s < lastSnap.l * 6, `快照总存储不应平方级增长：sum=${snapStats.s} last=${lastSnap.l}`);
+    const overview = nv.memoryOverview(novel.id);
+    assert.ok(overview.active >= 800, `应累积至少 800 条 active 记忆：${overview.active}`);
+    console.log(`    [200章规模] 完整快照 ${snapStats.c} 个（合计 ${snapStats.s} 字节），单个最新快照 ${lastSnap.l} 字节，增量 ${deltaStats.c} 条，active 记忆 ${overview.active} 条`);
+
+    // 快照/增量记录带章节版本与创建时间
+    const oneSnap = db.prepare("SELECT * FROM novel_memory_snapshots WHERE project_id = ? ORDER BY rowid DESC LIMIT 1").get(novel.id);
+    assert.ok(oneSnap.chapter_id && oneSnap.chapter_version && oneSnap.created_at);
+    const oneDelta = db.prepare("SELECT * FROM novel_memory_snapshot_deltas WHERE project_id = ? ORDER BY seq DESC LIMIT 1").get(novel.id);
+    assert.ok(oneDelta.chapter_id && oneDelta.chapter_version && oneDelta.created_at);
+
+    // 恢复到第 50 章结束时的状态
+    const midState = nm.reconstructMemoryState(db, novel.id, { upToSeq: midSeq });
+    const midIds = new Set(midState.items.map((x) => x.id));
+    assert.equal(midIds.size, midActive.size, "增量恢复出的条目数应与当时一致");
+    for (const id of midActive) assert.ok(midIds.has(id), `增量恢复缺少条目 ${id}`);
+    assert.ok(midState.snapshot_id, "恢复应基于某个完整快照");
+    assert.ok(midState.applied_deltas > 0, "恢复应叠加完整快照之后的增量");
+
+    // 恢复到最新状态
+    const finalState = nm.reconstructMemoryState(db, novel.id);
+    const finalActive = new Set(db.prepare("SELECT id FROM novel_memory_items WHERE project_id = ? AND status = 'active'").all(novel.id).map((r) => r.id));
+    assert.equal(new Set(finalState.items.map((x) => x.id)).size, finalActive.size);
+    for (const id of finalActive) assert.ok(finalState.items.some((x) => x.id === id));
+    assert.equal(finalState.counts.chapter_summary, 200);
+});
+
+await ok("快照保留策略：只保留最近完整快照，清理旧快照不动用户记忆与历史来源", async () => {
+    memoryScripts = new Map([[1, { chapter_summary: { one_line: "保留测试", detail: "保留测试剧情" }, memories: [
+        { type: "character", subject: "甲", predicate: "身份", value: "测试员", evidence_text: "保留测试正文", confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+    ] }]]);
+    const novel = nv.create(uid, { title: "快照保留测试" });
+    const ch = nv.createChapter(novel.id, { chapterNo: 1, title: "保留", outline: "" });
+    nv.editChapter(novel.id, ch.id, "保留测试正文。");
+    await drainAll();
+    const itemsBefore = db.prepare("SELECT COUNT(*) AS c FROM novel_memory_items WHERE project_id = ?").get(novel.id).c;
+    const sourcesBefore = db.prepare("SELECT COUNT(*) AS c FROM novel_memory_sources WHERE project_id = ?").get(novel.id).c;
+    assert.ok(itemsBefore >= 1 && sourcesBefore >= 1);
+    const ins = db.prepare("INSERT INTO novel_memory_snapshots (id, project_id, chapter_id, chapter_version, snapshot_json, last_seq, created_at) VALUES (?, ?, NULL, NULL, '{\"counts\":{},\"items\":[],\"relations\":[]}', 0, ?)");
+    for (let i = 0; i < 12; i++) ins.run(`fake-snap-${i}`, novel.id, Date.now() + i);
+    nm.pruneMemorySnapshots(db, novel.id);
+    const snapCount = db.prepare("SELECT COUNT(*) AS c FROM novel_memory_snapshots WHERE project_id = ?").get(novel.id).c;
+    assert.equal(snapCount, nm.SNAPSHOT_KEEP_FULL, "超过保留上限的历史完整快照应被清理");
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM novel_memory_items WHERE project_id = ?").get(novel.id).c, itemsBefore, "清理快照不得删除记忆");
+    assert.equal(db.prepare("SELECT COUNT(*) AS c FROM novel_memory_sources WHERE project_id = ?").get(novel.id).c, sourcesBefore, "清理快照不得删除历史来源");
+});
+
+await ok("检索候选集：超过3000条记忆时，早期关键人物/伏笔/规则仍能检索并进入写作上下文", () => {
+    memoryScripts = new Map();
+    const novel = nv.create(uid, { title: "三千记忆检索" });
+    const ts = Date.now();
+    const ins = db.prepare(`INSERT INTO novel_memory_items
+        (id, project_id, type, subject_id, predicate, value_json, status, confidence, importance, source_chapter_id, source_version, source_chapter_no, evidence_text, created_at, updated_at, dedupe_key)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', 0.9, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const insFts = db.prepare("INSERT INTO novel_memory_fts (memory_id, project_id, search_text) VALUES (?, ?, ?)");
+    const add = (id, type, subject, predicate, value, importance, chId, ver, chNo, evidence, at) => {
+        ins.run(id, novel.id, type, subject, predicate, JSON.stringify(value), importance, chId, ver, chNo, evidence, at, at, `key-${id}`);
+        insFts.run(id, novel.id, nm.ftsIndexText(`${subject} ${predicate} ${nm.valueText(value)} ${evidence}`));
+    };
+    db.exec("BEGIN");
+    // 早期关键记忆：低重要度、最早创建，旧的「最近2000条 active」候选集一定排除它们
+    add("mem-early-char", "character", "林晚", "身份", "被遗忘的守墓人", 2, "ch-1", "v-1", 1, "林晚是守墓人", ts - 1000000);
+    add("mem-early-fore", "foreshadowing", "旧铜铃", "状态", { status: "planted", note: "月圆夜会响" }, 2, "ch-2", "v-2", 2, "旧铜铃在夜里响了一声", ts - 999000);
+    add("mem-early-rule", "world_rule", "守墓规则", "规则", "守墓人不得离开墓园", 5, "ch-3", "v-3", 3, "守墓人不得离开墓园", ts - 998000);
+    for (let i = 0; i < 3200; i++) {
+        add(`mem-fill-${i}`, "event", `填充事件${i}`, "发生", `陈默完成了第${i}段行程`, 3 + (i % 3), `chf-${i}`, `vf-${i}`, 100 + i, `陈默在第${i}段行程中赶路`, ts + i);
+    }
+    db.exec("COMMIT");
+    const ctx = nv.memoryContext(novel.id, { taskText: "林晚带着旧铜铃回到墓园", budgetChars: 4000 });
+    assert.ok(ctx.text.includes("林晚"), "早期关键人物应进入上下文");
+    assert.ok(ctx.text.includes("旧铜铃"), "早期关键伏笔应进入上下文");
+    assert.ok(ctx.text.includes("守墓规则"), "高重要度世界规则应进入上下文");
+    assert.ok(ctx.text.includes("林晚是守墓人") || ctx.text.includes("被遗忘的守墓人"));
+    const selChar = ctx.selected.find((x) => x.id === "mem-early-char");
+    assert.ok(selChar, "选中条目应包含早期人物");
+    assert.equal(selChar.source_chapter_id, "ch-1");
+    assert.equal(selChar.source_version, "v-1");
+    assert.equal(selChar.evidence_text, "林晚是守墓人");
+    const selFore = ctx.selected.find((x) => x.id === "mem-early-fore");
+    assert.ok(selFore, "选中条目应包含早期伏笔");
+    assert.equal(selFore.source_chapter_id, "ch-2");
+    assert.equal(selFore.source_version, "v-2");
+    assert.ok(ctx.chars <= 4000);
+    assert.ok(ctx.text.includes("第1章") && ctx.text.includes("第2章"), "上下文应保留来源章节标注");
+    const searched = nv.memorySearch(novel.id, "林晚");
+    assert.ok(searched.items.some((x) => x.id === "mem-early-char"), "自然语言搜索也应能命中 2000 条之外的早期记忆");
+    console.log(`    [3000+检索] 记忆总数 ${nv.memoryOverview(novel.id).total} 条，上下文选中 ${ctx.selected.length} 条、${ctx.chars} 字符，包含早期人物/伏笔/规则及其来源`);
+});
+
+await ok("长章节分块：超过30000字符按段落切块并重叠，末尾事件与全部证据都能定位到完整正文", async () => {
+    memoryScripts = new Map();
+    const head = "开篇：陈默离开旧巷。";
+    const tail = "尾声：陈默在钟楼顶点燃了无面王的面具。";
+    const paras = Array.from({ length: 700 }, (_, i) => `第${i}段：陈默沿着旧巷往前走，路灯在雾里忽明忽暗，他在心里数着还有多少步才能到达码头。`);
+    const content = `${head}\n${paras.join("\n")}\n${tail}`;
+    assert.ok(content.length > 30000, `测试正文应超过30000字符：${content.length}`);
+    const chunks = nm.splitExtractionChunks(content, { maxChars: 24000, overlap: 800 });
+    assert.ok(chunks.length >= 2);
+    for (const c of chunks) {
+        assert.ok(c.text.length <= 24000);
+        assert.equal(content.slice(c.start, c.end), c.text, "分块偏移应能还原完整正文片段");
+    }
+    for (let i = 1; i < chunks.length; i++) {
+        assert.ok(chunks[i].start < chunks[i - 1].end, "相邻分块应重叠");
+        assert.ok(chunks[i].start > chunks[i - 1].start);
+    }
+
+    const novel = nv.create(uid, { title: "长章节提取测试" });
+    const ch = nv.createChapter(novel.id, { chapterNo: 900, title: "长章", outline: "" });
+    memoryScripts.set(900, (prompt) => {
+        if (prompt.includes(tail)) {
+            return JSON.stringify({ chapter_summary: { one_line: "长章结尾", detail: "陈默在钟楼顶点燃面具" }, memories: [
+                { type: "event", subject: "钟楼顶点火", predicate: "发生", value: "陈默在钟楼顶点燃了无面王的面具", evidence_text: tail, confidence: 0.95, operation: "create", related_entities: ["陈默"], importance: 5 },
+            ] });
+        }
+        if (prompt.includes(head)) {
+            return JSON.stringify({ chapter_summary: { one_line: "长章开篇", detail: "陈默离开旧巷" }, memories: [
+                { type: "event", subject: "离开旧巷", predicate: "发生", value: "陈默离开旧巷", evidence_text: head, confidence: 0.9, operation: "create", related_entities: ["陈默"], importance: 3 },
+            ] });
+        }
+        return JSON.stringify({ chapter_summary: { one_line: "长章中段", detail: "陈默沿旧巷前行" }, memories: [] });
+    });
+    const v = nv.editChapter(novel.id, ch.id, content);
+    const jobs = (await drainAll()).filter((x) => x.chapter_id === ch.id);
+    const job = jobs[jobs.length - 1];
+    assert.equal(job.status, "done", job.error_message || "");
+    const items = nv.memoryItems(novel.id, { limit: 100 });
+    const tailItem = items.find((x) => x.type === "event" && x.subject_id === "钟楼顶点火");
+    assert.ok(tailItem, "超过30000字符章节的末尾事件必须被提取");
+    assert.equal(tailItem.status, "active");
+    const src = tailItem.sources[0];
+    assert.equal(src.chapter_version, v.id);
+    assert.equal(v.content.slice(src.evidence_start, src.evidence_end), tail, "末尾证据偏移应能在原始完整正文中定位");
+    assert.ok(items.some((x) => x.subject_id === "离开旧巷"), "开篇事件也应提取");
+    const sum = items.find((x) => x.type === "chapter_summary" && x.source_chapter_id === ch.id && x.status === "active");
+    assert.ok(sum, "长章节也应生成章节摘要");
+    const sumText = JSON.stringify(sum.value);
+    assert.ok(sumText.includes("陈默离开旧巷") && sumText.includes("陈默在钟楼顶点燃面具"), "分块摘要应合并");
+    console.log(`    [长章节] 正文 ${content.length} 字符，切 ${chunks.length} 块，末尾事件证据偏移 ${src.evidence_start}-${src.evidence_end}`);
+});
+
+await ok("长章节分块：任一分块失败不把部分结果当完整成功，安全重试耗尽后明确失败且不入库", async () => {
+    memoryScripts = new Map();
+    const novel = nv.create(uid, { title: "长章节失败测试" });
+    const ch = nv.createChapter(novel.id, { chapterNo: 901, title: "长章失败", outline: "" });
+    const head = "开篇失败测试：陈默在雨夜离开客栈。";
+    const tail = "失败标记：陈默在钟楼顶遇见无面王。";
+    const paras = Array.from({ length: 900 }, (_, i) => `第${i}段：雨声敲打着瓦片，陈默在巷子里一步一步往前走，心里盘算着明天的事情，想着那扇旧木门后面到底藏着什么。`);
+    const content = `${head}\n${paras.join("\n")}\n${tail}`;
+    assert.ok(content.length > 30000);
+    let tailCalls = 0;
+    memoryScripts.set(901, (prompt) => {
+        if (prompt.includes("失败标记")) { tailCalls++; throw new Error("模拟尾块模型故障"); }
+        return JSON.stringify({ chapter_summary: { one_line: "半截", detail: "半截" }, memories: [
+            { type: "event", subject: "雨夜离栈", predicate: "发生", value: "陈默在雨夜离开客栈", evidence_text: head, confidence: 0.9, operation: "create", related_entities: [], importance: 3 },
+        ] });
+    });
+    const v = nv.editChapter(novel.id, ch.id, content);
+    const jobs = (await drainAll()).filter((x) => x.chapter_id === ch.id);
+    const job = jobs[jobs.length - 1];
+    assert.equal(job.status, "failed");
+    assert.equal(job.retry_count, 2);
+    assert.ok(job.error_message && job.error_message.includes("块"), `错误信息应指明分块失败：${job.error_message}`);
+    assert.equal(tailCalls, 3, "任务级安全重试共 3 次");
+    assert.equal(nv.memoryItems(novel.id, { limit: 100 }).length, 0, "分块失败时不得把前面分块的部分结果入库");
+    assert.equal(nv.chapter(novel.id, ch.id).current_version_id, v.id, "提取失败不影响章节正文");
 });
 
 app.close();

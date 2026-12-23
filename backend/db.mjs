@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -493,6 +493,7 @@ CREATE TABLE IF NOT EXISTS novel_memory_items (
     story_time_start  TEXT,
     story_time_end    TEXT,
     dedupe_key        TEXT,
+    pre_stale_status  TEXT,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL
 );
@@ -582,9 +583,25 @@ CREATE TABLE IF NOT EXISTS novel_memory_snapshots (
     chapter_id      TEXT,
     chapter_version TEXT,
     snapshot_json   TEXT NOT NULL,
+    last_seq        INTEGER NOT NULL DEFAULT 0,
     created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mem_snap_project ON novel_memory_snapshots(project_id, created_at);
+
+-- 记忆增量变更记录：完整快照 + 增量记录可恢复任意时间点的记忆状态，避免每章全量快照 O(N²)
+CREATE TABLE IF NOT EXISTS novel_memory_snapshot_deltas (
+    id              TEXT PRIMARY KEY,
+    project_id      TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    seq             INTEGER NOT NULL,
+    chapter_id      TEXT,
+    chapter_version TEXT,
+    kind            TEXT NOT NULL DEFAULT 'item', -- item | relation
+    op              TEXT NOT NULL DEFAULT 'upsert',
+    memory_id       TEXT,
+    data_json       TEXT NOT NULL,
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mem_snap_deltas_project ON novel_memory_snapshot_deltas(project_id, seq);
 
 -- SQLite FTS5 全文索引：search_text 里 CJK 单字用空格隔开，支持中文子串短语检索
 CREATE VIRTUAL TABLE IF NOT EXISTS novel_memory_fts USING fts5(
@@ -627,6 +644,14 @@ export function openDb(dbPath, { log = () => {} } = {}) {
 
 /** v1 → v5：消息状态、任务归属、Novel Studio、连贯性、Phase 4 持续成长。 */
 function migrate(db, from, log) {
+    if (from < 8) {
+        // v7→v8：记忆快照增量化（增量表 + 快照游标）与 stale 记忆原状态记录；只加列/加表，不改旧数据。
+        const itemCols = db.prepare("PRAGMA table_info(novel_memory_items)").all().map((r) => r.name);
+        if (!itemCols.includes("pre_stale_status")) db.exec("ALTER TABLE novel_memory_items ADD COLUMN pre_stale_status TEXT");
+        const snapCols = db.prepare("PRAGMA table_info(novel_memory_snapshots)").all().map((r) => r.name);
+        if (!snapCols.includes("last_seq")) db.exec("ALTER TABLE novel_memory_snapshots ADD COLUMN last_seq INTEGER NOT NULL DEFAULT 0");
+        log("[myclaw] 迁移 v7→v8：记忆增量记录表 / 快照游标 / stale 原状态列已就位（只加列加表，不动现有数据）");
+    }
     if (from < 7) {
         // v6→v7：长篇记忆系统 7 张表 + FTS5 由 SCHEMA_SQL 的 IF NOT EXISTS 补齐，不改旧表旧数据。
         log("[myclaw] 迁移 v6→v7：长篇记忆表 / 来源 / 关系 / 提案 / 冲突 / 任务 / 快照 / FTS5 已就位（未动现有数据）");
