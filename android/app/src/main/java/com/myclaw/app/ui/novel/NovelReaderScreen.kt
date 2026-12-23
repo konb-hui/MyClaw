@@ -70,6 +70,7 @@ import com.myclaw.app.NovelViewModel
 import com.myclaw.app.data.AnnotationCreateRequest
 import com.myclaw.app.data.AnnotationDto
 import com.myclaw.app.data.NovelRepository
+import com.myclaw.app.data.NovelSelection
 import com.myclaw.app.data.RevisionResult
 import com.myclaw.app.data.VersionDto
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -107,9 +108,12 @@ fun NovelReaderScreen(
     var search by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
     var annoQuote by remember { mutableStateOf<String?>(null) }
+    var annoParagraph by remember { mutableStateOf<Int?>(null) }
+    var annoError by remember { mutableStateOf<String?>(null) }
     var annoOpinion by remember { mutableStateOf("") }
     var annoMode by remember { mutableStateOf("local") }
     var result by remember { mutableStateOf<RevisionResult?>(null) }
+    var lastApplyId by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -275,6 +279,8 @@ fun NovelReaderScreen(
                                         onClick = {},
                                         onLongClick = {
                                             annoQuote = p
+                                            annoParagraph = i
+                                            annoError = null
                                             annoOpinion = ""
                                             annoMode = "local"
                                         },
@@ -318,7 +324,7 @@ fun NovelReaderScreen(
                             })
                             ReaderPanel.ANNOTATIONS -> AnnotationsPanel(
                                 annotations, busy,
-                                onApply = { vm.applyAnnotation(novelId, it) { result = it }; panel = ReaderPanel.NONE },
+                                onApply = { lastApplyId = it; vm.applyAnnotation(novelId, it) { result = it }; panel = ReaderPanel.NONE },
                                 onAccept = { vm.patchAnnotation(novelId, it, "accepted") },
                                 onReject = { vm.patchAnnotation(novelId, it, "rejected") },
                                 onDelete = { vm.deleteAnnotation(novelId, it) },
@@ -338,10 +344,18 @@ fun NovelReaderScreen(
     annoQuote?.let { q ->
         AlertDialog(
             onDismissRequest = { annoQuote = null },
-            title = { Text("给这段文字提意见") },
+            title = { Text("给选中的文字提意见") },
             text = {
                 Column {
-                    Text("「${q.take(160)}」", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("可以只留其中半句 / 一句，不必等于整段；选区必须在正文里能唯一定位。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = q,
+                        onValueChange = { annoQuote = it; annoError = null },
+                        label = { Text("选中的原文片段") },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 5,
+                    )
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(value = annoOpinion, onValueChange = { annoOpinion = it }, label = { Text("你的意见 / 修改要求") }, modifier = Modifier.fillMaxWidth(), maxLines = 5)
                     Spacer(Modifier.height(8.dp))
@@ -350,36 +364,50 @@ fun NovelReaderScreen(
                             FilterChip(selected = annoMode == m, onClick = { annoMode = m }, label = { Text(l) })
                         }
                     }
-                    Text("会按稳定锚点定位，修改后生成新版本并展示差异。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    annoError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall) }
+                    Text("保存选区起止位置、原文片段与前后文锚点；修改后生成新版本并展示差异。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             },
             confirmButton = {
-                TextButton(enabled = annoOpinion.isNotBlank(), onClick = {
-                    val paras = content.split(Regex("\\n+")).map { it.trim() }.filter { it.isNotEmpty() }
-                    val pIdx = paras.indexOf(q).takeIf { it >= 0 }
-                    val p = pIdx?.let { paras.getOrNull(it) } ?: ""
-                    val at = if (p.isNotEmpty()) content.indexOf(p) else -1
-                    val before = if (at > 0) content.substring((at - 24).coerceAtLeast(0), at) else null
-                    val after = if (at >= 0 && at + p.length < content.length) content.substring(at + p.length, (at + p.length + 24).coerceAtMost(content.length)) else null
-                    vm.createAnnotation(
-                        novelId,
-                        AnnotationCreateRequest(
-                            chapterId = chapterId,
-                            targetVersionId = shownVersion?.id,
-                            quote = q,
-                            opinion = annoOpinion.trim(),
-                            mode = annoMode,
-                            anchorBefore = before,
-                            anchorAfter = after,
-                            paragraphIndex = pIdx,
-                        ),
-                    ) { annoQuote = null }
+                TextButton(enabled = annoOpinion.isNotBlank() && !q.isNullOrBlank(), onClick = {
+                    val anchor = NovelSelection.locate(content, q.orEmpty(), annoParagraph)
+                    if (anchor == null) {
+                        annoError = "选区在正文里无法唯一定位（可能重复出现或跨段），请多带几个字或只选同一段里的句子。"
+                    } else {
+                        vm.createAnnotation(
+                            novelId,
+                            AnnotationCreateRequest(
+                                chapterId = chapterId,
+                                targetVersionId = shownVersion?.id,
+                                quote = anchor.quote,
+                                opinion = annoOpinion.trim(),
+                                mode = annoMode,
+                                anchorBefore = anchor.anchorBefore,
+                                anchorAfter = anchor.anchorAfter,
+                                paragraphIndex = anchor.paragraphIndex,
+                                selectionStart = anchor.start,
+                                selectionEnd = anchor.end,
+                            ),
+                        ) { annoQuote = null; annoError = null }
+                    }
                 }) { Text("保存批注") }
             },
             dismissButton = { TextButton(onClick = { annoQuote = null }) { Text("取消") } },
         )
     }
-    result?.let { RevisionResultDialog(it, onClose = { result = null }) }
+    result?.let { r ->
+        RevisionResultDialog(
+            r,
+            onClose = { result = null },
+            onBranch = if (r.conflict && lastApplyId != null) {
+                {
+                    val aid = lastApplyId!!
+                    result = null
+                    vm.applyAnnotation(novelId, aid, branchFromStale = true) { result = it }
+                }
+            } else null,
+        )
+    }
 }
 
 private fun highlight(text: String, query: String): AnnotatedString {

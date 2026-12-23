@@ -43,6 +43,8 @@ import com.myclaw.app.data.DreamingLogDto
 import com.myclaw.app.data.GrowthOverviewDto
 import com.myclaw.app.data.GrowthSnapshotDto
 import com.myclaw.app.data.QualityReportDto
+import com.myclaw.app.data.NovelWriteStatus
+import com.myclaw.app.data.WriteOutcome
 import com.myclaw.app.data.SkillTestAllResultDto
 import com.myclaw.app.data.SkillTestRunDto
 import kotlinx.coroutines.delay
@@ -190,16 +192,35 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
             .onSuccess { _annotations.value = it }
     }
 
-    /** 后台写完后轮询章节状态，结束或失败时自动停。 */
-    fun watchWriting(novelId: String, chapterId: String) = viewModelScope.launch {
+    /**
+     * 后台写完后按对应的 revision task 状态判成功/失败并自动停。
+     * 不看历史版本数量：已有 v1 的章节重写失败时，必须明确报失败。
+     */
+    fun watchWriting(novelId: String, chapterId: String, taskId: String? = null) = viewModelScope.launch {
         repeat(180) {
             delay(2000)
             val r = repo.chapterDetail(novelId, chapterId).getOrNull() ?: return@launch
             _chapter.value = r.chapter
             _versions.value = r.versions
-            if (r.chapter.status == "review" || r.chapter.status == "approved") {
+            if (taskId != null) {
+                val task = repo.revisionTask(novelId, taskId).getOrNull()
+                val outcome = NovelWriteStatus.judge(task)
+                if (outcome != WriteOutcome.RUNNING) {
+                    repo.chapters(novelId).onSuccess { _chapters.value = it }
+                    repo.annotations(novelId, chapterId).onSuccess { _annotations.value = it }
+                    _toast.tryEmit(NovelWriteStatus.message(task, r.versions.size))
+                    if (outcome == WriteOutcome.FAILED) {
+                        val detail = task?.error?.takeIf { it.isNotBlank() } ?: "未知原因"
+                        _toast.tryEmit("写作失败：$detail（旧正文和旧版本都还在）")
+                    }
+                    return@launch
+                }
+                return@repeat
+            }
+            // 兜底（旧服务端没返回 task_id 时）：章节回到非 writing 状态才停。
+            if (r.chapter.status != "writing" && r.chapter.status != "revising") {
                 repo.chapters(novelId).onSuccess { _chapters.value = it }
-                _toast.tryEmit(if (r.versions.isNotEmpty()) "这一章写好了" else "写作没成功，正文保持原样")
+                _toast.tryEmit("章节状态已更新，请刷新确认")
                 return@launch
             }
         }
@@ -315,10 +336,11 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
 
     fun writeChapter(id: String, cid: String) = viewModelScope.launch {
         repo.writeChapter(id, cid)
-            .onSuccess {
+            .onSuccess { accepted ->
                 _chapter.value = _chapter.value?.copy(status = "writing")
                 _toast.tryEmit("已交给 AI 创作")
-                watchWriting(id, cid)
+                // 用服务端返回的 revision task ID 跟踪本轮结果，不以历史版本数量判成功。
+                watchWriting(id, cid, accepted.taskId)
             }
             .onFailure { fail(it) }
     }
@@ -462,9 +484,9 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
         _busy.value = false
     }
 
-    fun analyzeResearch(novelId: String, rid: String) = viewModelScope.launch {
+    fun analyzeResearch(novelId: String, rid: String, legalConfirmed: Boolean = false) = viewModelScope.launch {
         _busy.value = true
-        repo.analyzeResearch(novelId, rid)
+        repo.analyzeResearch(novelId, rid, legalConfirmed)
             .onSuccess { r ->
                 _research.value = _research.value.map { if (it.id == rid) r.source else it }
                 loadPhase3(novelId)
@@ -472,6 +494,15 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
             }
             .onFailure { fail(it, "提炼失败") }
         _busy.value = false
+    }
+
+    fun confirmResearch(novelId: String, rid: String, note: String? = null) = viewModelScope.launch {
+        repo.confirmResearch(novelId, rid, note)
+            .onSuccess { s ->
+                _research.value = _research.value.map { if (it.id == rid) s else it }
+                _toast.tryEmit("已确认合法使用")
+            }
+            .onFailure { fail(it, "确认失败") }
     }
 
     fun deleteResearch(novelId: String, rid: String, approved: Boolean) = viewModelScope.launch {
@@ -649,10 +680,11 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     fun applyAnnotation(
         id: String,
         aid: String,
+        branchFromStale: Boolean = false,
         onResult: (RevisionResult) -> Unit,
     ) = viewModelScope.launch {
         _busy.value = true
-        repo.applyAnnotation(id, aid)
+        repo.applyAnnotation(id, aid, branchFromStale)
             .onSuccess { r ->
                 onResult(r)
                 loadChapter(id, _chapter.value?.id ?: "")

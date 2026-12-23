@@ -758,12 +758,16 @@ export function createHttpRoutes(svc, ctx) {
                     if (!v) return fail(res, 404, "要恢复的版本不存在"), true;
                     return send(res, 200, { version: v }), true;
                 }
-                /* AI 章节写作（异步：立即返回 task，前端轮询 chapter/revision 状态） */
+                /* AI 章节写作（异步：立即返回 revision task ID，前端按 task 状态判成功/失败） */
                 if (m === "POST" && /^\/api\/novels\/[^/]+\/chapters\/[^/]+\/write$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]), cid = decodeURIComponent(p.split("/")[5]);
                     if (!hasNovel(id)) return true;
-                    nv.writeChapter(id, cid).catch((e) => log(`[novel] write 未捕获: ${e.message}`));
-                    return send(res, 202, { ok: true, chapter_id: cid }), true;
+                    try {
+                        const started = nv.startWriteChapter(id, cid);
+                        return send(res, 202, { ok: true, chapter_id: cid, task_id: started.task_id, task: started.task }), true;
+                    } catch (e) {
+                        return fail(res, e.status || 500, e.message), true;
+                    }
                 }
 
                 /* 批注 */
@@ -778,7 +782,8 @@ export function createHttpRoutes(svc, ctx) {
                     if (!hasNovel(id)) return true;
                     let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                     if (!str(body.quote, 4000) || !str(body.opinion, 2000)) return fail(res, 400, "选中内容或意见为空"), true;
-                    return send(res, 201, { annotation: nv.createAnnotation(id, body) }), true;
+                    try { return send(res, 201, { annotation: nv.createAnnotation(id, body) }), true; }
+                    catch (e) { return fail(res, e.status || 400, e.message, e.code ? { code: e.code } : {}), true; }
                 }
                 mm = /^\/api\/novels\/([^/]+)\/annotations\/([^/]+)$/.exec(p);
                 if (mm) {
@@ -787,7 +792,7 @@ export function createHttpRoutes(svc, ctx) {
                     if (m === "PATCH") {
                         let body; try { body = await readJson(req); } catch (e) { return fail(res, 400, e.message), true; }
                         const status = str(body.status, 30);
-                        if (!["open", "applying", "applied", "accepted", "rejected", "failed"].includes(status)) return fail(res, 400, "无效的批注状态"), true;
+                        if (!["open", "applying", "applied", "accepted", "rejected", "failed", "conflict"].includes(status)) return fail(res, 400, "无效的批注状态"), true;
                         const a = ["accepted", "rejected"].includes(status)
                             ? nv.reviewAnnotation(id, aid, status)
                             : nv.updateAnnotation(id, aid, { status });
@@ -799,9 +804,17 @@ export function createHttpRoutes(svc, ctx) {
                 if (m === "POST" && /^\/api\/novels\/[^/]+\/annotations\/[^/]+\/apply$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]), aid = decodeURIComponent(p.split("/")[5]);
                     if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
                     try {
-                        const r = await nv.applyAnnotation(id, aid);
-                        return r.ok ? send(res, 200, r) : fail(res, 500, r.error), true;
+                        const r = await nv.applyAnnotation(id, aid, { branchFromStale: body?.branch_from_stale === true });
+                        if (r.ok) return send(res, 200, r), true;
+                        if (r.conflict) {
+                            return send(res, 409, {
+                                ok: false, conflict: true, code: "version_conflict", error: r.error,
+                                current_version_id: r.current_version_id, target_version_id: r.target_version_id,
+                            }), true;
+                        }
+                        return send(res, 422, { ok: false, code: r.code || "revision_failed", error: r.error, task_id: r.task_id || r.task?.id || null }), true;
                     } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
                 }
 
@@ -930,10 +943,21 @@ export function createHttpRoutes(svc, ctx) {
                         return send(res, 200, { ok: true }), true;
                     } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
                 }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/research\/[^/]+\/confirm$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]), rid = decodeURIComponent(p.split("/")[5]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const s = nv.confirmResearch(id, rid, { approved: body.approved === true, note: str(body.note, 300) });
+                        if (!s) return fail(res, 404, "研究资料不存在"), true;
+                        return send(res, 200, { source: s }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
+                }
                 if (m === "POST" && /^\/api\/novels\/[^/]+\/research\/[^/]+\/analyze$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]), rid = decodeURIComponent(p.split("/")[5]);
                     if (!hasNovel(id)) return true;
-                    try { return send(res, 200, await nv.analyzeResearch(id, rid)), true; }
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try { return send(res, 200, await nv.analyzeResearch(id, rid, { legalConfirmed: body.legal_confirmed === true, note: str(body.note, 300) })), true; }
                     catch (e) { return fail(res, e.status || 500, e.message, e.code ? { code: e.code } : {}), true; }
                 }
                 if (m === "GET" && /^\/api\/novels\/[^/]+\/techniques$/.test(p)) {

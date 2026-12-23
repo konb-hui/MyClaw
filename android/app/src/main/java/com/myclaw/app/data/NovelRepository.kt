@@ -1,7 +1,12 @@
 package com.myclaw.app.data
 
 import android.content.Context
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import retrofit2.HttpException
 
 /** 小说工作室数据仓库：统一把网络错误转成能在界面上直接显示的中文提示。 */
@@ -73,7 +78,28 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun patchAnnotation(id: String, aid: String, status: String) =
         safe { api.patchAnnotation(id, aid, AnnotationPatchRequest(status)).annotation }
     suspend fun deleteAnnotation(id: String, aid: String) = safe { api.deleteAnnotation(id, aid).ok }
-    suspend fun applyAnnotation(id: String, aid: String) = safe { api.applyAnnotation(id, aid) }
+    suspend fun applyAnnotation(id: String, aid: String, branchFromStale: Boolean = false) = try {
+        Result.success(api.applyAnnotation(id, aid, ApplyAnnotationRequest(branchFromStale)))
+    } catch (e: HttpException) {
+        // 409 版本冲突 / 422 安全闸拒收等：把服务端 JSON 解析成 RevisionResult，界面显示明确原因。
+        val bodyText = runCatching { e.response()?.errorBody()?.string() }.getOrNull()
+        val obj = runCatching { bodyText?.let { Json.parseToJsonElement(it).jsonObject } }.getOrNull()
+        if (obj != null && e.code() in 400..499) {
+            val code = obj["code"]?.jsonPrimitive?.contentOrNull
+            val err = obj["error"]?.jsonPrimitive?.contentOrNull
+            Result.success(
+                RevisionResult(
+                    ok = false,
+                    conflict = obj["conflict"]?.jsonPrimitive?.booleanOrNull == true || code == "version_conflict",
+                    code = code,
+                    error = err ?: "修改失败（${e.code()}）",
+                    taskId = obj["task_id"]?.jsonPrimitive?.contentOrNull,
+                    currentVersionId = obj["current_version_id"]?.jsonPrimitive?.contentOrNull,
+                    targetVersionId = obj["target_version_id"]?.jsonPrimitive?.contentOrNull,
+                )
+            )
+        } else Result.failure(IllegalStateException("服务器出错（${e.code()}）", e))
+    }
     suspend fun revisionTask(id: String, tid: String) = safe { api.revisionTask(id, tid).task }
     suspend fun events(id: String, after: Long = 0) = safe { api.events(id, after).events }
 
@@ -93,7 +119,10 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     /* ───────── Phase 3 ───────── */
     suspend fun researchList(id: String) = safe { api.research(id).sources }
     suspend fun addResearch(id: String, body: ResearchCreateRequest) = safe { api.addResearch(id, body).source }
-    suspend fun analyzeResearch(id: String, rid: String) = safe { api.analyzeResearch(id, rid) }
+    suspend fun analyzeResearch(id: String, rid: String, legalConfirmed: Boolean = false) =
+        safe { api.analyzeResearch(id, rid, AnalyzeResearchRequest(legalConfirmed)) }
+    suspend fun confirmResearch(id: String, rid: String, note: String? = null) =
+        safe { api.confirmResearch(id, rid, ConfirmResearchRequest(true, note)).source }
     suspend fun deleteResearch(id: String, rid: String, approved: Boolean) = safe { api.deleteResearch(id, rid, if (approved) 1 else 0).ok }
     suspend fun techniques(id: String) = safe { api.techniques(id).techniques }
     suspend fun addTechnique(id: String, body: TechniqueCreateRequest) = safe { api.addTechnique(id, body).technique }

@@ -340,11 +340,14 @@ export function getAnnotation(db, id, novelId) {
 
 export function createAnnotation(db, novelId, input) {
     const at = now(), id = newId();
+    const selStart = Number.isInteger(input.selection_start) ? input.selection_start : null;
+    const selEnd = Number.isInteger(input.selection_end) ? input.selection_end : null;
     db.prepare(`INSERT INTO novel_annotations
-        (id, novel_id, chapter_id, target_version_id, quote, anchor_before, anchor_after, paragraph_index, opinion, mode, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`)
+        (id, novel_id, chapter_id, target_version_id, quote, anchor_before, anchor_after, paragraph_index, selection_start, selection_end, opinion, mode, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`)
         .run(id, novelId, input.chapter_id, input.target_version_id || null, String(input.quote || "").slice(0, 4000),
             input.anchor_before || null, input.anchor_after || null, input.paragraph_index ?? null,
+            selStart, selEnd,
             String(input.opinion || "").slice(0, 2000), input.mode || "local", at, at);
     return getAnnotation(db, id, novelId);
 }
@@ -371,7 +374,8 @@ function rowToAnno(r) {
     return {
         id: r.id, novel_id: r.novel_id, chapter_id: r.chapter_id, target_version_id: r.target_version_id,
         quote: r.quote, anchor_before: r.anchor_before, anchor_after: r.anchor_after,
-        paragraph_index: r.paragraph_index, opinion: r.opinion, mode: r.mode, status: r.status,
+        paragraph_index: r.paragraph_index, selection_start: r.selection_start ?? null, selection_end: r.selection_end ?? null,
+        opinion: r.opinion, mode: r.mode, status: r.status,
         ai_result: ai, revision_task_id: r.revision_task_id, created_at: r.created_at, updated_at: r.updated_at,
     };
 }

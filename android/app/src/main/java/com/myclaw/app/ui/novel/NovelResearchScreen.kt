@@ -275,10 +275,17 @@ private fun ResearchCard(s: ResearchSourceDto, busy: Boolean, vm: NovelViewModel
         Text("${s.author ?: "作者未填"} · ${licenseLabel(s.licenseStatus)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         s.sourceUrl?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis) }
         s.rightsNote?.let { Text("授权说明：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        val needsLegalConfirm = s.licenseStatus == "unknown" && !s.legalConfirmed
+        if (needsLegalConfirm) {
+            Text("授权状态未确认：默认禁止 AI 分析内容，需要你明确确认合法使用后才能提炼。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("记录于 ${formatDayTime(s.createdAt)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.weight(1f))
-            TextButton(enabled = !busy, onClick = { vm.analyzeResearch(novelId, s.id) }) { Text("提炼技法") }
+            TextButton(enabled = !busy, onClick = {
+                if (needsLegalConfirm) vm.analyzeResearch(novelId, s.id, legalConfirmed = true)
+                else vm.analyzeResearch(novelId, s.id)
+            }) { Text(if (needsLegalConfirm) "确认合法使用并提炼" else "提炼技法") }
             IconButton(onClick = onDelete) { Text("删", color = MaterialTheme.colorScheme.error) }
         }
     }

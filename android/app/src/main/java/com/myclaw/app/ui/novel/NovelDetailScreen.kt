@@ -112,6 +112,7 @@ fun NovelDetailScreen(
     var showOutline by remember { mutableStateOf(false) }
     var showChapter by remember { mutableStateOf(false) }
     var resultDialog by remember { mutableStateOf<RevisionResult?>(null) }
+    var lastApplyId by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(novelId) {
         vm.openNovel(novelId)
@@ -301,7 +302,7 @@ fun NovelDetailScreen(
                             AnnotationCard(
                                 a = a,
                                 busy = busy,
-                                onApply = { vm.applyAnnotation(novelId, a.id) { resultDialog = it } },
+                                onApply = { lastApplyId = a.id; vm.applyAnnotation(novelId, a.id) { resultDialog = it } },
                                 onAccept = { vm.patchAnnotation(novelId, a.id, "accepted") },
                                 onReject = { vm.patchAnnotation(novelId, a.id, "rejected") },
                                 onDelete = { vm.deleteAnnotation(novelId, a.id) },
@@ -361,7 +362,19 @@ fun NovelDetailScreen(
     if (showRelation) RelationDialog(novelId, chars, vm, onClose = { showRelation = false })
     if (showOutline) OutlineDialog(novelId, vm, onClose = { showOutline = false })
     if (showChapter) ChapterDialog(novelId, outlines, vm, onClose = { showChapter = false }, onOpenReader = onRead)
-    resultDialog?.let { r -> RevisionResultDialog(r, onClose = { resultDialog = null }) }
+    resultDialog?.let { r ->
+        RevisionResultDialog(
+            r,
+            onClose = { resultDialog = null },
+            onBranch = if (r.conflict && lastApplyId != null) {
+                {
+                    val aid = lastApplyId!!
+                    resultDialog = null
+                    vm.applyAnnotation(novelId, aid, branchFromStale = true) { resultDialog = it }
+                }
+            } else null,
+        )
+    }
 }
 
 @Composable
@@ -399,7 +412,7 @@ internal fun AnnotationCard(
             Spacer(Modifier.width(6.dp))
             Text("${a.mode} · ${formatDayTime(a.createdAt)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.weight(1f))
-            if (a.status == "open" || a.status == "failed") {
+            if (a.status == "open" || a.status == "failed" || a.status == "conflict") {
                 TextButton(enabled = !busy, onClick = onApply) { Text("交给 AI") }
             }
             if (a.status == "applied" || a.status == "accepted") {
@@ -412,7 +425,7 @@ internal fun AnnotationCard(
 }
 
 @Composable
-internal fun RevisionResultDialog(r: RevisionResult, onClose: () -> Unit) {
+internal fun RevisionResultDialog(r: RevisionResult, onClose: () -> Unit, onBranch: (() -> Unit)? = null) {
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(if (r.ok) "修改完成" else "修改没成功") },
@@ -424,9 +437,17 @@ internal fun RevisionResultDialog(r: RevisionResult, onClose: () -> Unit) {
                 r.diff?.let { DiffBlock(it.added, it.removed) }
                 r.meta?.let { Text("AI 说明：${it.toString().take(400)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 if (r.ok) Text("可以在阅读器的「版本」里恢复旧版，或继续提新批注。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (r.conflict) Text("默认不会静默覆盖当前版本；你可以基于旧版本明确创建新分支。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
-        confirmButton = { TextButton(onClick = onClose) { Text("知道了") } },
+        confirmButton = {
+            Row {
+                if (r.conflict && onBranch != null) {
+                    TextButton(onClick = onBranch) { Text("基于旧版本创建新分支") }
+                }
+                TextButton(onClick = onClose) { Text("知道了") }
+            }
+        },
     )
 }
 

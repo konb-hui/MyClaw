@@ -130,6 +130,129 @@ export function activeSkillNames(db, novelId = null) {
     return [...seen].sort();
 }
 
+/* ───────────── 按任务挑选并读取启用 Skill 的实际内容 ───────────── */
+
+/** 各任务默认相关的内置 Skill（只挑相关的，不把全部 Skill 塞进 Prompt）。 */
+const TASK_SKILL_MAP = {
+    write: ["chapter-writer"],
+    local: ["dialogue-editor", "prose-editor"],
+    polish: ["prose-editor", "dialogue-editor"],
+    restructure: ["plot-architect", "novel-reviewer"],
+    custom: ["chapter-writer", "prose-editor"],
+    organize: ["novel-planner", "world-builder", "character-designer", "plot-architect"],
+    consistency: ["continuity-checker", "foreshadowing-tracker"],
+    research: ["novel-researcher"],
+};
+
+const CREATIVE_TASKS = new Set(["write", "local", "polish", "restructure", "custom"]);
+const TASK_KEYWORDS = {
+    write: /写章|章节创作|正文|写作|小说创作|章节/,
+    local: /局部|改写|段落|对话|句子/,
+    polish: /润色|文笔|语言|文风|修饰/,
+    restructure: /重构|大纲|结构|剧情/,
+    custom: /修改|改写|写作/,
+    organize: /企划|大纲|设定|人物|世界观|策划/,
+    consistency: /连贯|一致性|伏笔|审核|审稿/,
+    research: /研究|技法|资料|学习/,
+};
+
+export const SKILL_PROMPT_LIMITS = { maxSkills: 5, perSkillChars: 1600, totalChars: 5000 };
+
+function safeReadSkillFile(row) {
+    const candidates = [];
+    if (row.source_path && typeof row.source_path === "string") candidates.push(path.resolve(row.source_path));
+    try { candidates.push(path.join(skillDir(row.name), "SKILL.md")); } catch { /* 非法名字直接跳过 */ }
+    const root = path.resolve(skillHome()) + path.sep;
+    for (const file of candidates) {
+        if (!file.startsWith(root)) continue;
+        try {
+            const st = fs.statSync(file);
+            if (st.isFile() && st.size > 0) return fs.readFileSync(file, "utf-8");
+        } catch { /* 文件不存在则尝试下一个 */ }
+    }
+    return "";
+}
+
+function skillContentFromRow(row) {
+    const raw = safeReadSkillFile(row);
+    if (raw.trim()) return raw.trim();
+    // 文件不在时退回结构化 manifest，仍能把规则注入 Prompt；但不会凭空编造内容。
+    const m = uj(row.manifest, {}) || {};
+    const lines = [row.description || ""];
+    if (m.scenario) lines.push(`适用场景：${m.scenario}`);
+    if (Array.isArray(m.steps) && m.steps.length) lines.push("执行步骤：", ...m.steps.map((x, i) => `${i + 1}. ${x}`));
+    if (Array.isArray(m.rules) && m.rules.length) lines.push("检查规则：", ...m.rules.map((x) => `- ${x}`));
+    return lines.filter(Boolean).join("\n").trim();
+}
+
+function isSkillRelevant(row, task) {
+    const mapped = TASK_SKILL_MAP[task] || [];
+    if (mapped.includes(row.name)) return true;
+    const known = RECOMMENDED_SKILLS.some((s) => s.name === row.name);
+    if (known) return false;
+    const m = uj(row.manifest, {}) || {};
+    const tasks = Array.isArray(m.tasks) ? m.tasks : Array.isArray(m.task_types) ? m.task_types : null;
+    if (tasks) return tasks.includes(task);
+    const hay = `${row.name || ""} ${row.description || ""} ${m.scenario || ""}`;
+    const re = TASK_KEYWORDS[task];
+    if (re && re.test(hay)) return true;
+    return CREATIVE_TASKS.has(task);
+}
+
+/**
+ * 按当前任务挑选启用 Skill 并读取真实内容（SKILL.md 优先，manifest 兜底）。
+ * - 全局（novel_id NULL）与作品专属（novel_id = 当前作品）都支持；同名时作品专属优先。
+ * - 只注入与任务相关的 Skill，并限制数量与字符预算，避免把全部 Skill 无限塞进 Prompt。
+ */
+export function selectedSkillsForTask(db, novelId, task = "write") {
+    const rows = db.prepare(
+        "SELECT * FROM novel_skills WHERE enabled = 1 AND (novel_id IS NULL OR novel_id = ?)"
+    ).all(novelId || null);
+    const byName = new Map();
+    for (const r of rows) {
+        const prev = byName.get(r.name);
+        // 作品专属覆盖全局同名 Skill；全局仅在没有专属时保留。
+        if (!prev || (r.novel_id && !prev.novel_id)) byName.set(r.name, r);
+    }
+    const mappedOrder = TASK_SKILL_MAP[task] || [];
+    const candidates = [...byName.values()]
+        .filter((r) => isSkillRelevant(r, task))
+        .map((r) => ({
+            row: r,
+            rank: mappedOrder.includes(r.name) ? mappedOrder.indexOf(r.name) : mappedOrder.length + (r.novel_id ? 0 : 1),
+            content: skillContentFromRow(r),
+        }))
+        .filter((x) => x.content.length > 0)
+        .sort((a, b) => a.rank - b.rank || a.row.name.localeCompare(b.row.name));
+    const out = [];
+    let total = 0;
+    for (const c of candidates) {
+        if (out.length >= SKILL_PROMPT_LIMITS.maxSkills) break;
+        const content = c.content.slice(0, SKILL_PROMPT_LIMITS.perSkillChars);
+        if (total + content.length > SKILL_PROMPT_LIMITS.totalChars) continue;
+        total += content.length;
+        out.push({
+            name: c.row.name,
+            scope: c.row.novel_id ? "novel" : "global",
+            version: c.row.version || "",
+            description: c.row.description || "",
+            content,
+            source_path: c.row.source_path || null,
+        });
+    }
+    return out;
+}
+
+/** 渲染成 Prompt 段落（带全局/作品专属标记与实际规则内容）。 */
+export function skillsPromptSection(db, novelId, task = "write") {
+    const skills = selectedSkillsForTask(db, novelId, task);
+    if (!skills.length) return "";
+    return skills.map((s) => {
+        const label = s.scope === "novel" ? "作品专属" : "全局";
+        return `—— Skill「${s.name}」（${label}${s.version ? " v" + s.version : ""}）——\n${s.content}`;
+    }).join("\n\n");
+}
+
 export function installSkill(db, input = {}) {
     const name = safeName(input.name);
     if (!name) throw Object.assign(new Error("Skill 名称非法"), { status: 400 });
@@ -160,7 +283,9 @@ export function installSkill(db, input = {}) {
         novel_id: input.novel_id || null,
     };
     const row = tx(db, () => {
-        const cur = db.prepare("SELECT id FROM novel_skills WHERE name = ? AND (novel_id IS ? OR novel_id IS NULL)").get(name, record.novel_id);
+        const cur = record.novel_id
+            ? db.prepare("SELECT id FROM novel_skills WHERE name = ? AND novel_id = ?").get(name, record.novel_id)
+            : db.prepare("SELECT id FROM novel_skills WHERE name = ? AND novel_id IS NULL").get(name);
         const id = cur?.id || newId();
         db.prepare(`INSERT INTO novel_skills
             (id, novel_id, name, version, description, source, source_path, manifest, enabled, permission, approved, installed_at)
@@ -180,9 +305,10 @@ export function setSkillEnabled(db, id, enabled) {
     const r = db.prepare("SELECT * FROM novel_skills WHERE id = ?").get(id);
     if (!r) return null;
     db.prepare("UPDATE novel_skills SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, id);
-    const stillEnabled = db.prepare("SELECT 1 FROM novel_skills WHERE name = ? AND enabled = 1 LIMIT 1").get(r.name);
-    if (stillEnabled) {
-        if (r.permission !== "executable") writeSkillFile(r.name, { name: r.name, version: r.version, description: r.description, source: r.source, ...uj(r.manifest, {}) });
+    const enabledRows = db.prepare("SELECT * FROM novel_skills WHERE name = ? AND enabled = 1 ORDER BY novel_id IS NOT NULL DESC").all(r.name);
+    if (enabledRows.length) {
+        const active = enabledRows[0];
+        if (active.permission !== "executable") writeSkillFile(active.name, { name: active.name, version: active.version, description: active.description, source: active.source, ...uj(active.manifest, {}) });
     } else if (r.permission !== "executable") {
         removeSkillFile(r.name);
     }
@@ -193,8 +319,11 @@ export function uninstallSkill(db, id) {
     const r = db.prepare("SELECT * FROM novel_skills WHERE id = ?").get(id);
     if (!r) return false;
     db.prepare("DELETE FROM novel_skills WHERE id = ?").run(id);
-    const stillEnabled = db.prepare("SELECT 1 FROM novel_skills WHERE name = ? AND enabled = 1 LIMIT 1").get(r.name);
-    if (!stillEnabled && r.permission !== "executable") {
+    const enabledRows = db.prepare("SELECT * FROM novel_skills WHERE name = ? AND enabled = 1 ORDER BY novel_id IS NOT NULL DESC").all(r.name);
+    if (enabledRows.length) {
+        const active = enabledRows[0];
+        if (active.permission !== "executable") writeSkillFile(active.name, { name: active.name, version: active.version, description: active.description, source: active.source, ...uj(active.manifest, {}) });
+    } else if (r.permission !== "executable") {
         try { removeSkillFile(r.name); } catch { /* 文件已不在也算卸载成功 */ }
     }
     return true;
@@ -205,7 +334,7 @@ export function upgradeSkill(db, id) {
     if (!r) return null;
     const latest = RECOMMENDED_SKILLS.find((s) => s.name === r.name);
     if (!latest) return skillRow(r);
-    return installSkill(db, { name: r.name, version: latest.version, description: latest.description, source: "builtin" });
+    return installSkill(db, { name: r.name, novel_id: r.novel_id || null, version: latest.version, description: latest.description, source: "builtin" });
 }
 
 /* ───────────── 伏笔 / 时间线 ───────────── */

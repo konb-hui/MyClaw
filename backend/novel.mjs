@@ -178,9 +178,10 @@ ${String(discussion || "").slice(0, 12000)}`;
         return { bible, chars, outlines, cur, prevSummaries, excerpt };
     }
 
-    function contextText(novelId, chapterId) {
+    function contextText(novelId, chapterId, { task = "write" } = {}) {
         const c = buildContext(novelId, chapterId);
         const pick = (o, keys) => keys.map((k) => (o[k] ? `${k}：${typeof o[k] === "string" ? o[k] : JSON.stringify(o[k])}` : "")).filter(Boolean).join("\n");
+        const skillSection = nt.skillsPromptSection(db, novelId, task);
         return [
             "【小说企划（当前生效）】", pick(c.bible, ["基本信息", "核心创意", "世界观", "主线剧情", "叙事视角", "写作风格要求", "用户明确禁止的写作方向"]),
             "【人物档案】", c.chars.map((x) => `${x.name}（${x.role || "角色"}）：${JSON.stringify(x.profile)}`).join("\n"),
@@ -188,25 +189,33 @@ ${String(discussion || "").slice(0, 12000)}`;
             "【前文摘要】", c.prevSummaries.join("\n"),
             "【当前章节大纲】", c.cur?.outline || c.cur?.title || "（无）",
             "【正文最近片段（衔接用）】", c.excerpt || "（无）",
-            "【启用的小说 Skill】", nt.activeSkillNames(db, novelId).join("、") || "（无）",
+            "【已启用的小说 Skill（按本次任务筛选，必须遵守）】", skillSection || "（无）",
         ].join("\n");
     }
 
     /* ───────── AI 章节写作 ───────── */
-    async function writeChapter(novelId, chapterId, { signal } = {}) {
+    /** 创建写章任务并置章节为 writing；返回 task，供同步/异步两种入口复用。 */
+    function beginWriteChapter(novelId, chapterId) {
         const novel = ns.getNovel(db, novelId);
         const ch = ns.getChapter(db, chapterId, novelId);
         if (!novel || !ch) throw Object.assign(new Error("小说或章节不存在"), { status: 404 });
-
         const task = ns.createRevisionTask(db, novelId, chapterId, { mode: "write" });
         ns.updateChapter(db, chapterId, novelId, { status: "writing" });
         ns.updateRevisionTask(db, task.id, novelId, { status: "running", progress: 10 });
         emit("revision.started", novelId, { chapter_id: chapterId, task_id: task.id, kind: "write" });
+        return { novel, ch, task };
+    }
 
+    async function runWriteChapter(novelId, chapterId, task, prevStatus, { signal } = {}) {
+        const ch = ns.getChapter(db, chapterId, novelId);
+        if (!ch) {
+            ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: "章节不存在" });
+            return { ok: false, task_id: task.id, task: ns.getRevisionTask(db, task.id, novelId), error: "章节不存在" };
+        }
         const prompt = `请按下面的小说设定与章节大纲，写出这一章的正文。
-要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；不要复述本提示词；直接输出正文。
+要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；遵守下面列出的小说 Skill 规则；不要复述本提示词；直接输出正文。
 
-${contextText(novelId, chapterId)}
+${contextText(novelId, chapterId, { task: "write" })}
 【本章标题】${ch.title || "（无标题）"}
 【本章大纲】${ch.outline || "（无大纲，按主线合理推进）"}
 
@@ -216,6 +225,7 @@ ${contextText(novelId, chapterId)}
             const raw = await ai({ prompt, maxChars: 30000, signal });
             const cut = raw.indexOf("===AI_META===");
             const content = (cut >= 0 ? raw.slice(0, cut) : raw).trim();
+            if (!content) throw new Error("AI 返回的正文为空");
             let changeNote = null;
             if (cut >= 0) {
                 const metaRaw = raw.slice(cut + "===AI_META===".length).trim();
@@ -234,22 +244,70 @@ ${contextText(novelId, chapterId)}
             if (nv) ns.updateNovel(db, novelId, nv.user_id, { status: "writing" });
             nt.syncMeta(db, novelId, chapterId, ch.chapter_no, changeNote);
             emit("revision.completed", novelId, { chapter_id: chapterId, task_id: task.id, version_no: result.version_no });
-            return { ok: true, task, version: result };
+            return { ok: true, task_id: task.id, task: ns.getRevisionTask(db, task.id, novelId), version: result };
         } catch (e) {
-            // 失败保留已有正文/版本，章节回到 review 而不是卡在 writing。
-            ns.updateChapter(db, chapterId, novelId, { status: "review" });
+            // 失败保留旧版本/旧正文/current_version_id，并把章节恢复到写作前的状态（不误报成功）。
+            const hasVersion = !!ch.current_version_id;
+            const restore = prevStatus && prevStatus !== "writing" ? prevStatus : (hasVersion ? "review" : "outline");
+            ns.updateChapter(db, chapterId, novelId, { status: restore });
             ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: e.message || String(e) });
             emit("revision.failed", novelId, { chapter_id: chapterId, task_id: task.id, error: e.message });
             nl.captureFeedback(db, novelId, { kind: "ai_failure", chapter_id: chapterId, content: `AI 写章失败：${e.message || String(e)}` });
             log(`[novel] 章节写作失败 ${novelId}/${chapterId}: ${e.message}`);
-            return { ok: false, task: ns.getRevisionTask(db, task.id, novelId), error: e.message || String(e) };
+            return { ok: false, task_id: task.id, task: ns.getRevisionTask(db, task.id, novelId), error: e.message || String(e) };
         }
+    }
+
+    async function writeChapter(novelId, chapterId, { signal } = {}) {
+        const { task, ch } = beginWriteChapter(novelId, chapterId);
+        return await runWriteChapter(novelId, chapterId, task, ch.status, { signal });
+    }
+
+    /** HTTP 异步入口：立刻返回 revision task ID，后台继续跑；前端按 task 状态判成功/失败。 */
+    function startWriteChapter(novelId, chapterId) {
+        const { task, ch } = beginWriteChapter(novelId, chapterId);
+        runWriteChapter(novelId, chapterId, task, ch.status).catch((e) => {
+            log(`[novel] write 未捕获: ${e.message}`);
+            try {
+                ns.updateChapter(db, chapterId, novelId, { status: ch.current_version_id ? "review" : "outline" });
+                ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: e.message || String(e) });
+            } catch { /* 已尽力落失败态 */ }
+        });
+        return { task_id: task.id, task };
     }
 
     /* ───────── 批注 ───────── */
     const annotations = (novelId, chapterId) => ns.listAnnotations(db, novelId, { chapterId });
     const annotation = (novelId, id) => ns.getAnnotation(db, id, novelId);
-    const createAnnotation = (novelId, input) => ns.createAnnotation(db, novelId, input);
+    /** 新建批注：默认锁定到章节当前版本，校验目标版本归属，并保存选区起止位置。 */
+    const createAnnotation = (novelId, input = {}) => {
+        const ch = ns.getChapter(db, input.chapter_id, novelId);
+        if (!ch) throw Object.assign(new Error("章节不存在"), { status: 404 });
+        let targetVersionId = input.target_version_id || ch.current_version_id || null;
+        if (targetVersionId) {
+            const v = ns.getVersion(db, targetVersionId, novelId);
+            if (!v || v.chapter_id !== ch.id) throw Object.assign(new Error("目标版本不存在或不属于该章节"), { status: 400, code: "invalid_version" });
+        }
+        const quote = String(input.quote || "");
+        if (!quote.trim()) throw Object.assign(new Error("原文片段不能为空"), { status: 400 });
+        let selStart = Number.isInteger(input.selection_start) ? input.selection_start : null;
+        let selEnd = Number.isInteger(input.selection_end) ? input.selection_end : null;
+        if (selStart != null || selEnd != null) {
+            if (selStart == null || selEnd == null || selStart < 0 || selEnd <= selStart) {
+                throw Object.assign(new Error("选区起止位置不合法"), { status: 400, code: "invalid_selection" });
+            }
+            const target = targetVersionId ? ns.getVersion(db, targetVersionId, novelId) : null;
+            if (!target || target.content.slice(selStart, selEnd) !== quote) {
+                throw Object.assign(new Error("选区位置与原文片段不一致"), { status: 400, code: "invalid_selection" });
+            }
+        }
+        return ns.createAnnotation(db, novelId, {
+            ...input,
+            target_version_id: targetVersionId,
+            selection_start: selStart,
+            selection_end: selEnd,
+        });
+    };
     const updateAnnotation = (novelId, id, patch) => ns.updateAnnotation(db, id, novelId, patch);
     const deleteAnnotation = (novelId, id) => ns.deleteAnnotation(db, id, novelId);
     /** 用户对 AI 修改结果的接受/拒绝，进入学习反馈，不把单次意见升为永久规则。 */
@@ -266,26 +324,101 @@ ${contextText(novelId, chapterId)}
         return a;
     }
 
-    /** 稳定锚点定位：优先版本+段落序号，其次原文片段，最后前后文夹逼。 */
+    /* ───────── 选区定位（段落口径与 App 一致：忽略空行，只数非空段落） ───────── */
+
+    /** 把正文切成非空段落并记录字符偏移；空行不占段落序号。 */
+    function splitParagraphs(content) {
+        const text = String(content ?? "");
+        const out = [];
+        const re = /[^\n]+/g;
+        let m;
+        while ((m = re.exec(text))) {
+            const raw = m[0];
+            const trimmed = raw.trim();
+            if (!trimmed) continue;
+            const lead = raw.indexOf(trimmed);
+            const start = m.index + lead;
+            out.push({ index: out.length, start, end: start + trimmed.length, text: trimmed });
+        }
+        return out;
+    }
+
+    function findAllOccurrences(content, needle) {
+        const out = [];
+        if (!needle) return out;
+        let i = 0;
+        while ((i = content.indexOf(needle, i)) >= 0) {
+            out.push({ start: i, end: i + needle.length });
+            i += 1; // 允许重叠，保证重复文本都能被数出来
+        }
+        return out;
+    }
+
+    function paraIndexAt(paras, pos) {
+        for (const p of paras) if (pos >= p.start && pos < p.end) return p.index;
+        return -1;
+    }
+
+    /**
+     * 定位批注选区在目标版本正文中的准确起止位置。
+     * 1) 优先用保存的字符偏移（selection_start/selection_end）且原文完全一致；
+     * 2) 否则按原文片段匹配，并用段落序号 + 前后文锚点消歧；
+     * 3) 仍有多个候选（重复文本等）无法唯一确定 → 返回 null，调用方必须拒绝局部修改。
+     */
     function locate(content, anno) {
-        const paras = content.split(/\n+/);
-        if (Number.isInteger(anno.paragraph_index) && paras[anno.paragraph_index] != null && paras[anno.paragraph_index].includes(anno.quote)) {
-            return { start: content.indexOf(paras[anno.paragraph_index]), end: -1, para: anno.paragraph_index };
+        const s = String(content ?? "");
+        const quote = String(anno?.quote ?? "");
+        if (!quote.trim()) return null;
+        const paras = splitParagraphs(s);
+        const sl = anno?.selection_start, se = anno?.selection_end;
+        if (Number.isInteger(sl) && Number.isInteger(se) && sl >= 0 && se <= s.length && se > sl && s.slice(sl, se) === quote) {
+            return { start: sl, end: se, para: paraIndexAt(paras, sl), unique: true, method: "offset" };
         }
-        let start = content.indexOf(anno.quote);
-        if (start >= 0) return { start, end: start + anno.quote.length, para: -1 };
-        if (anno.anchor_before) {
-            const p = content.indexOf(anno.anchor_before);
-            if (p >= 0) {
-                const s = p + anno.anchor_before.length;
-                if (anno.anchor_after) {
-                    const e = content.indexOf(anno.anchor_after, s);
-                    if (e >= 0) return { start: s, end: e, para: -1 };
-                }
-                return { start: s, end: s + anno.quote.length, para: -1 };
-            }
+        let cands = findAllOccurrences(s, quote);
+        if (!cands.length) return null;
+        if (Number.isInteger(anno?.paragraph_index)) {
+            const para = paras[anno.paragraph_index];
+            if (!para) return null;
+            cands = cands.filter((c) => c.start >= para.start && c.end <= para.end);
+            if (!cands.length) return null;
         }
-        return null;
+        const before = typeof anno?.anchor_before === "string" && anno.anchor_before ? anno.anchor_before : "";
+        const after = typeof anno?.anchor_after === "string" && anno.anchor_after ? anno.anchor_after : "";
+        if (cands.length > 1 && (before || after)) {
+            const anchored = cands.filter((c) => (!before || s.slice(0, c.start).endsWith(before)) && (!after || s.slice(c.end).startsWith(after)));
+            if (anchored.length) cands = anchored;
+        }
+        if (cands.length !== 1) return null;
+        const c = cands[0];
+        return { start: c.start, end: c.end, para: paraIndexAt(paras, c.start), unique: true, method: "match" };
+    }
+
+    /** 局部修改安全校验：选区之外的正文必须逐字符保持原样，否则拒绝保存。 */
+    function validateLocalRewrite(beforeContent, newContent, loc) {
+        if (!loc || !loc.unique) return { ok: false, code: "selection_ambiguous", error: "无法唯一定位选区，已拒绝局部修改" };
+        if (typeof newContent !== "string" || !newContent.trim()) {
+            return { ok: false, code: "empty_result", error: "AI 返回的正文为空，已拒绝保存" };
+        }
+        const head = beforeContent.slice(0, loc.start);
+        const tail = beforeContent.slice(loc.end);
+        if (!newContent.startsWith(head)) {
+            return { ok: false, code: "outside_prefix_changed", error: "局部修改改动了选区之前的正文，已拒绝保存" };
+        }
+        if (!newContent.endsWith(tail)) {
+            return { ok: false, code: "outside_suffix_changed", error: "局部修改改动了选区之后的正文或遗漏了段落，已拒绝保存" };
+        }
+        if (newContent.length < head.length + tail.length) {
+            return { ok: false, code: "outside_deleted", error: "局部修改删除了选区之外的正文，已拒绝保存" };
+        }
+        const replacement = newContent.slice(head.length, newContent.length - tail.length);
+        if (!replacement.trim()) {
+            return { ok: false, code: "empty_replacement", error: "局部修改把选区改成了空白，已拒绝保存" };
+        }
+        const original = beforeContent.slice(loc.start, loc.end);
+        if (replacement === original) {
+            return { ok: false, code: "no_change", error: "AI 没有改动选中的内容，已拒绝保存" };
+        }
+        return { ok: true, replacement };
     }
 
     const MODE_INSTRUCTION = {
@@ -296,27 +429,53 @@ ${contextText(novelId, chapterId)}
     };
 
     /** 应用批注修改：生成新版本 + 差异 + AI 理由；绝不覆盖原稿。 */
-    async function applyAnnotation(novelId, annoId, { signal } = {}) {
+    async function applyAnnotation(novelId, annoId, { signal, branchFromStale = false } = {}) {
         const anno = ns.getAnnotation(db, annoId, novelId);
         if (!anno) throw Object.assign(new Error("批注不存在"), { status: 404 });
         const ch = ns.getChapter(db, anno.chapter_id, novelId);
         if (!ch) throw Object.assign(new Error("章节不存在"), { status: 404 });
-        const base = anno.target_version_id ? ns.getVersion(db, anno.target_version_id, novelId) : null;
         const current = ch.current_version_id ? ns.getVersion(db, ch.current_version_id, novelId) : null;
+        let base = null;
+        if (anno.target_version_id) {
+            base = ns.getVersion(db, anno.target_version_id, novelId);
+            if (!base) throw Object.assign(new Error("批注指向的目标版本不存在"), { status: 404, code: "invalid_version" });
+        }
         const target = base || current;
         if (!target) throw Object.assign(new Error("找不到目标版本"), { status: 404 });
+
+        // 旧版本批注冲突：目标版本已不是当前版本时，默认拒绝，绝不静默基于旧版本覆盖当前指针。
+        if (current && target.id !== current.id && !branchFromStale) {
+            const err = `目标版本已过期：批注基于 v${target.version_no}，章节当前已是 v${current.version_no}。请基于当前版本重新批注，或明确选择基于旧版本创建新分支。`;
+            ns.updateAnnotation(db, annoId, novelId, {
+                status: "conflict",
+                ai_result: { conflict: true, code: "version_conflict", message: err, target_version_id: target.id, current_version_id: current.id },
+            });
+            emit("revision.conflict", novelId, { chapter_id: ch.id, annotation_id: annoId, target_version_id: target.id, current_version_id: current.id });
+            return { ok: false, conflict: true, code: "version_conflict", error: err, target_version_id: target.id, current_version_id: current.id };
+        }
+
+        const loc = locate(target.content, anno);
+        if (anno.mode === "local" && !loc) {
+            const err = "无法唯一定位选区（原文片段重复出现、已变动或锚点不足），已拒绝局部修改";
+            ns.updateAnnotation(db, annoId, novelId, { status: "failed", ai_result: { error: err, code: "selection_ambiguous" } });
+            emit("revision.failed", novelId, { chapter_id: ch.id, annotation_id: annoId, code: "selection_ambiguous", error: err });
+            return { ok: false, code: "selection_ambiguous", error: err };
+        }
 
         const task = ns.createRevisionTask(db, novelId, ch.id, { annotationId: annoId, mode: anno.mode });
         ns.updateRevisionTask(db, task.id, novelId, { status: "running", progress: 10 });
         ns.updateAnnotation(db, annoId, novelId, { status: "applying", revision_task_id: task.id });
         emit("revision.started", novelId, { chapter_id: ch.id, task_id: task.id, annotation_id: annoId, kind: "revision" });
 
-        const loc = locate(target.content, anno);
+        const taskFor = anno.mode === "local" ? "local" : anno.mode === "polish" ? "polish" : anno.mode === "restructure" ? "restructure" : "custom";
+        const localRule = anno.mode === "local"
+            ? "【局部修改硬规则】只允许改写【选中的原文】这一处；必须输出修改后的完整正文，选区之外的每一个字符（包括标点、空行、段落顺序）必须原样保留，不得删除、缩写或改写。\n"
+            : "";
         const prompt = `你在修改一段小说正文。用户选中了一段并给出意见，请按要求修改。
 
-${contextText(novelId, ch.id)}
+${contextText(novelId, ch.id, { task: taskFor })}
 【修改模式】${anno.mode}：${MODE_INSTRUCTION[anno.mode] || MODE_INSTRUCTION.custom}
-【用户意见】${anno.opinion}
+${localRule}【用户意见】${anno.opinion}
 【选中的原文】
 ${anno.quote}
 【该段所在完整正文（供理解上下文）】
@@ -340,19 +499,20 @@ ${target.content.slice(0, 12000)}
                 ns.updateAnnotation(db, annoId, novelId, { status: "applied", ai_result: { plan: newContent, meta } });
                 ns.updateRevisionTask(db, task.id, novelId, { status: "done", progress: 100 });
                 emit("review.completed", novelId, { chapter_id: ch.id, task_id: task.id, plan: true });
-                return { ok: true, plan: newContent, meta, task };
+                return { ok: true, plan: newContent, meta, task, task_id: task.id };
             }
-            // 局部修改安全闸：AI 漏掉或改写了目标之外的段落时拒绝保存，原稿不动。
+            if (!newContent.trim()) {
+                throw Object.assign(new Error("AI 返回的正文为空，已拒绝保存"), { code: "empty_result" });
+            }
+            // 局部修改严格安全闸：选区之外逐字符必须和原稿一致，不靠段落保留率。
             if (anno.mode === "local") {
-                const oldParas = target.content.split(/\n+/).map((s) => s.trim()).filter(Boolean);
-                const others = loc?.para >= 0 ? oldParas.filter((_, i) => i !== loc.para) : [];
-                const kept = others.filter((p) => newContent.includes(p)).length;
-                if (others.length > 0 && kept < others.length * 0.8) {
-                    const err = "局部修改误改了选中段落之外的正文，已拒绝保存";
-                    ns.updateAnnotation(db, annoId, novelId, { status: "failed" });
-                    ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: err });
-                    emit("revision.failed", novelId, { chapter_id: ch.id, task_id: task.id, error: err });
-                    return { ok: false, error: err, task };
+                const verdict = validateLocalRewrite(target.content, newContent, loc);
+                if (!verdict.ok) {
+                    ns.updateAnnotation(db, annoId, novelId, { status: "failed", ai_result: { error: verdict.error, code: verdict.code, meta } });
+                    ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: verdict.error });
+                    emit("revision.failed", novelId, { chapter_id: ch.id, task_id: task.id, code: verdict.code, error: verdict.error });
+                    log(`[novel] 局部修改安全闸拒收 ${novelId}/${ch.id}: ${verdict.code}`);
+                    return { ok: false, code: verdict.code, error: verdict.error, task, task_id: task.id };
                 }
             }
             const diff = simpleDiff(target.content, newContent);
@@ -361,21 +521,24 @@ ${target.content.slice(0, 12000)}
                     content: newContent, source: anno.mode === "local" ? "ai_local" : anno.mode === "polish" ? "ai_polish" : "ai_restructure",
                     reason: `批注修改：${anno.opinion.slice(0, 80)}`,
                     parentVersionId: target.id, annotationId: annoId, taskId: task.id,
-                    changeNote: { meta, mode: anno.mode, quote: anno.quote },
+                    changeNote: {
+                        meta, mode: anno.mode, quote: anno.quote,
+                        ...(branchFromStale && base && current && base.id !== current.id ? { branch: true, branched_from_version_id: base.id, branched_from_version_no: base.version_no } : {}),
+                    },
                 });
-                ns.updateAnnotation(db, annoId, novelId, { status: "applied", ai_result: { version_id: v.id, meta, diff } });
+                ns.updateAnnotation(db, annoId, novelId, { status: "applied", ai_result: { version_id: v.id, meta, diff, branch: !!(branchFromStale && base && current && base.id !== current.id) } });
                 ns.updateRevisionTask(db, task.id, novelId, { status: "done", progress: 100, result_version_id: v.id });
                 return v;
             });
             emit("revision.completed", novelId, { chapter_id: ch.id, task_id: task.id, version_no: result.version_no });
-            return { ok: true, version: result, diff, meta, task };
+            return { ok: true, version: result, diff, meta, task, task_id: task.id };
         } catch (e) {
-            ns.updateAnnotation(db, annoId, novelId, { status: "failed" });
+            ns.updateAnnotation(db, annoId, novelId, { status: "failed", ai_result: { error: e.message || String(e), code: e.code || "failed" } });
             ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: e.message || String(e) });
             emit("revision.failed", novelId, { chapter_id: ch.id, task_id: task.id, error: e.message });
             nl.captureFeedback(db, novelId, { kind: "ai_failure", chapter_id: ch.id, content: `批注修改失败：${e.message || String(e)}` });
             log(`[novel] 批注修改失败 ${novelId}/${annoId}: ${e.message}`);
-            return { ok: false, error: e.message || String(e), task };
+            return { ok: false, code: e.code || "failed", error: e.message || String(e), task, task_id: task.id };
         }
     }
 
@@ -398,8 +561,9 @@ ${target.content.slice(0, 12000)}
     /* ───────── Phase 3：研究与学习 ───────── */
     const researchList = (novelId) => nl.listResearch(db, novelId);
     const addResearch = (novelId, input) => nl.addResearch(db, novelId, input);
+    const confirmResearch = (novelId, id, opts) => nl.confirmResearch(db, novelId, id, opts);
     const deleteResearch = (novelId, id, approved) => nl.deleteResearch(db, novelId, id, approved);
-    const analyzeResearch = (novelId, id) => nl.analyzeResearch(db, novelId, id, ai);
+    const analyzeResearch = (novelId, id, opts) => nl.analyzeResearch(db, novelId, id, ai, opts);
     const techniques = (novelId, category) => nl.listTechniques(db, novelId, category);
     const addTechnique = (novelId, input) => nl.addTechnique(db, novelId, input);
     const deleteTechnique = (novelId, id, approved) => nl.deleteTechnique(db, novelId, id, approved);
@@ -438,13 +602,13 @@ ${target.content.slice(0, 12000)}
         relations, saveRelation, removeRelation,
         outlines, saveOutline, removeOutline,
         chapters, chapter, createChapter, updateChapter, editChapter, archiveChapter,
-        versions, version, restoreVersion, writeChapter,
+        versions, version, restoreVersion, writeChapter, startWriteChapter,
         annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation, reviewAnnotation,
         skills, recommendedSkills, installSkill, toggleSkill, uninstallSkill, upgradeSkill,
         consistencyReports, consistencyCheck,
         foreshadows, addForeshadow, setForeshadowStatus,
         timeline, addTimelineEvent, summarize,
-        researchList, addResearch, deleteResearch, analyzeResearch,
+        researchList, addResearch, confirmResearch, deleteResearch, analyzeResearch,
         techniques, addTechnique, deleteTechnique,
         feedback, captureFeedback, learning, extractLearning, setLearningStatus, rollbackLearning,
         draftSkillImprovement, applySkillImprovement, runSkillTests, learningOverview,

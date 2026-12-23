@@ -104,7 +104,11 @@ interface NovelApi {
     suspend fun deleteAnnotation(@Path("id") id: String, @Path("aid") aid: String): SimpleNovelOk
 
     @POST("api/novels/{id}/annotations/{aid}/apply")
-    suspend fun applyAnnotation(@Path("id") id: String, @Path("aid") aid: String): RevisionResult
+    suspend fun applyAnnotation(
+        @Path("id") id: String,
+        @Path("aid") aid: String,
+        @Body body: ApplyAnnotationRequest = ApplyAnnotationRequest(),
+    ): RevisionResult
 
     /* 修改任务 */
     @GET("api/novels/{id}/revision-tasks/{tid}")
@@ -158,7 +162,14 @@ interface NovelApi {
 
     /* Phase 3：研究 / 技法卡 / 反馈 / 学习 */
     @POST("api/novels/{id}/research/{rid}/analyze")
-    suspend fun analyzeResearch(@Path("id") id: String, @Path("rid") rid: String): ResearchAnalyzeResponse
+    suspend fun analyzeResearch(
+        @Path("id") id: String,
+        @Path("rid") rid: String,
+        @Body body: AnalyzeResearchRequest = AnalyzeResearchRequest(),
+    ): ResearchAnalyzeResponse
+
+    @POST("api/novels/{id}/research/{rid}/confirm")
+    suspend fun confirmResearch(@Path("id") id: String, @Path("rid") rid: String, @Body body: ConfirmResearchRequest): ResearchConfirmResponse
 
     @DELETE("api/novels/{id}/research/{rid}")
     suspend fun deleteResearch(@Path("id") id: String, @Path("rid") rid: String, @Query("approved") approved: Int? = null): SimpleNovelOk

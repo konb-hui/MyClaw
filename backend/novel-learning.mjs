@@ -40,8 +40,27 @@ function researchRow(r) {
     return {
         id: r.id, novel_id: r.novel_id, name: r.name, author: r.author,
         source_url: r.source_url, license_status: r.license_status, rights_note: r.rights_note,
+        legal_confirmed: !!r.legal_confirmed,
         findings: uj(r.findings, {}), created_at: r.created_at,
     };
+}
+
+/** 递归收集 findings 里的所有文本字段，避免用嵌套对象/数组绕过 3000 字摘录限制。 */
+export function collectResearchText(value, out = []) {
+    if (typeof value === "string") out.push(value);
+    else if (Array.isArray(value)) for (const x of value) collectResearchText(x, out);
+    else if (value && typeof value === "object") {
+        for (const [k, v] of Object.entries(value)) {
+            // 只对值计数；键名不是摘录内容
+            void k;
+            collectResearchText(v, out);
+        }
+    }
+    return out;
+}
+
+export function researchTextLength(findings) {
+    return collectResearchText(findings).reduce((n, s) => n + s.length, 0);
 }
 
 export function listResearch(db, novelId) {
@@ -67,13 +86,30 @@ export function addResearch(db, novelId, input = {}) {
         合法摘录: excerpt || null,
         授权提示: licenseStatus === "unknown" ? "授权状态未确认，仅可记录元数据，勿分析受版权保护内容" : null,
     };
+    // 所有文本字段（含嵌套对象/数组）都计入 3000 字上限，不能只查顶层 excerpt。
+    if (researchTextLength(findings) > 3000) {
+        throw fail(403, "单次摘录不得超过 3000 字（含 findings 内所有文本字段）：研究中心只存合法摘录与结构化技法卡，不复制整本正文", "copyright_guard");
+    }
+    const legalConfirmed = input.legal_confirmed === true;
     const id = newId(), at = now();
     db.prepare(`INSERT INTO novel_research_sources
-        (id, novel_id, name, author, source_url, license_status, rights_note, findings, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, novel_id, name, author, source_url, license_status, rights_note, legal_confirmed, findings, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(id, novelId, name, input.author ? String(input.author).slice(0, 160) : null,
             input.source_url ? String(input.source_url).slice(0, 800) : null,
-            licenseStatus, input.rights_note ? String(input.rights_note).slice(0, 1000) : null, j(findings), at);
+            licenseStatus, input.rights_note ? String(input.rights_note).slice(0, 1000) : null,
+            legalConfirmed ? 1 : 0, j(findings), at);
+    return getResearch(db, novelId, id);
+}
+
+/** 用户明确确认这份资料的合法使用（授权不明时必须先确认，之后才允许 AI 分析）。 */
+export function confirmResearch(db, novelId, id, { approved = false, note = "" } = {}) {
+    if (!approved) throw fail(403, "确认合法使用需要你明确批准", "approval_required");
+    const row = db.prepare("SELECT * FROM novel_research_sources WHERE id = ? AND novel_id = ?").get(id, novelId);
+    if (!row) return null;
+    const extra = String(note || "").slice(0, 300);
+    const rights = [row.rights_note || "", extra ? `用户确认合法使用：${extra}` : "用户确认合法使用"].filter(Boolean).join("；").slice(-1000);
+    db.prepare("UPDATE novel_research_sources SET legal_confirmed = 1, rights_note = ? WHERE id = ? AND novel_id = ?").run(rights, id, novelId);
     return getResearch(db, novelId, id);
 }
 
@@ -83,9 +119,17 @@ export function deleteResearch(db, novelId, id, approved = false) {
 }
 
 /** 从合法资料提炼技法卡；只输出结构化技法，不复制原文。 */
-export async function analyzeResearch(db, novelId, sourceId, ai) {
-    const s = getResearch(db, novelId, sourceId);
+export async function analyzeResearch(db, novelId, sourceId, ai, opts = {}) {
+    let s = getResearch(db, novelId, sourceId);
     if (!s) throw fail(404, "研究资料不存在");
+    // 授权不明时后端硬拦截：默认禁止分析内容，用户明确确认后才能继续。
+    if (s.license_status === "unknown" && !s.legal_confirmed) {
+        if (opts.legalConfirmed === true) {
+            s = confirmResearch(db, novelId, sourceId, { approved: true, note: opts.note || "分析前由用户确认" });
+        } else {
+            throw fail(403, "这份资料授权状态未确认，默认禁止 AI 分析内容；请先由用户确认合法使用后再分析", "rights_unconfirmed");
+        }
+    }
     const f = s.findings || {};
     const excerpt = String(f.合法摘录 || f.excerpt || "").slice(0, 3000);
     const prompt = `你是小说技法研究员。只研究合法可用资料，只提炼可迁移的写作方法，不复制或改述具体情节与原文，不把任何在世作者的独特文风作为仿写目标。

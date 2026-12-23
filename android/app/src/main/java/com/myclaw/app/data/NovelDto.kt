@@ -135,7 +135,12 @@ data class VersionDto(
 @Serializable data class VersionsResponse(val versions: List<VersionDto> = emptyList())
 @Serializable data class VersionResponse(val version: VersionDto)
 @Serializable data class RestoreRequest(@SerialName("version_id") val versionId: String)
-@Serializable data class WriteAccepted(val ok: Boolean = true, @SerialName("chapter_id") val chapterId: String)
+@Serializable data class WriteAccepted(
+    val ok: Boolean = true,
+    @SerialName("chapter_id") val chapterId: String,
+    @SerialName("task_id") val taskId: String? = null,
+    val task: RevisionTaskDto? = null,
+)
 
 /* ───────────── 批注 / 修改 ───────────── */
 
@@ -149,6 +154,8 @@ data class AnnotationDto(
     @SerialName("anchor_before") val anchorBefore: String? = null,
     @SerialName("anchor_after") val anchorAfter: String? = null,
     @SerialName("paragraph_index") val paragraphIndex: Int? = null,
+    @SerialName("selection_start") val selectionStart: Int? = null,
+    @SerialName("selection_end") val selectionEnd: Int? = null,
     val opinion: String,
     val mode: String = "local",
     val status: String = "open",
@@ -167,9 +174,12 @@ data class AnnotationCreateRequest(
     @SerialName("anchor_before") val anchorBefore: String? = null,
     @SerialName("anchor_after") val anchorAfter: String? = null,
     @SerialName("paragraph_index") val paragraphIndex: Int? = null,
+    @SerialName("selection_start") val selectionStart: Int? = null,
+    @SerialName("selection_end") val selectionEnd: Int? = null,
 )
 
 @Serializable data class AnnotationPatchRequest(val status: String)
+@Serializable data class ApplyAnnotationRequest(@SerialName("branch_from_stale") val branchFromStale: Boolean = false)
 @Serializable data class AnnotationsResponse(val annotations: List<AnnotationDto> = emptyList())
 @Serializable data class AnnotationResponse(val annotation: AnnotationDto)
 @Serializable data class DiffDto(val added: List<String> = emptyList(), val removed: List<String> = emptyList())
@@ -182,7 +192,12 @@ data class RevisionResult(
     val meta: JsonElement? = null,
     val plan: String? = null,
     val task: RevisionTaskDto? = null,
+    @SerialName("task_id") val taskId: String? = null,
+    val conflict: Boolean = false,
+    val code: String? = null,
     val error: String? = null,
+    @SerialName("current_version_id") val currentVersionId: String? = null,
+    @SerialName("target_version_id") val targetVersionId: String? = null,
 )
 
 @Serializable
@@ -399,6 +414,7 @@ data class ResearchSourceDto(
     @SerialName("source_url") val sourceUrl: String? = null,
     @SerialName("license_status") val licenseStatus: String = "unknown",
     @SerialName("rights_note") val rightsNote: String? = null,
+    @SerialName("legal_confirmed") val legalConfirmed: Boolean = false,
     val findings: JsonElement? = null,
     @SerialName("created_at") val createdAt: Long = 0,
 )
@@ -524,3 +540,11 @@ data class GrowthSnapshotDto(
 )
 @Serializable data class GrowthResponse(val overview: GrowthOverviewDto = GrowthOverviewDto(), val snapshots: List<GrowthSnapshotDto> = emptyList())
 @Serializable data class GrowthSnapshotResponse(val snapshot: GrowthSnapshotDto)
+
+
+@Serializable data class AnalyzeResearchRequest(
+    @SerialName("legal_confirmed") val legalConfirmed: Boolean = false,
+    val note: String? = null,
+)
+@Serializable data class ConfirmResearchRequest(val approved: Boolean = true, val note: String? = null)
+@Serializable data class ResearchConfirmResponse(val source: ResearchSourceDto)

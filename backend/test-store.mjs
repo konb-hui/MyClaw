@@ -3,6 +3,7 @@
  * 跑：node myclaw/test-store.mjs
  */
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -21,7 +22,9 @@ const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").a
 for (const t of ["devices", "auth_tokens", "conversations", "messages", "tasks", "task_events", "notification_events", "outbox_events", "audit_log", "login_attempts"]) {
     ok(`表 ${t} 存在`, tables.includes(t));
 }
-ok("schema_version=5", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "5");
+ok("schema_version=6", db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "6");
+ok("novel_annotations 有 selection_start/selection_end 列", (() => { const c = db.prepare("PRAGMA table_info(novel_annotations)").all().map((x) => x.name); return c.includes("selection_start") && c.includes("selection_end"); })());
+ok("novel_research_sources 有 legal_confirmed 列", db.prepare("PRAGMA table_info(novel_research_sources)").all().some((c) => c.name === "legal_confirmed"));
 ok("messages 有 status 列", db.prepare("PRAGMA table_info(messages)").all().some((c) => c.name === "status"));
 ok("tasks 有 user_id 列", db.prepare("PRAGMA table_info(tasks)").all().some((c) => c.name === "user_id"));
 ok("(task_id,seq) 唯一索引", db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_task_events_unique'").get() !== undefined);
@@ -137,6 +140,34 @@ ok("启动恢复把 pending 消息标 failed", rec2.messages >= 1 && store.getMe
 
 console.log("== 审计 ==");
 ok("审计有记录", store.listAudit(db).some((r) => r.action === "login_failed"));
+
+console.log("== v5→v6 向前兼容迁移 ==");
+{
+    const oldPath = path.join(dir, "old-v5.db");
+    const raw = new DatabaseSync(oldPath);
+    raw.exec("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    raw.exec("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')");
+    raw.exec(`CREATE TABLE novel_annotations (
+        id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, chapter_id TEXT NOT NULL, target_version_id TEXT,
+        quote TEXT NOT NULL, anchor_before TEXT, anchor_after TEXT, paragraph_index INTEGER,
+        opinion TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'local', status TEXT NOT NULL DEFAULT 'open',
+        ai_result TEXT, revision_task_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    raw.exec("INSERT INTO novel_annotations (id, novel_id, chapter_id, quote, opinion, created_at, updated_at) VALUES ('a1','n1','c1','旧批注原文','意见',1,1)");
+    raw.exec(`CREATE TABLE novel_research_sources (
+        id TEXT PRIMARY KEY, novel_id TEXT NOT NULL, name TEXT NOT NULL, author TEXT, source_url TEXT,
+        license_status TEXT NOT NULL DEFAULT 'unknown', rights_note TEXT, findings TEXT, created_at INTEGER NOT NULL)`);
+    raw.exec("INSERT INTO novel_research_sources (id, novel_id, name, license_status, created_at) VALUES ('r1','n1','旧资料','public_domain',1)");
+    raw.close();
+    const migrated = openDb(oldPath, { log: () => {} });
+    const ac = migrated.prepare("PRAGMA table_info(novel_annotations)").all().map((x) => x.name);
+    ok("迁移后批注表补齐 selection 列", ac.includes("selection_start") && ac.includes("selection_end"));
+    ok("迁移保留旧批注数据", migrated.prepare("SELECT quote FROM novel_annotations WHERE id='a1'").get().quote === "旧批注原文");
+    const rc = migrated.prepare("PRAGMA table_info(novel_research_sources)").all().map((x) => x.name);
+    ok("迁移后研究资料表补齐 legal_confirmed", rc.includes("legal_confirmed"));
+    ok("迁移保留旧资料数据且默认未确认", migrated.prepare("SELECT name, legal_confirmed FROM novel_research_sources WHERE id='r1'").get().legal_confirmed === 0);
+    ok("迁移后 schema_version=6", migrated.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value === "6");
+    migrated.close();
+}
 
 console.log(`\n全部通过：${pass} 项  (临时库 ${dbPath})`);
 db.close();

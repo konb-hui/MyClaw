@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -264,6 +264,8 @@ CREATE TABLE IF NOT EXISTS novel_annotations (
     anchor_before   TEXT,                        -- 前文锚点
     anchor_after    TEXT,                        -- 后文锚点
     paragraph_index INTEGER,                     -- 段落序号（辅助锚点）
+    selection_start INTEGER,                     -- 在目标版本正文中的起止位置（字符偏移，可为空兼容旧批注）
+    selection_end   INTEGER,
     opinion         TEXT NOT NULL,               -- 用户意见/修改要求
     mode            TEXT NOT NULL DEFAULT 'local', -- local | polish | restructure | custom
     status          TEXT NOT NULL DEFAULT 'open', -- open | applying | applied | rejected | failed
@@ -317,6 +319,7 @@ CREATE TABLE IF NOT EXISTS novel_research_sources (
     source_url      TEXT,
     license_status  TEXT NOT NULL DEFAULT 'unknown', -- public_domain | licensed | user_provided | fair_use | unknown
     rights_note     TEXT,
+    legal_confirmed INTEGER NOT NULL DEFAULT 0,  -- 授权不明时，用户是否已明确确认合法使用
     findings        TEXT,                        -- 结构化技法卡 JSON（不复制原文）
     created_at      INTEGER NOT NULL
 );
@@ -505,6 +508,15 @@ export function openDb(dbPath, { log = () => {} } = {}) {
 
 /** v1 → v5：消息状态、任务归属、Novel Studio、连贯性、Phase 4 持续成长。 */
 function migrate(db, from, log) {
+    if (from < 6) {
+        // v5→v6：批注保存选区精确偏移；研究资料记录「用户已确认合法使用」。只加列，不改旧数据。
+        const annoCols = db.prepare("PRAGMA table_info(novel_annotations)").all().map((r) => r.name);
+        if (!annoCols.includes("selection_start")) db.exec("ALTER TABLE novel_annotations ADD COLUMN selection_start INTEGER");
+        if (!annoCols.includes("selection_end")) db.exec("ALTER TABLE novel_annotations ADD COLUMN selection_end INTEGER");
+        const resCols = db.prepare("PRAGMA table_info(novel_research_sources)").all().map((r) => r.name);
+        if (!resCols.includes("legal_confirmed")) db.exec("ALTER TABLE novel_research_sources ADD COLUMN legal_confirmed INTEGER NOT NULL DEFAULT 0");
+        log("[myclaw] 迁移 v5→v6：批注选区偏移 / 研究资料合法使用确认（只加列，不动现有数据）");
+    }
     if (from < 5) {
         // Phase 4 六张表由 SCHEMA_SQL 的 CREATE TABLE IF NOT EXISTS 补齐，无旧数据需要回填。
         log("[myclaw] 迁移 v4→v5：质量评估 / Skill 自测 / 模型对比 / Dreaming / 成长快照表已就位（未动现有数据）");

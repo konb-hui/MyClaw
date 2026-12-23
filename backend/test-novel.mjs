@@ -3,6 +3,7 @@
  * 重点验证任务书第 17 部分的：新建/持久化、企划版本、章节、写作、批注、局部修改、版本恢复。
  */
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +16,11 @@ const dbPath = path.join(dir, "test.db");
 const events = [];
 
 let aiReply = "";
+let lastPrompt = "";
+const aiCalls = [];
 const fakeAi = async ({ prompt }) => {
+    lastPrompt = prompt;
+    aiCalls.push(prompt);
     if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");
     if (prompt.includes("连贯性审查员")) return JSON.stringify([
         { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
@@ -285,6 +290,314 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.equal(nv.growthSnapshots(novelId).length, 1);
     assert.equal(nv.saveGrowthSnapshot(novelId).id, snap.id); // 一分钟内不重复打点
     console.log("  ok 长期成长总览 + 快照去重");
+
+    // 9l. P0 局部修改安全闸：半句选区 / 空行分段 / 重复文本 / 段落顺序 / 漏段 / 空返回
+    let lastLocal = null;
+    function makeLocalCase(title, content, quote, opts = {}) {
+        const c = nv.createChapter(novelId, { title, outline: "局部修改安全闸测试" });
+        const v = nv.editChapter(novelId, c.id, content);
+        const from = opts.from ?? 0;
+        const start = opts.start ?? content.indexOf(quote, from);
+        assert.ok(start >= 0, "测试正文里必须有 quote");
+        const input = {
+            chapter_id: c.id, target_version_id: v.id, quote, opinion: "改一下", mode: "local",
+            anchor_before: opts.noAnchors ? null : content.slice(Math.max(0, start - 24), start),
+            anchor_after: opts.noAnchors ? null : content.slice(start + quote.length, Math.min(content.length, start + quote.length + 24)),
+        };
+        if (!opts.omitOffsets) { input.selection_start = start; input.selection_end = start + quote.length; }
+        if (opts.paragraph_index !== undefined) input.paragraph_index = opts.paragraph_index;
+        const a = nv.createAnnotation(novelId, input);
+        lastLocal = { c, v, a, start };
+        return lastLocal;
+    }
+    async function expectLocalReject(title, content, quote, aiOutput, expectedCode, opts = {}) {
+        const { c, v, a } = makeLocalCase(title, content, quote, opts);
+        const before = nv.versions(novelId, c.id).length;
+        const curBefore = nv.chapter(novelId, c.id).current_version_id;
+        aiReply = aiOutput;
+        const r = await nv.applyAnnotation(novelId, a.id);
+        assert.equal(r.ok, false, title + " 应被拒绝");
+        if (expectedCode) assert.equal(r.code, expectedCode, title + " code");
+        assert.equal(nv.versions(novelId, c.id).length, before, title + " 不得生成新版本");
+        assert.equal(nv.chapter(novelId, c.id).current_version_id, curBefore, title + " 当前版本指针不得变");
+        assert.equal(nv.version(novelId, v.id).content, content, title + " 原稿不得被改");
+        assert.equal(nv.annotation(novelId, a.id).status, "failed", title + " 批注应标失败");
+    }
+
+    // 选中半句话：quote 只是段落中的一小节，仍能准确定位并保存起止偏移
+    const halfBase = "第一段：他慢慢推开了门，屋里很暗。\n\n\n第二段：桌上放着一把旧钥匙。\n\n第三段：窗外下着雨。";
+    const half = makeLocalCase("半句选区", halfBase, "推开了门");
+    assert.equal(half.a.quote, "推开了门");
+    assert.equal(half.a.selection_start, half.start);
+    assert.equal(half.a.selection_end, half.start + "推开了门".length);
+    assert.equal(halfBase.substring(half.a.selection_start, half.a.selection_end), "推开了门");
+    assert.ok(half.a.anchor_before && half.a.anchor_after);
+    const halfExpected = halfBase.replace("推开了门", "轻轻推开了门");
+    aiReply = halfExpected + "\n===AI_META===\n{}";
+    const halfRes = await nv.applyAnnotation(novelId, half.a.id);
+    assert.equal(halfRes.ok, true, "选中半句应能成功：" + (halfRes.error || ""));
+    assert.equal(halfRes.version.source, "ai_local");
+    assert.equal(halfRes.version.content, halfExpected);
+    assert.equal(nv.annotation(novelId, half.a.id).status, "applied");
+    console.log("  ok 局部修改：选中半句话可定位、保存起止位置并成功");
+
+    // 空行分段：段落序号按非空段计算，偏移不把空行算错
+    const blankContent = "开头一段。\n\n\n\n中间：门上挂着一把旧铜锁。\n\n结尾一段。";
+    const blankStart = blankContent.indexOf("旧铜锁");
+    const blankExpected = blankContent.replace("旧铜锁", "生锈的旧铜锁");
+    const blankCase = makeLocalCase("空行分段选区", blankContent, "旧铜锁", { paragraph_index: 1 });
+    aiReply = blankExpected + "\n===AI_META===\n{}";
+    const blankRes = await nv.applyAnnotation(novelId, blankCase.a.id);
+    assert.equal(blankRes.ok, true, "空行分段应能定位成功：" + (blankRes.error || ""));
+    assert.equal(blankRes.version.content, blankExpected);
+    assert.equal(blankRes.version.content.indexOf("生锈的旧铜锁"), blankStart);
+    console.log("  ok 局部修改：空行分段段落序号一致");
+
+    // 模型遗漏其他段落 → 拒绝
+    await expectLocalReject("漏段", halfBase, "推开了门",
+        "第一段：他慢慢推开了门，屋里很暗。\n===AI_META===\n{}", "outside_suffix_changed");
+    // 模型改写选区之外的正文 → 拒绝
+    await expectLocalReject("改选区外", halfBase, "推开了门",
+        halfBase.replace("推开了门", "轻轻推开了门").replace("窗外下着雨", "窗外下起雪") + "\n===AI_META===\n{}",
+        "outside_suffix_changed");
+    // 段落顺序变化 → 拒绝
+    await expectLocalReject("段落乱序", halfBase, "推开了门",
+        "第三段：窗外下着雨。\n\n第二段：桌上放着一把旧钥匙。\n\n第一段：他慢慢轻轻推开了门，屋里很暗。\n===AI_META===\n{}",
+        "outside_prefix_changed");
+    // 返回空正文 → 拒绝
+    await expectLocalReject("空返回", halfBase, "推开了门", "   \n===AI_META===\n{}", "empty_result");
+    // 不再靠 80% 段落保留率：9 段其余只保留 8 段（>80%）也必须拒绝
+    const tenParas = Array.from({ length: 10 }, (_, i) => `第${i + 1}段：这里是第${i + 1}段的内容，不能丢。`).join("\n\n");
+    const kept8 = tenParas.split("\n\n").slice(0, 9).map((x, i) => i === 0 ? x.replace("这里是", "这里是改过的") : x).join("\n\n");
+    await expectLocalReject("保留率陷阱", tenParas, "第1段的内容", kept8 + "\n===AI_META===\n{}", "outside_suffix_changed");
+
+    // 重复文本：没有偏移/段落信息时无法唯一定位 → 拒绝且不调用 AI
+    const dupContent = "第一段：门开了。\n\n第二段：门开了。";
+    const dupCase = makeLocalCase("重复文本歧义", dupContent, "门开了", { omitOffsets: true, noAnchors: true, start: 0 });
+    const aiCountBeforeDup = aiCalls.length;
+    aiReply = dupContent.replace("门开了", "门缓缓开了") + "\n===AI_META===\n{}";
+    const dupRes = await nv.applyAnnotation(novelId, dupCase.a.id);
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.code, "selection_ambiguous");
+    assert.equal(aiCalls.length, aiCountBeforeDup, "定位歧义时不得调用 AI");
+    // 带准确偏移则能区分第二处重复文本
+    const dup2 = makeLocalCase("重复文本偏移", dupContent, "门开了", { start: dupContent.lastIndexOf("门开了"), paragraph_index: 1 });
+    aiReply = "第一段：门开了。\n\n第二段：门缓缓开了。\n===AI_META===\n{}";
+    const dup2Res = await nv.applyAnnotation(novelId, dup2.a.id);
+    assert.equal(dup2Res.ok, true, "带准确偏移应能定位第二处：" + (dup2Res.error || ""));
+    assert.equal(dup2Res.version.content, "第一段：门开了。\n\n第二段：门缓缓开了。");
+    // 选区起止与原文片段不一致时创建批注直接拒绝
+    assert.throws(() => nv.createAnnotation(novelId, {
+        chapter_id: dup2.c.id, quote: "门开了", opinion: "x", mode: "local", selection_start: 0, selection_end: 1,
+    }), /不一致|不合法/);
+    console.log("  ok 局部修改：漏段/乱序/改选区外/空返回/80%陷阱/重复文本全部按规则拒绝");
+
+    // 9m. P0 写作真正注入已启用 Skill 内容（按任务挑选、停用不注入、安装/停用/卸载文件状态）
+    const cwSkillId = nv.skills().find((x) => x.name === "chapter-writer").id;
+    const cwFile = path.join(process.env.MYCLAW_NOVEL_SKILLS_HOME, "chapter-writer", "SKILL.md");
+    assert.ok(fs.existsSync(cwFile), "启用中的 chapter-writer 应落有 SKILL.md");
+    const nvResSkill = nv.installSkill({ name: "novel-researcher" });
+    assert.ok(fs.existsSync(path.join(process.env.MYCLAW_NOVEL_SKILLS_HOME, "novel-researcher", "SKILL.md")));
+    const chSk1 = nv.createChapter(novelId, { title: "Skill 注入测试 1", outline: "写章时应用 Skill 规则" });
+    aiReply = "Skill 测试正文一。\n===AI_META===\n{}";
+    const wSk1 = await nv.writeChapter(novelId, chSk1.id);
+    assert.equal(wSk1.ok, true);
+    assert.ok(lastPrompt.includes("【已启用的小说 Skill（按本次任务筛选，必须遵守）】"));
+    assert.ok(lastPrompt.includes("chapter-writer") && lastPrompt.includes("不塞整本小说"), "实际 SKILL.md 的规则必须进入 Prompt");
+    assert.ok(!lastPrompt.includes("novel-researcher") && !lastPrompt.includes("不仿写在世作者独特文风"), "写章任务不应注入不相关 Skill");
+    // 停用：文件应移除，Prompt 不再注入
+    nv.toggleSkill(cwSkillId, false);
+    assert.ok(!fs.existsSync(cwFile), "停用后 SKILL.md 应移除");
+    const chSk2 = nv.createChapter(novelId, { title: "Skill 注入测试 2", outline: "停用后" });
+    aiReply = "Skill 测试正文二。\n===AI_META===\n{}";
+    const wSk2 = await nv.writeChapter(novelId, chSk2.id);
+    assert.equal(wSk2.ok, true);
+    assert.ok(!lastPrompt.includes("chapter-writer") && !lastPrompt.includes("不塞整本小说"), "停用后不得继续注入");
+    // 重新启用：文件恢复，Prompt 重新注入
+    nv.toggleSkill(cwSkillId, true);
+    assert.ok(fs.existsSync(cwFile), "重新启用后 SKILL.md 应恢复");
+    const chSk3 = nv.createChapter(novelId, { title: "Skill 注入测试 3", outline: "重新启用" });
+    aiReply = "Skill 测试正文三。\n===AI_META===\n{}";
+    await nv.writeChapter(novelId, chSk3.id);
+    assert.ok(lastPrompt.includes("chapter-writer") && lastPrompt.includes("不塞整本小说"));
+    // 卸载：文件移除且不再注入
+    nv.uninstallSkill(cwSkillId);
+    assert.ok(!fs.existsSync(cwFile), "卸载后 SKILL.md 应移除");
+    const chSk4 = nv.createChapter(novelId, { title: "Skill 注入测试 4", outline: "卸载后" });
+    aiReply = "Skill 测试正文四。\n===AI_META===\n{}";
+    await nv.writeChapter(novelId, chSk4.id);
+    assert.ok(!lastPrompt.includes("chapter-writer"), "卸载后不得继续注入");
+    // 全局 vs 作品专属：同名时作品专属优先，取消后回到全局
+    nv.installSkill({ name: "chapter-writer" }); // 恢复供后续测试使用
+    nv.uninstallSkill(nvResSkill.id);
+    const gStyle = nv.installSkill({ name: "style-guide", description: "文风规则", manifest: { description: "全局文风", scenario: "写章", steps: ["用短句"], rules: ["全局规则ALPHA"] } });
+    const nStyle = nv.installSkill({ name: "style-guide", novel_id: novelId, description: "本作文风", manifest: { description: "作品专属文风", scenario: "写章", steps: ["用短句"], rules: ["作品专属规则BETA"] } });
+    const chSk5 = nv.createChapter(novelId, { title: "Skill 全局专属测试 1", outline: "x" });
+    aiReply = "相关正文。\n===AI_META===\n{}";
+    await nv.writeChapter(novelId, chSk5.id);
+    assert.ok(lastPrompt.includes("作品专属规则BETA") && lastPrompt.includes("作品专属"), "作品专属 Skill 应覆盖全局同名规则");
+    nv.uninstallSkill(nStyle.id);
+    assert.ok(fs.existsSync(path.join(process.env.MYCLAW_NOVEL_SKILLS_HOME, "style-guide", "SKILL.md")), "删掉作品专属后全局文件应恢复");
+    const chSk6 = nv.createChapter(novelId, { title: "Skill 全局专属测试 2", outline: "x" });
+    await nv.writeChapter(novelId, chSk6.id);
+    assert.ok(lastPrompt.includes("全局规则ALPHA") && lastPrompt.includes("全局"), "没有专属 Skill 时应使用全局 Skill");
+    nv.uninstallSkill(gStyle.id);
+    console.log("  ok Skill：实际 SKILL.md 规则注入 / 任务筛选 / 停用与卸载不注入 / 全局与作品专属");
+
+    // 9n. P0 写作结果：返回 revision task ID；已有 v1 重写失败必须报失败且保留旧稿
+    const chFailWrite = nv.createChapter(novelId, { title: "写作误报测试", outline: "测失败状态" });
+    const fv1 = nv.editChapter(novelId, chFailWrite.id, "已有 v1 正文。");
+    const fCountBefore = nv.versions(novelId, chFailWrite.id).length;
+    const fCurBefore = nv.chapter(novelId, chFailWrite.id).current_version_id;
+    aiReply = "__THROW__";
+    const wFailed = await nv.writeChapter(novelId, chFailWrite.id);
+    assert.equal(wFailed.ok, false);
+    assert.ok(wFailed.task_id && wFailed.task_id === wFailed.task.id, "writeChapter 必须返回 revision task ID");
+    assert.equal(wFailed.task.status, "failed");
+    assert.equal(nv.revisionTask(novelId, wFailed.task_id).status, "failed");
+    assert.ok(/模拟 AI 故障/.test(wFailed.error));
+    assert.equal(nv.versions(novelId, chFailWrite.id).length, fCountBefore, "失败不得生成新版本");
+    assert.equal(nv.chapter(novelId, chFailWrite.id).current_version_id, fCurBefore, "失败不得改 current_version_id");
+    assert.equal(nv.version(novelId, fv1.id).content, "已有 v1 正文。");
+    assert.notEqual(nv.chapter(novelId, chFailWrite.id).status, "writing");
+    // 异步入口：立刻返回 task_id，最终按 task 状态收敛
+    const chAsync = nv.createChapter(novelId, { title: "异步写作测试", outline: "异步" });
+    aiReply = "异步写章正文。\n===AI_META===\n{}";
+    const started = nv.startWriteChapter(novelId, chAsync.id);
+    assert.ok(started.task_id);
+    let asyncTask = null;
+    for (let i = 0; i < 80; i++) {
+        asyncTask = nv.revisionTask(novelId, started.task_id);
+        if (asyncTask && (asyncTask.status === "done" || asyncTask.status === "failed")) break;
+        await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(asyncTask.status, "done");
+    assert.ok(asyncTask.result_version_id);
+    assert.equal(nv.version(novelId, asyncTask.result_version_id).content, "异步写章正文。");
+    console.log("  ok 写作结果：task ID + 重写失败保留旧稿与 current_version_id + 异步状态");
+
+    // 9o. P1 研究资料授权：嵌套字段计入 3000 字 / unknown 默认禁分析 / 用户确认后才可分析
+    assert.throws(() => nv.addResearch(novelId, {
+        name: "嵌套绕过超长", license_status: "open_license",
+        findings: { a: { b: { c: ["字".repeat(2000), { d: "字".repeat(1200) }] } } },
+    }), /3000/);
+    for (const lic of ["public_domain", "open_license", "user_provided", "fair_use"]) {
+        const src = nv.addResearch(novelId, { name: "授权测试-" + lic, license_status: lic, excerpt: "一小段合法摘录-" + lic });
+        const res = await nv.analyzeResearch(novelId, src.id);
+        assert.ok(res.techniques.length >= 1, lic + " 应允许分析");
+    }
+    const unknownSrc = nv.addResearch(novelId, { name: "授权不明资料", license_status: "unknown", excerpt: "授权不明的一小段摘录" });
+    assert.equal(unknownSrc.license_status, "unknown");
+    assert.equal(unknownSrc.legal_confirmed, false);
+    const callsBeforeUnknown = aiCalls.length;
+    await assert.rejects(() => nv.analyzeResearch(novelId, unknownSrc.id), (e) => e.code === "rights_unconfirmed" && e.status === 403);
+    assert.equal(aiCalls.length, callsBeforeUnknown, "授权不明时后端必须在调用 AI 前拦截");
+    assert.throws(() => nv.confirmResearch(novelId, unknownSrc.id, { approved: false }), /批准/);
+    const confirmedSrc = nv.confirmResearch(novelId, unknownSrc.id, { approved: true, note: "用户确认合法使用" });
+    assert.equal(confirmedSrc.legal_confirmed, true);
+    const analyzedUnknown = await nv.analyzeResearch(novelId, unknownSrc.id);
+    assert.ok(analyzedUnknown.techniques.length >= 1);
+    const unknownSrc2 = nv.addResearch(novelId, { name: "授权不明资料2", license_status: "unknown", excerpt: "另一段授权不明摘录" });
+    const analyzedWithOpt = await nv.analyzeResearch(novelId, unknownSrc2.id, { legalConfirmed: true });
+    assert.ok(analyzedWithOpt.techniques.length >= 1);
+    assert.equal(nv.researchList(novelId).find((x) => x.id === unknownSrc2.id).legal_confirmed, true);
+    console.log("  ok 研究授权：嵌套长度守卫 + unknown 后端拦截 + 用户明确确认后放行");
+
+    // 9p. P1 旧版本批注冲突：默认拒绝，明确选择才从旧版本创建新分支
+    const chConflict = nv.createChapter(novelId, { title: "旧版批注冲突测试", outline: "冲突" });
+    const cv1 = nv.editChapter(novelId, chConflict.id, "v1 内容：他们相遇了。");
+    const cq = "相遇了";
+    const cs = cv1.content.indexOf(cq);
+    const cAnno = nv.createAnnotation(novelId, {
+        chapter_id: chConflict.id, target_version_id: cv1.id, quote: cq, opinion: "更温柔一点", mode: "local",
+        paragraph_index: 0, selection_start: cs, selection_end: cs + cq.length,
+        anchor_before: cv1.content.slice(0, cs), anchor_after: cv1.content.slice(cs + cq.length),
+    });
+    assert.equal(cAnno.target_version_id, cv1.id);
+    const cv2 = nv.editChapter(novelId, chConflict.id, "v2 内容：他们相遇了，后来一起走了。");
+    const conflictVersionsBefore = nv.versions(novelId, chConflict.id).length;
+    aiReply = "v1 内容：他们温柔地相遇了。\n===AI_META===\n{}";
+    const conflictRes = await nv.applyAnnotation(novelId, cAnno.id);
+    assert.equal(conflictRes.ok, false);
+    assert.equal(conflictRes.conflict, true);
+    assert.equal(conflictRes.code, "version_conflict");
+    assert.equal(nv.versions(novelId, chConflict.id).length, conflictVersionsBefore, "冲突时不得静默生成新版本");
+    assert.equal(nv.chapter(novelId, chConflict.id).current_version_id, cv2.id, "冲突时不得覆盖当前版本指针");
+    assert.equal(nv.annotation(novelId, cAnno.id).status, "conflict");
+    // 用户明确选择基于旧版本创建新分支
+    const branchRes = await nv.applyAnnotation(novelId, cAnno.id, { branchFromStale: true });
+    assert.equal(branchRes.ok, true, "明确选择分支应成功：" + (branchRes.error || ""));
+    assert.equal(branchRes.version.parent_version_id, cv1.id, "新分支应基于旧版本 v1");
+    assert.equal(branchRes.version.content, "v1 内容：他们温柔地相遇了。");
+    assert.equal(branchRes.version.change_note.branch, true);
+    assert.equal(nv.version(novelId, cv2.id).content, "v2 内容：他们相遇了，后来一起走了。", "旧版本 v2 仍保留");
+    assert.equal(nv.chapter(novelId, chConflict.id).current_version_id, branchRes.version.id);
+    console.log("  ok 旧版批注冲突：默认拒绝并标冲突 + 明确选择后基于旧版建分支");
+
+    // 9q. P1 HTTP API：登录认证 / 跨用户隔离 / 无效章节 ID / 无效版本 ID / 异步写作返回 task_id
+    const http = await import("node:http");
+    const server = http.createServer(async (req, res) => {
+        try {
+            const url = new URL(req.url, "http://127.0.0.1");
+            if (url.pathname.startsWith("/api/")) return void (await app.handleHttp(req, res, url));
+            res.statusCode = 404; res.end("not found");
+        } catch (e) { res.statusCode = 500; res.end(String(e)); }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const httpBase = `http://127.0.0.1:${server.address().port}`;
+    const httpApi = async (method, p, { token, body } = {}) => {
+        const r = await fetch(httpBase + p, {
+            method,
+            headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { "content-type": "application/json" } : {}) },
+            body: body ? JSON.stringify(body) : undefined,
+        });
+        const text = await r.text();
+        let json = null; try { json = JSON.parse(text); } catch { /* 非 JSON */ }
+        return { status: r.status, json, text };
+    };
+    const unauth = await httpApi("GET", "/api/novels");
+    assert.equal(unauth.status, 401, "未登录访问小说接口应 401");
+    const badLogin = await httpApi("POST", "/api/auth/login", { body: { passphrase: "wrong" } });
+    assert.equal(badLogin.status, 401, "错口令登录应 401");
+    const login = await httpApi("POST", "/api/auth/login", { body: { passphrase: "test", device_name: "novel-http-test" } });
+    assert.equal(login.status, 200);
+    const ownerToken = login.json.access_token;
+    const listHttp = await httpApi("GET", "/api/novels", { token: ownerToken });
+    assert.equal(listHttp.status, 200);
+    assert.ok(listHttp.json.novels.some((n) => n.id === novelId));
+    // 另一个用户（直接造设备与 access token，验证跨用户隔离）
+    const intruderToken = "intruder-" + crypto.randomBytes(8).toString("hex");
+    const intruderHash = crypto.createHash("sha256").update(intruderToken).digest("hex");
+    const nowTs = Date.now();
+    app.db.prepare("INSERT INTO devices (id, user_id, device_name, created_at, last_active_at) VALUES (?, 'intruder', 'intruder', ?, ?)")
+        .run("dev-intruder-" + nowTs, nowTs, nowTs);
+    app.db.prepare("INSERT INTO auth_tokens (id, device_id, kind, token_hash, expires_at, created_at) VALUES (?, ?, 'access', ?, ?, ?)")
+        .run("tok-intruder-" + nowTs, "dev-intruder-" + nowTs, intruderHash, nowTs + 3600000, nowTs);
+    assert.equal((await httpApi("GET", `/api/novels/${novelId}`, { token: intruderToken })).status, 404, "别的用户不能读取小说");
+    assert.equal((await httpApi("GET", `/api/novels/${novelId}/chapters`, { token: intruderToken })).status, 404, "别的用户不能读章节列表");
+    assert.equal((await httpApi("POST", `/api/novels/${novelId}/chapters/${chAsync.id}/write`, { token: intruderToken })).status, 404, "别的用户不能触发写作");
+    assert.equal((await httpApi("GET", `/api/novels/${novelId}/chapters`, { token: ownerToken })).status, 200);
+    // 无效章节 ID / 无效版本 ID
+    assert.equal((await httpApi("GET", `/api/novels/${novelId}/chapters/no-such-chapter`, { token: ownerToken })).status, 404);
+    assert.equal((await httpApi("PATCH", `/api/novels/${novelId}/chapters/no-such-chapter`, { token: ownerToken, body: { title: "x" } })).status, 404);
+    assert.equal((await httpApi("GET", `/api/novels/${novelId}/versions/no-such-version`, { token: ownerToken })).status, 404);
+    // HTTP 异步写作：返回 task_id，轮询 task 到 done
+    const chHttp = nv.createChapter(novelId, { title: "HTTP 异步写作", outline: "HTTP 测 task_id" });
+    aiReply = "HTTP 异步正文。\n===AI_META===\n{}";
+    const wResp = await httpApi("POST", `/api/novels/${novelId}/chapters/${chHttp.id}/write`, { token: ownerToken });
+    assert.equal(wResp.status, 202);
+    assert.ok(wResp.json.task_id, "HTTP 写章必须返回 task_id");
+    let httpTask = null;
+    for (let i = 0; i < 80; i++) {
+        const tr = await httpApi("GET", `/api/novels/${novelId}/revision-tasks/${wResp.json.task_id}`, { token: ownerToken });
+        httpTask = tr.json?.task;
+        if (httpTask && (httpTask.status === "done" || httpTask.status === "failed")) break;
+        await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(httpTask.status, "done");
+    assert.ok(httpTask.result_version_id);
+    await new Promise((resolve) => server.close(resolve));
+    console.log("  ok HTTP API：登录认证 / 跨用户隔离 / 无效章节与版本 ID / 写章返回 task_id");
 
     // 10. 归档不永久删除
     assert.ok(nv.archive(novelId, uid).archived_at);
