@@ -17,6 +17,7 @@ const events = [];
 
 let aiReply = "";
 let lastPrompt = "";
+let fixReplyMode = "append";
 const aiCalls = [];
 const fakeAi = async ({ prompt }) => {
     // 长篇小说记忆提取任务单独响应，不计入旧用例的 AI 调用计数
@@ -24,6 +25,12 @@ const fakeAi = async ({ prompt }) => {
     lastPrompt = prompt;
     aiCalls.push(prompt);
     if (aiReply === "__THROW__") throw new Error("模拟 AI 故障");
+    if (prompt.includes("连贯性修订编辑")) {
+        if (fixReplyMode === "empty") return "   ";
+        if (fixReplyMode === "shrink") return "太短了";
+        const m = /【当前正文】\n([\s\S]*)$/.exec(prompt);
+        return (m ? m[1] : "正文") + "\n（已按检查意见修订）";
+    }
     if (prompt.includes("连贯性审查员")) return JSON.stringify([
         { level: "high_risk", category: "人物性格", location: "第1章", description: "主角突然性格大变", suggestion: "补一段心理过渡" },
     ]);
@@ -198,6 +205,80 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.equal(nv.versions(novelId, ch.id).length, beforeCheck);
     assert.equal(nv.consistencyReports(novelId).length, 1);
     console.log("  ok 连贯性检查分级报告 + 不修改正文");
+
+    // 9d-1. 异步检查任务：进度可轮询、完成后产出报告
+    const waitJob = async (jid) => {
+        for (let i = 0; i < 200; i++) {
+            const job = nv.consistencyJob(novelId, jid);
+            if (job && (job.status === "done" || job.status === "failed")) return job;
+            await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error("任务超时");
+    };
+    const checkJob0 = nv.startConsistencyCheck(novelId, null);
+    assert.ok(checkJob0.id && checkJob0.status === "queued");
+    const checkJob = await waitJob(checkJob0.id);
+    assert.equal(checkJob.status, "done");
+    assert.equal(checkJob.progress, 100);
+    assert.ok(checkJob.report_id);
+    assert.ok(checkJob.stage);
+    assert.ok(nv.consistencyReports(novelId).length >= 2);
+    assert.ok(nv.consistencyJobs(novelId).some((x) => x.id === checkJob.id));
+    console.log("  ok 异步检查任务：阶段/进度落库 + 完成后生成报告");
+
+    // 9d-2. 检查项可按条忽略，状态持久化
+    const reportForFix = nv.consistencyReports(novelId)[0];
+    const openIdx = reportForFix.items.findIndex((x) => /第\s*1\s*章/.test(`${x.location || ""}${x.description || ""}`));
+    assert.ok(openIdx >= 0, "测试报告里应有指向第1章的检查项");
+    const otherIdx = reportForFix.items.findIndex((_, i) => i !== openIdx);
+    if (otherIdx >= 0) {
+        const marked = nv.markConsistencyItem(novelId, reportForFix.id, otherIdx, "ignored");
+        assert.equal(marked.items[otherIdx].status, "ignored");
+        assert.equal(nv.consistencyReports(novelId)[0].items[otherIdx].status, "ignored");
+    }
+    console.log("  ok 检查项可单独忽略并持久化");
+
+    // 9d-3. 让 AI 按检查项修订：生成新版本、保留旧版、条目标已处理
+    const beforeFixVersions = nv.versions(novelId, ch.id);
+    const beforeFixCurrent = beforeFixVersions[0].id;
+    const beforeFixContent = nv.version(novelId, beforeFixCurrent).content;
+    fixReplyMode = "append";
+    const fixJob0 = nv.startConsistencyFix(novelId, reportForFix.id, { itemIndices: [openIdx] });
+    assert.ok(fixJob0.id && fixJob0.kind === "fix");
+    const fixJob = await waitJob(fixJob0.id);
+    assert.equal(fixJob.status, "done");
+    assert.equal(fixJob.progress, 100);
+    assert.ok(fixJob.result && fixJob.result.chapters.length === 1 && fixJob.result.chapters[0].ok);
+    const afterFixVersions = nv.versions(novelId, ch.id);
+    assert.equal(afterFixVersions.length, beforeFixVersions.length + 1);
+    assert.ok(afterFixVersions.some((v) => v.id === beforeFixCurrent), "旧版本必须保留");
+    assert.equal(nv.version(novelId, beforeFixCurrent).content, beforeFixContent, "旧版本正文不能被覆盖");
+    const fixedVersion = nv.version(novelId, afterFixVersions[0].id);
+    assert.match(fixedVersion.content, /已按检查意见修订/);
+    assert.equal(nv.chapter(novelId, ch.id).current_version_id, afterFixVersions[0].id);
+    const reportAfterFix = nv.consistencyReports(novelId)[0];
+    assert.equal(reportAfterFix.items[openIdx].status, "resolved");
+    assert.equal(reportAfterFix.items[openIdx].new_version_id, afterFixVersions[0].id);
+    console.log("  ok 检查后 AI 修订：新建版本 / 旧版保留 / 条目回写已处理");
+
+    // 9d-4. AI 返回空或明显变短时拒绝生成新版本
+    const versionCountBeforeReject = nv.versions(novelId, ch.id).length;
+    const rejectReport0 = nv.startConsistencyCheck(novelId, null);
+    await waitJob(rejectReport0.id);
+    const rejectReport = nv.consistencyReports(novelId)[0];
+    const rejIdx = rejectReport.items.findIndex((x) => /第\s*1\s*章/.test(`${x.location || ""}${x.description || ""}`));
+    assert.ok(rejIdx >= 0);
+    fixReplyMode = "shrink";
+    const shrinkJob = await waitJob(nv.startConsistencyFix(novelId, rejectReport.id, { itemIndices: [rejIdx] }).id);
+    assert.equal(shrinkJob.status, "failed");
+    assert.match(shrinkJob.error || "", /变短|截断/);
+    fixReplyMode = "empty";
+    const emptyJob = await waitJob(nv.startConsistencyFix(novelId, rejectReport.id, { itemIndices: [rejIdx] }).id);
+    assert.equal(emptyJob.status, "failed");
+    assert.equal(nv.versions(novelId, ch.id).length, versionCountBeforeReject, "被拒的修订不得生成版本");
+    assert.equal(nv.consistencyReports(novelId)[0].items[rejIdx].status, "open");
+    fixReplyMode = "append";
+    console.log("  ok 异常修订（空/截断）被拒且不产生新版本");
 
     // 9e. Phase 3：研究资料版权守卫 + 技法卡提炼
     const src = nv.addResearch(novelId, {

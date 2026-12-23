@@ -13,6 +13,7 @@ import com.myclaw.app.data.CharacterDto
 import com.myclaw.app.data.CharacterSaveRequest
 import com.myclaw.app.data.NovelDto
 import com.myclaw.app.data.CheckRequest
+import com.myclaw.app.data.ConsistencyJobDto
 import com.myclaw.app.data.ConsistencyReportDto
 import com.myclaw.app.data.ForeshadowCreateRequest
 import com.myclaw.app.data.FeedbackCreateRequest
@@ -56,6 +57,7 @@ import com.myclaw.app.data.MemoryOverviewDto
 import com.myclaw.app.data.MemoryProposalDto
 import com.myclaw.app.data.MemorySearchResponse
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -108,6 +110,8 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
     val installedSkills: StateFlow<List<NovelSkillDto>> = _installedSkills.asStateFlow()
     val _reports = MutableStateFlow<List<ConsistencyReportDto>>(emptyList())
     val reports: StateFlow<List<ConsistencyReportDto>> = _reports.asStateFlow()
+    val _checkJob = MutableStateFlow<ConsistencyJobDto?>(null)
+    val checkJob: StateFlow<ConsistencyJobDto?> = _checkJob.asStateFlow()
     val _foreshadows = MutableStateFlow<List<ForeshadowDto>>(emptyList())
     val foreshadows: StateFlow<List<ForeshadowDto>> = _foreshadows.asStateFlow()
     val _timeline = MutableStateFlow<List<TimelineEventDto>>(emptyList())
@@ -438,24 +442,102 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
         _busy.value = false
     }
 
+    private var pollingJobId: String? = null
+
     fun loadPhase2(novelId: String) = viewModelScope.launch {
-        repo.consistencyReports(novelId).onSuccess { _reports.value = it }
+        repo.consistencyReportsAndJobs(novelId).onSuccess { resp ->
+            _reports.value = resp.reports
+            val active = resp.jobs.firstOrNull { it.isActive }
+            when {
+                active != null -> { _checkJob.value = active; beginPolling(novelId, active) }
+                _checkJob.value == null -> _checkJob.value = resp.jobs.firstOrNull { it.status == "failed" }
+            }
+        }
         repo.foreshadows(novelId).onSuccess { _foreshadows.value = it }
         repo.timeline(novelId).onSuccess { _timeline.value = it }
     }
 
     fun runConsistencyCheck(novelId: String, chapterId: String? = null) = viewModelScope.launch {
+        if (_busy.value) return@launch
         _busy.value = true
-        repo.checkConsistency(novelId, chapterId)
+        _checkJob.value = null
+        repo.startConsistencyCheck(novelId, chapterId)
+            .onSuccess { job -> _checkJob.value = job; beginPolling(novelId, job) }
+            .onFailure { _busy.value = false; fail(it, "检查失败") }
+    }
+
+    fun fixConsistency(novelId: String, reportId: String, indices: List<Int>, chapterId: String? = null) = viewModelScope.launch {
+        if (_busy.value) return@launch
+        _busy.value = true
+        repo.fixConsistency(novelId, reportId, indices, chapterId)
+            .onSuccess { job -> _checkJob.value = job; beginPolling(novelId, job) }
+            .onFailure { _busy.value = false; fail(it, "发起修订失败") }
+    }
+
+    fun markConsistencyItem(novelId: String, reportId: String, index: Int, status: String) = viewModelScope.launch {
+        repo.patchConsistencyItem(novelId, reportId, index, status)
             .onSuccess { r ->
-                _reports.value = listOf(r) + _reports.value.filter { it.id != r.id }
-                repo.foreshadows(novelId).onSuccess { _foreshadows.value = it }
-                repo.timeline(novelId).onSuccess { _timeline.value = it }
-                val c = r.summary.counts
-                _toast.tryEmit("检查完成：确定错误 ${c.error}、高风险 ${c.highRisk}")
+                _reports.value = _reports.value.map { if (it.id == r.id) r else it }
+                _toast.tryEmit(if (status == "ignored") "已忽略这条" else "已标记")
             }
-            .onFailure { fail(it, "检查失败") }
-        _busy.value = false
+            .onFailure { fail(it, "标记失败") }
+    }
+
+    private suspend fun refreshAfterJob(novelId: String) {
+        repo.consistencyReportsAndJobs(novelId).onSuccess { resp ->
+            _reports.value = resp.reports
+            val active = resp.jobs.firstOrNull { it.isActive }
+            if (active != null) {
+                _checkJob.value = active
+                beginPolling(novelId, active)
+            } else if (_checkJob.value == null) {
+                _checkJob.value = resp.jobs.firstOrNull { it.status == "failed" }
+            }
+        }
+        repo.foreshadows(novelId).onSuccess { _foreshadows.value = it }
+        repo.timeline(novelId).onSuccess { _timeline.value = it }
+    }
+
+    /** 轮询检查/修订任务：每 0.6~1.5 秒刷新阶段与百分比，直到完成或失败。 */
+    private fun beginPolling(novelId: String, initial: ConsistencyJobDto) {
+        if (pollingJobId == initial.id) return
+        pollingJobId = initial.id
+        viewModelScope.launch {
+            var wait = 600L
+            try {
+                while (isActive) {
+                    delay(wait)
+                    wait = (wait + 200L).coerceAtMost(1500L)
+                    val job = repo.consistencyJob(novelId, initial.id).getOrNull()
+                    if (job == null) {
+                        _busy.value = false
+                        _toast.tryEmit((if (initial.kind == "fix") "修订" else "检查") + "进度查询失败")
+                        break
+                    }
+                    _checkJob.value = job
+                    if (!job.isActive) {
+                        _busy.value = false
+                        if (job.status == "done") {
+                            if (job.kind == "fix") {
+                                _toast.tryEmit(job.message ?: "修订完成，已生成新版本；旧版仍可回退")
+                                repo.chapters(novelId).onSuccess { _chapters.value = it }
+                            }
+                            refreshAfterJob(novelId)
+                            if (job.kind == "check") {
+                                val c = _reports.value.firstOrNull()?.summary?.counts
+                                _toast.tryEmit(if (c != null) "检查完成：确定错误 ${c.error}、高风险 ${c.highRisk}" else "检查完成")
+                            }
+                        } else {
+                            _toast.tryEmit((if (job.kind == "fix") "修订失败：" else "检查失败：") + (job.error ?: "未知错误"))
+                            refreshAfterJob(novelId)
+                        }
+                        break
+                    }
+                }
+            } finally {
+                if (pollingJobId == initial.id) pollingJobId = null
+            }
+        }
     }
 
     fun addForeshadow(novelId: String, title: String, detail: String?) = viewModelScope.launch {

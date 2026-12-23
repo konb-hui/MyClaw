@@ -142,7 +142,7 @@ await ok("数据层：旧数据库（v6）升级后原小说数据完整保留",
     a.db.prepare("UPDATE schema_meta SET value = '6' WHERE key = 'schema_version'").run();
     a.close();
     const b = createMyClaw({ dbPath: p, sharedToken: "t", log: () => {}, novelAi: fakeAi, memoryAutoRun: false });
-    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "8");
+    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "9");
     assert.equal(b.novel.get(n.id, uid).title, "旧库小说");
     assert.equal(b.novel.chapter(n.id, ch.id).current_version_id, v.id);
     assert.equal(b.novel.version(n.id, v.id).content, "旧库正文，必须保留。");
@@ -165,7 +165,7 @@ await ok("数据迁移：v7 旧库升级到 v8，旧记忆/来源/快照完整�
     a.db.prepare("UPDATE schema_meta SET value = '7' WHERE key = 'schema_version'").run();
     a.close();
     const b = createMyClaw({ dbPath: p, sharedToken: "t", log: () => {}, novelAi: fakeAi, memoryAutoRun: false });
-    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "8");
+    assert.equal(b.db.prepare("SELECT value FROM schema_meta WHERE key='schema_version'").get().value, "9");
     assert.ok(b.db.prepare("SELECT name FROM sqlite_master WHERE name='novel_memory_snapshot_deltas'").get(), "应新增增量记录表");
     const it = b.db.prepare("SELECT * FROM novel_memory_items WHERE id='old-item-1'").get();
     assert.ok(it && it.status === "active" && it.pre_stale_status === null, "旧记忆保留，原状态列为空");

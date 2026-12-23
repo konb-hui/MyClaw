@@ -272,6 +272,9 @@ data class ConsistencyItemDto(
     val location: String? = null,
     val description: String,
     val suggestion: String? = null,
+    val status: String? = null,
+    @SerialName("new_version_id") val newVersionId: String? = null,
+    @SerialName("last_error") val lastError: String? = null,
 )
 @Serializable
 data class ConsistencyCountsDto(
@@ -296,7 +299,35 @@ data class ConsistencyReportDto(
     val summary: ConsistencySummaryDto = ConsistencySummaryDto(),
     @SerialName("created_at") val createdAt: Long = 0,
 )
-@Serializable data class ConsistencyReportsResponse(val reports: List<ConsistencyReportDto> = emptyList())
+@Serializable
+data class ConsistencyJobDto(
+    val id: String,
+    @SerialName("novel_id") val novelId: String = "",
+    val kind: String = "check",
+    @SerialName("chapter_id") val chapterId: String? = null,
+    @SerialName("report_id") val reportId: String? = null,
+    val status: String = "queued",
+    val stage: String? = null,
+    val progress: Int = 0,
+    val message: String? = null,
+    val error: String? = null,
+    val result: JsonObject? = null,
+    @SerialName("created_at") val createdAt: Long = 0,
+    @SerialName("updated_at") val updatedAt: Long = 0,
+) {
+    val isActive: Boolean get() = status == "queued" || status == "running"
+}
+@Serializable data class ConsistencyJobsResponse(val jobs: List<ConsistencyJobDto> = emptyList())
+@Serializable data class ConsistencyJobResponse(val job: ConsistencyJobDto)
+@Serializable data class ConsistencyItemStatusRequest(val status: String)
+@Serializable data class ConsistencyFixRequest(
+    @SerialName("item_indices") val itemIndices: List<Int> = emptyList(),
+    @SerialName("chapter_id") val chapterId: String? = null,
+)
+@Serializable data class ConsistencyReportsResponse(
+    val reports: List<ConsistencyReportDto> = emptyList(),
+    val jobs: List<ConsistencyJobDto> = emptyList(),
+)
 @Serializable data class CheckRequest(@SerialName("chapter_id") val chapterId: String? = null)
 @Serializable data class CheckResponse(val report: ConsistencyReportDto)
 

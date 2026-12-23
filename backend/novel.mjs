@@ -56,6 +56,12 @@ export function createNovelService(svc, ctx = {}) {
         try { memory.onVersionSaved(novelId, chapterId, versionId); } catch (e) { log(`[novel] 记忆入队失败（不影响正文）: ${e.message}`); }
     };
 
+    // 启动恢复：上次进程里没跑完的连贯性任务直接标失败，让用户能重试（检查/修订都不改正文）。
+    try {
+        db.prepare("UPDATE novel_consistency_jobs SET status = 'failed', stage = '服务重启中断', error = '服务重启，任务已中断，请重新发起', updated_at = ? WHERE status IN ('queued', 'running')")
+            .run(Date.now());
+    } catch (e) { log(`[novel] 恢复连贯性任务失败: ${e.message}`); }
+
     // 启动恢复：不能让章节永久停在 writing、修改任务永久 running。
     const recovered = ns.recoverStaleNovel(db);
     if (recovered.revisionTasks || recovered.chapters) {
@@ -569,6 +575,136 @@ ${target.content.slice(0, 12000)}
     const upgradeSkill = (id) => nt.upgradeSkill(db, id);
     const consistencyReports = (novelId) => nt.listConsistencyReports(db, novelId);
     const consistencyCheck = (novelId, chapterId) => nt.runConsistencyCheck(db, novelId, ai, { chapterId });
+    const consistencyJobs = (novelId, limit) => nt.listConsistencyJobs(db, novelId, limit);
+    const consistencyJob = (novelId, id) => nt.getConsistencyJob(db, novelId, id);
+    const startConsistencyCheck = (novelId, chapterId) => nt.startConsistencyCheck(db, novelId, ai, { chapterId, log });
+    const markConsistencyItem = (novelId, reportId, index, status) => nt.markConsistencyItem(db, novelId, reportId, index, status);
+
+    /** 解析某条检查项指向的章节：优先报告自身章节，其次按 location/描述里的「第N章」或《标题》匹配。 */
+    function resolveItemChapter(chapters, report, item) {
+        if (report.chapter_id) {
+            const direct = chapters.find((c) => c.id === report.chapter_id);
+            if (direct) return direct;
+        }
+        const text = `${item.location || ""} ${item.description || ""}`;
+        const m = /第\s*(\d+)\s*章/.exec(text);
+        if (m) {
+            const hit = chapters.find((c) => Number(c.chapter_no) === Number(m[1]));
+            if (hit) return hit;
+        }
+        const t = /《([^》]+)》/.exec(item.location || "");
+        if (t) {
+            const hit = chapters.find((c) => (c.title || "").trim() === t[1].trim());
+            if (hit) return hit;
+        }
+        return null;
+    }
+
+    /** 按检查报告修订正文：只针对选中条目，生成新版本，旧版本保留；异步任务返回进度可轮询。 */
+    function startConsistencyFix(novelId, reportId, opts = {}) {
+        const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
+        if (!row) throw Object.assign(new Error("检查报告不存在"), { status: 404 });
+        const report = { id: row.id, chapter_id: row.chapter_id, items: nt.listConsistencyReports(db, novelId, 100).find((r) => r.id === row.id)?.items || [] };
+        const chapters = ns.listChapters(db, novelId);
+        const requested = Array.isArray(opts.itemIndices) && opts.itemIndices.length
+            ? opts.itemIndices.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < report.items.length)
+            : report.items.map((it, i) => ((it.status || "open") === "open" ? i : -1)).filter((i) => i >= 0);
+        if (!requested.length) throw Object.assign(new Error("没有可处理的检查项"), { status: 400 });
+        const forced = opts.chapterId ? chapters.find((c) => c.id === opts.chapterId) : null;
+        const groups = new Map();
+        const skipped = [];
+        for (const idx of [...new Set(requested)]) {
+            const it = report.items[idx];
+            if (!it || it.status === "ignored" || it.status === "resolved") continue;
+            const ch = forced || resolveItemChapter(chapters, report, it);
+            if (!ch) { skipped.push({ index: idx, reason: "这条没有指向具体章节，请手动改设定/大纲或忽略" }); continue; }
+            if (!ch.current_version_id) { skipped.push({ index: idx, chapter_id: ch.id, chapter_no: ch.chapter_no, reason: `第 ${ch.chapter_no} 章还没有正文` }); continue; }
+            if (!groups.has(ch.id)) groups.set(ch.id, { chapter: ch, items: [] });
+            groups.get(ch.id).items.push({ index: idx, item: it });
+        }
+        const job = nt.createConsistencyJob(db, novelId, "fix", { chapterId: null, reportId });
+        const groupList = [...groups.values()];
+        const run = async () => {
+            try {
+                nt.updateConsistencyJob(db, job.id, { status: "running", stage: "整理待修订章节", progress: 6, message: null });
+                if (!groupList.length) {
+                    nt.updateConsistencyJob(db, job.id, {
+                        status: "done", stage: "没有可自动修订的正文", progress: 100,
+                        result: { chapters: [], skipped, updated_items: 0, message: skipped[0]?.reason || "没有可处理的项" },
+                    });
+                    return;
+                }
+                const results = [];
+                const patches = {};
+                let done = 0;
+                for (const g of groupList) {
+                    done++;
+                    const ch = ns.getChapter(db, g.chapter.id, novelId);
+                    const cur = ch?.current_version_id ? ns.getVersion(db, ch.current_version_id, novelId) : null;
+                    nt.updateConsistencyJob(db, job.id, {
+                        status: "running", stage: `AI 修订第 ${g.chapter.chapter_no} 章`,
+                        progress: 10 + Math.round(((done - 1) / groupList.length) * 76),
+                        message: `（${done}/${groupList.length}）《${g.chapter.title || "无题"}》 · 模型返回可能要等一会儿`,
+                    });
+                    try {
+                        if (!ch || !cur) throw new Error("这一章没有可修订的正文");
+                        const issueLines = g.items.map((x, k) => `${k + 1}. 【${x.item.category || "连贯性"}｜${x.item.location || "未指明"}】${x.item.description}${x.item.suggestion ? `\n   建议：${x.item.suggestion}` : ""}`).join("\n");
+                        const prompt = `你是小说连贯性修订编辑。下面是连贯性检查指出的问题，请据此修订这一章正文。
+要求：只针对这些问题做最小必要修改；其余剧情、人物、文风、篇幅尽量保持原样；不要扩写无关情节；不要违反企划与人物设定；直接输出修订后的完整正文，不要解释，不要输出 JSON 或标记。
+
+${contextText(novelId, ch.id, { task: "polish", taskText: issueLines }).slice(0, 12000)}
+【本章标题】${ch.title || "（无）"}
+【需要修订的问题】
+${issueLines}
+【当前正文】
+${cur.content.slice(0, 40000)}`;
+                        const raw = await ai({ prompt, maxChars: 60000 });
+                        let content = String(raw || "").trim();
+                        const metaCut = content.indexOf("===AI_META===");
+                        if (metaCut >= 0) content = content.slice(0, metaCut).trim();
+                        content = content.replace(/^```[a-zA-Z]*\n?/, "").replace(/\n?```$/, "").trim();
+                        if (!content) throw new Error("AI 返回的正文为空，已拒绝保存");
+                        if (content === cur.content.trim()) throw new Error("AI 没有改动正文，已拒绝生成新版本");
+                        if (content.length < cur.content.length * 0.6) throw new Error(`AI 返回的正文明显变短（原 ${cur.content.length} 字 → ${content.length} 字），疑似截断，已拒绝保存`);
+                        const v = tx(db, () => {
+                            const created = ns.addVersion(db, novelId, ch.id, {
+                                content, source: "ai_consistency_fix",
+                                reason: `按连贯性检查修订：${g.items.map((x) => x.item.category || "连贯性").slice(0, 3).join("、")}`,
+                            });
+                            ns.updateChapter(db, ch.id, novelId, { status: "review", current_version_id: created.id });
+                            return created;
+                        });
+                        for (const x of g.items) patches[x.index] = { status: "resolved", new_version_id: v.id, handled_at: Date.now() };
+                        notifyMemory(novelId, ch.id, v.id);
+                        emit("consistency.fixed", novelId, { report_id: reportId, chapter_id: ch.id, version_no: v.version_no });
+                        results.push({ chapter_id: ch.id, chapter_no: ch.chapter_no, title: ch.title || "", ok: true, version_id: v.id, version_no: v.version_no, item_indices: g.items.map((x) => x.index) });
+                    } catch (e) {
+                        const msg = e.message || String(e);
+                        for (const x of g.items) patches[x.index] = { status: "open", last_error: msg, handled_at: Date.now() };
+                        results.push({ chapter_id: g.chapter.id, chapter_no: g.chapter.chapter_no, title: g.chapter.title || "", ok: false, error: msg, item_indices: g.items.map((x) => x.index) });
+                        log(`[novel] 连贯性修订失败 ${novelId}/${g.chapter.id}: ${msg}`);
+                    }
+                }
+                nt.patchConsistencyItems(db, reportId, patches);
+                const okCount = results.filter((r) => r.ok).length;
+                const failed = results.filter((r) => !r.ok);
+                const updatedItems = Object.values(patches).filter((p) => p.status === "resolved").length;
+                nt.updateConsistencyJob(db, job.id, {
+                    status: !okCount && failed.length ? "failed" : "done",
+                    stage: failed.length ? (okCount ? "部分修订完成" : "修订失败") : "修订完成",
+                    progress: 100,
+                    error: !okCount && failed.length ? failed[0].error : null,
+                    message: failed.length && okCount ? `已修订 ${okCount} 章，${failed.length} 章失败` : null,
+                    result: { chapters: results, skipped, updated_items: updatedItems },
+                });
+            } catch (e) {
+                log(`[novel] 连贯性修订任务异常 ${novelId}/${job.id}: ${e.message}`);
+                nt.updateConsistencyJob(db, job.id, { status: "failed", stage: "修订失败", error: e.message || String(e), message: null });
+            }
+        };
+        setImmediate(() => { run().catch(() => {}); });
+        return nt.getConsistencyJob(db, novelId, job.id);
+    }
     const foreshadows = (novelId, status) => nt.listForeshadows(db, novelId, status);
     const addForeshadow = (novelId, input) => nt.addForeshadow(db, novelId, input);
     const setForeshadowStatus = (novelId, id, status) => nt.setForeshadowStatus(db, novelId, id, status);
@@ -646,6 +782,7 @@ ${target.content.slice(0, 12000)}
         annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation, reviewAnnotation,
         skills, recommendedSkills, installSkill, toggleSkill, uninstallSkill, upgradeSkill,
         consistencyReports, consistencyCheck,
+        consistencyJobs, consistencyJob, startConsistencyCheck, markConsistencyItem, startConsistencyFix,
         foreshadows, addForeshadow, setForeshadowStatus,
         timeline, addTimelineEvent, summarize,
         researchList, addResearch, confirmResearch, deleteResearch, analyzeResearch,

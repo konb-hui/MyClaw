@@ -459,10 +459,67 @@ function localChecks(ctx) {
     return items;
 }
 
-/** 生成审查报告；AI 不可用时仍返回本地规则结果，不编造语义判断。 */
-export async function runConsistencyCheck(db, novelId, ai, { chapterId = null } = {}) {
+/* ───────── 连贯性任务（检查 / 修订，进度落库供 App 轮询） ───────── */
+
+function jobDto(r) {
+    return {
+        id: r.id, novel_id: r.novel_id, kind: r.kind, chapter_id: r.chapter_id, report_id: r.report_id,
+        status: r.status, stage: r.stage, progress: r.progress, message: r.message, error: r.error,
+        result: uj(r.result, null), created_at: r.created_at, updated_at: r.updated_at,
+    };
+}
+
+export function createConsistencyJob(db, novelId, kind, { chapterId = null, reportId = null } = {}) {
+    const id = newId(), at = now();
+    db.prepare(`INSERT INTO novel_consistency_jobs (id, novel_id, kind, chapter_id, report_id, status, stage, progress, message, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'queued', '准备中', 0, NULL, ?, ?)`)
+        .run(id, novelId, kind, chapterId, reportId, at, at);
+    return getConsistencyJob(db, novelId, id);
+}
+
+export function getConsistencyJob(db, novelId, id) {
+    const r = db.prepare("SELECT * FROM novel_consistency_jobs WHERE id = ? AND novel_id = ?").get(id, novelId);
+    return r ? jobDto(r) : null;
+}
+
+export function listConsistencyJobs(db, novelId, limit = 6) {
+    return db.prepare("SELECT * FROM novel_consistency_jobs WHERE novel_id = ? ORDER BY created_at DESC LIMIT ?")
+        .all(novelId, limit).map(jobDto);
+}
+
+export function updateConsistencyJob(db, id, patch) {
+    const sets = [], args = [];
+    for (const k of ["status", "stage", "progress", "message", "error", "report_id", "result"]) {
+        if (patch[k] !== undefined) { sets.push(`${k} = ?`); args.push(k === "result" ? j(patch[k]) : patch[k]); }
+    }
+    if (!sets.length) return;
+    sets.push("updated_at = ?"); args.push(now());
+    db.prepare(`UPDATE novel_consistency_jobs SET ${sets.join(", ")} WHERE id = ?`).run(...args, id);
+}
+
+const pickAiItems = (raw, levelFallback = "needs_confirm") => {
+    let arr;
+    try { arr = JSON.parse(String(raw || "").replace(/^```(?:json)?|```$/g, "").trim()); } catch { return null; }
+    if (!Array.isArray(arr)) return null;
+    const out = [];
+    for (const x of arr) {
+        if (!x || typeof x !== "object" || !x.description) continue;
+        out.push({
+            level: LEVELS.includes(x.level) ? x.level : levelFallback,
+            category: String(x.category || "连贯性").slice(0, 60),
+            location: String(x.location || "").slice(0, 120),
+            description: String(x.description).slice(0, 600),
+            suggestion: String(x.suggestion || "").slice(0, 600),
+        });
+    }
+    return out;
+};
+
+/** 生成审查报告；AI 不可用时仍返回本地规则结果，不编造语义判断。分两段 AI 审查以提供真实进度。 */
+export async function runConsistencyCheck(db, novelId, ai, { chapterId = null, onProgress = () => {} } = {}) {
     const novel = ns.getNovel(db, novelId);
     if (!novel) throw Object.assign(new Error("小说不存在"), { status: 404 });
+    onProgress("收集企划、人物、大纲与正文", 8, null);
     const chapters = ns.listChapters(db, novelId);
     const bible = ns.latestBible(db, novelId)?.content || {};
     const chars = ns.listCharacters(db, novelId);
@@ -477,52 +534,120 @@ export async function runConsistencyCheck(db, novelId, ai, { chapterId = null } 
         return `第${c.chapter_no}章《${c.title || "无题"}》大纲：${c.outline || "（无）"}\n正文摘要：${v?.summary || "（无）"}\n正文片段：${(v?.content || "").slice(0, 1500)}`;
     }).join("\n\n");
 
+    await Promise.resolve();
+    onProgress("本地规则检查", 22, "版本状态 / 伏笔超期 / 时间线顺序");
     const items = localChecks({ chapters, foreshadows, timeline });
-    let aiError = null;
-    try {
-        const raw = await ai({
-            prompt: `你是小说连贯性审查员。只输出 JSON 数组，不要解释，不要修改正文。
-按下面四类分级检查：error（确定错误）、high_risk（高风险疑点）、needs_confirm（需要用户确认）、suggestion（普通建议）。
-检查项：人物性格前后矛盾、人物关系突变、人物掌握不应知道的信息、时间线矛盾、地理位置不合理、世界观规则被违反、能力体系不一致、道具丢失或重复、伏笔被遗忘、偏离已确认大纲。
-每项格式：{"level":"...","category":"...","location":"...","description":"...","suggestion":"..."}
-没有发现就输出 []。
-
-【企划】${JSON.stringify(bible).slice(0, 4000)}
+    const contextBlock = `【企划】${JSON.stringify(bible).slice(0, 4000)}
 【人物】${chars.map((c) => `${c.name}(${c.role || ""}):${JSON.stringify(c.profile)}`).join("\n").slice(0, 3000)}
 【关系】${relations.map((r) => `${r.relation}`).join("、").slice(0, 1000)}
 【大纲】${outlines.map((o) => `${o.kind}:${o.title}:${o.content || ""}`).join("\n").slice(0, 3000)}
 【未回收伏笔】${foreshadows.filter((f) => f.status === "open").map((f) => f.title).join("、")}
 【待审章节】
-${snippets.slice(0, 10000)}`,
-            maxChars: 8000,
-        });
-        let arr;
-        try { arr = JSON.parse(raw.replace(/^```(?:json)?|```$/g, "").trim()); } catch { arr = []; }
-        if (Array.isArray(arr)) {
-            for (const x of arr) {
-                if (!x || typeof x !== "object" || !x.description) continue;
-                items.push({
-                    level: LEVELS.includes(x.level) ? x.level : "needs_confirm",
-                    category: String(x.category || "连贯性").slice(0, 60),
-                    location: String(x.location || "").slice(0, 120),
-                    description: String(x.description).slice(0, 600),
-                    suggestion: String(x.suggestion || "").slice(0, 600),
-                });
-            }
+${snippets.slice(0, 10000)}`;
+    const phases = [
+        {
+            stage: "AI 审查设定与大纲（第一段）", progress: 42, label: "设定/人物/大纲",
+            focus: "检查项：人物性格前后矛盾、人物关系突变、人物掌握不应知道的信息、偏离已确认大纲、世界观规则被违反。",
+        },
+        {
+            stage: "AI 审查正文与时间线（第二段）", progress: 70, label: "正文/时间线/伏笔",
+            focus: "检查项：能力体系不一致、时间线矛盾、地理位置不合理、道具丢失或重复、伏笔被遗忘、正文细节与已确认设定冲突。",
+        },
+    ];
+    const aiErrors = [];
+    for (const ph of phases) {
+        onProgress(ph.stage, ph.progress, "模型正在返回结果，可能要等一会儿");
+        try {
+            const raw = await ai({
+                prompt: `你是小说连贯性审查员。只输出 JSON 数组，不要解释，不要修改正文。
+按下面四类分级检查：error（确定错误）、high_risk（高风险疑点）、needs_confirm（需要用户确认）、suggestion（普通建议）。
+${ph.focus}
+每项格式：{"level":"...","category":"...","location":"...","description":"...","suggestion":"..."}
+没有发现就输出 []。
+
+${contextBlock}`,
+                maxChars: 6000,
+            });
+            const parsed = pickAiItems(raw);
+            if (parsed) items.push(...parsed);
+            else aiErrors.push(`${ph.label}：AI 返回的不是合法 JSON 数组`);
+        } catch (e) {
+            aiErrors.push(`${ph.label}：${e.message || String(e)}`);
         }
-    } catch (e) {
-        aiError = e.message || String(e);
     }
+    onProgress("整理检查报告", 90, null);
     const counts = { error: 0, high_risk: 0, needs_confirm: 0, suggestion: 0 };
-    for (const x of items) counts[x.level] = (counts[x.level] || 0) + 1;
+    for (const x of items) {
+        x.status = x.status || "open";
+        counts[x.level] = (counts[x.level] || 0) + 1;
+    }
+    const aiError = aiErrors.length ? aiErrors.join("；") : null;
+    const mode = !aiError ? "ai+local" : (aiErrors.length >= phases.length ? "local_only" : "partial");
     const id = newId(), at = now();
     db.prepare(`INSERT INTO novel_consistency_reports (id, novel_id, chapter_id, scope, items, summary, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(id, novelId, chapterId, scope, j(items), j({ counts, aiError, mode: aiError ? "local_only" : "ai+local" }), at);
+        .run(id, novelId, chapterId, scope, j(items), j({ counts, aiError, mode }), at);
+    onProgress("检查完成", 100, null);
     return {
         id, novel_id: novelId, chapter_id: chapterId, scope, items,
-        summary: { counts, aiError, mode: aiError ? "local_only" : "ai+local" }, created_at: at,
+        summary: { counts, aiError, mode }, created_at: at,
     };
+}
+
+/** 异步启动检查任务：立刻返回任务行，后台跑并持续更新阶段/进度与报告 ID。 */
+export function startConsistencyCheck(db, novelId, ai, { chapterId = null, log = () => {} } = {}) {
+    const novel = ns.getNovel(db, novelId);
+    if (!novel) throw Object.assign(new Error("小说不存在"), { status: 404 });
+    const job = createConsistencyJob(db, novelId, "check", { chapterId });
+    const run = async () => {
+        try {
+            updateConsistencyJob(db, job.id, { status: "running", stage: "收集企划、人物、大纲与正文", progress: 5 });
+            const report = await runConsistencyCheck(db, novelId, ai, {
+                chapterId,
+                onProgress: (stage, progress, message) => updateConsistencyJob(db, job.id, {
+                    status: "running", stage, progress: Math.min(95, progress), message: message || null,
+                }),
+            });
+            updateConsistencyJob(db, job.id, {
+                status: "done", stage: "检查完成", progress: 100, message: null, report_id: report.id, error: null,
+                result: { report_id: report.id, counts: report.summary.counts, mode: report.summary.mode, ai_error: report.summary.aiError || null },
+            });
+        } catch (e) {
+            log(`[novel] 连贯性检查任务失败 ${novelId}/${job.id}: ${e.message}`);
+            updateConsistencyJob(db, job.id, { status: "failed", stage: "检查失败", error: e.message || String(e), message: null });
+        }
+    };
+    setImmediate(() => { run().catch(() => {}); });
+    return getConsistencyJob(db, novelId, job.id);
+}
+
+/** 把检查报告里的某一条标为已忽略/已处理（open | ignored | resolved）。 */
+export function markConsistencyItem(db, novelId, reportId, index, status) {
+    if (!["open", "ignored", "resolved"].includes(status)) throw Object.assign(new Error("状态不合法"), { status: 400 });
+    const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
+    if (!row) throw Object.assign(new Error("检查报告不存在"), { status: 404 });
+    const items = uj(row.items, []);
+    if (!Number.isInteger(index) || index < 0 || index >= items.length) throw Object.assign(new Error("检查项不存在"), { status: 404 });
+    items[index] = { ...items[index], status, status_updated_at: now() };
+    db.prepare("UPDATE novel_consistency_reports SET items = ? WHERE id = ?").run(j(items), row.id);
+    const fresh = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ?").get(row.id);
+    return {
+        id: fresh.id, novel_id: fresh.novel_id, chapter_id: fresh.chapter_id, scope: fresh.scope,
+        items: uj(fresh.items, []), summary: uj(fresh.summary, {}), created_at: fresh.created_at,
+    };
+}
+
+/** 供修订任务回写报告条目状态与结果。 */
+export function patchConsistencyItems(db, reportId, patches) {
+    const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ?").get(reportId);
+    if (!row) return null;
+    const items = uj(row.items, []);
+    for (const [idx, patch] of Object.entries(patches || {})) {
+        const i = Number(idx);
+        if (items[i]) items[i] = { ...items[i], ...patch, status_updated_at: now() };
+    }
+    db.prepare("UPDATE novel_consistency_reports SET items = ? WHERE id = ?").run(j(items), row.id);
+    return true;
 }
 
 /** 自动摘要：落回当前版本 summary，并同步伏笔/时间线候选；绝不生成新版本覆盖正文。 */

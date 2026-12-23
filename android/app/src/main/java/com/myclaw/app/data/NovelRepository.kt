@@ -108,7 +108,14 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
     suspend fun installSkill(body: NovelSkillInstallRequest) = safe { api.installSkill(body).skill }
     suspend fun skillAction(sid: String, action: String) = safe { api.skillAction(sid, action).skill }
     suspend fun consistencyReports(id: String) = safe { api.consistencyReports(id).reports }
+    suspend fun consistencyReportsAndJobs(id: String) = safe { api.consistencyReports(id) }
     suspend fun checkConsistency(id: String, chapterId: String? = null) = safe { api.checkConsistency(id, CheckRequest(chapterId)).report }
+    suspend fun startConsistencyCheck(id: String, chapterId: String? = null) = safe { api.startConsistencyCheck(id, CheckRequest(chapterId)).job }
+    suspend fun consistencyJob(id: String, jid: String) = safe { api.consistencyJob(id, jid).job }
+    suspend fun patchConsistencyItem(id: String, rid: String, idx: Int, status: String) =
+        safe { api.patchConsistencyItem(id, rid, idx, ConsistencyItemStatusRequest(status)).report }
+    suspend fun fixConsistency(id: String, rid: String, indices: List<Int>, chapterId: String? = null) =
+        safe { api.fixConsistency(id, rid, ConsistencyFixRequest(indices, chapterId)).job }
     suspend fun foreshadows(id: String, status: String? = null) = safe { api.foreshadows(id, status).foreshadows }
     suspend fun addForeshadow(id: String, body: ForeshadowCreateRequest) = safe { api.addForeshadow(id, body).foreshadow }
     suspend fun patchForeshadow(id: String, fid: String, status: String) = safe { api.patchForeshadow(id, fid, ForeshadowStatusRequest(status)).ok }

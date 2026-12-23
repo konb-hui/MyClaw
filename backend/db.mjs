@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -371,6 +371,24 @@ CREATE TABLE IF NOT EXISTS novel_consistency_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_creports_novel ON novel_consistency_reports(novel_id, created_at);
 
+-- v9：连贯性检查/修订后台任务（进度可轮询）
+CREATE TABLE IF NOT EXISTS novel_consistency_jobs (
+    id              TEXT PRIMARY KEY,
+    novel_id        TEXT NOT NULL REFERENCES novels(id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL DEFAULT 'check',   -- check | fix
+    chapter_id      TEXT,
+    report_id       TEXT,
+    status          TEXT NOT NULL DEFAULT 'queued',  -- queued | running | done | failed
+    stage           TEXT,
+    progress        INTEGER NOT NULL DEFAULT 0,
+    message         TEXT,
+    error           TEXT,
+    result          TEXT,                            -- JSON：修订结果/跳过原因等
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cjobs_novel ON novel_consistency_jobs(novel_id, created_at);
+
 -- Phase 2：伏笔追踪
 CREATE TABLE IF NOT EXISTS novel_foreshadows (
     id              TEXT PRIMARY KEY,
@@ -644,6 +662,10 @@ export function openDb(dbPath, { log = () => {} } = {}) {
 
 /** v1 → v5：消息状态、任务归属、Novel Studio、连贯性、Phase 4 持续成长。 */
 function migrate(db, from, log) {
+    if (from < 9) {
+        // v8→v9：连贯性检查/修订后台任务表，只加表不改旧数据。
+        log("[myclaw] 迁移 v8→v9：连贯性任务表已就位（只加表，不动现有数据）");
+    }
     if (from < 8) {
         // v7→v8：记忆快照增量化（增量表 + 快照游标）与 stale 记忆原状态记录；只加列/加表，不改旧数据。
         const itemCols = db.prepare("PRAGMA table_info(novel_memory_items)").all().map((r) => r.name);

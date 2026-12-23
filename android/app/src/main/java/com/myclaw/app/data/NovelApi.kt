@@ -142,6 +142,27 @@ interface NovelApi {
     @POST("api/novels/{id}/consistency/check")
     suspend fun checkConsistency(@Path("id") id: String, @Body body: CheckRequest = CheckRequest()): CheckResponse
 
+    @POST("api/novels/{id}/consistency/jobs")
+    suspend fun startConsistencyCheck(@Path("id") id: String, @Body body: CheckRequest = CheckRequest()): ConsistencyJobResponse
+
+    @GET("api/novels/{id}/consistency/jobs")
+    suspend fun consistencyJobs(@Path("id") id: String): ConsistencyJobsResponse
+
+    @GET("api/novels/{id}/consistency/jobs/{jid}")
+    suspend fun consistencyJob(@Path("id") id: String, @Path("jid") jid: String): ConsistencyJobResponse
+
+    @PATCH("api/novels/{id}/consistency/reports/{rid}/items/{idx}")
+    suspend fun patchConsistencyItem(
+        @Path("id") id: String, @Path("rid") rid: String, @Path("idx") idx: Int,
+        @Body body: ConsistencyItemStatusRequest,
+    ): CheckResponse
+
+    @POST("api/novels/{id}/consistency/reports/{rid}/fix")
+    suspend fun fixConsistency(
+        @Path("id") id: String, @Path("rid") rid: String,
+        @Body body: ConsistencyFixRequest = ConsistencyFixRequest(),
+    ): ConsistencyJobResponse
+
     @GET("api/novels/{id}/foreshadows")
     suspend fun foreshadows(@Path("id") id: String, @Query("status") status: String? = null): ForeshadowsResponse
 

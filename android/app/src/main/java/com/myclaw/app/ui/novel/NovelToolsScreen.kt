@@ -19,6 +19,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -39,7 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.myclaw.app.NovelViewModel
 import com.myclaw.app.data.ConsistencyItemDto
+import com.myclaw.app.data.ConsistencyJobDto
 import com.myclaw.app.data.ConsistencyReportDto
+import kotlinx.coroutines.delay
 import com.myclaw.app.data.ForeshadowDto
 import com.myclaw.app.data.NovelSkillDto
 import com.myclaw.app.data.RecommendedSkillDto
@@ -162,6 +165,7 @@ private fun InstalledSkillCard(s: NovelSkillDto, busy: Boolean, vm: NovelViewMod
 @Composable
 fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
     val reports by vm.reports.collectAsStateWithLifecycle()
+    val checkJob by vm.checkJob.collectAsStateWithLifecycle()
     val foreshadows by vm.foreshadows.collectAsStateWithLifecycle()
     val timeline by vm.timeline.collectAsStateWithLifecycle()
     val chapters by vm.chapters.collectAsStateWithLifecycle()
@@ -189,13 +193,24 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
             when (sub) {
                 0 -> {
                     item {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("连贯性检查只出报告，绝不擅自改正文。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                            Button(enabled = !busy, onClick = { vm.runConsistencyCheck(novelId, chapterId) }) { Text("检查") }
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("检查先出报告；可逐条点「AI 处理」或整份修订，生成新版本后旧版仍可回退。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                                Button(enabled = !busy, onClick = { vm.runConsistencyCheck(novelId, chapterId) }) {
+                                    Text(if (checkJob?.isActive == true && checkJob?.kind == "check") "检查中…" else "检查")
+                                }
+                            }
+                            checkJob?.let { job ->
+                                val visible = job.isActive || job.status == "failed" || (job.kind == "fix" && (job.status == "done" || job.isActive))
+                                if (visible) {
+                                    Spacer(Modifier.height(6.dp))
+                                    JobProgressCard(job)
+                                }
+                            }
                         }
                     }
                     if (reports.isEmpty()) item { EmptyState("还没有检查报告", "点「检查」让 AI 对照企划、人物、大纲与伏笔审一遍") }
-                    items(reports, key = { it.id }) { r -> ReportCard(r) }
+                    items(reports, key = { it.id }) { r -> ReportCard(r, vm, novelId, busy) }
                 }
                 1 -> {
                     item {
@@ -279,23 +294,94 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
 }
 
 @Composable
-private fun ReportCard(r: ConsistencyReportDto) {
+private fun JobProgressCard(job: ConsistencyJobDto) {
+    var now by remember(job.id) { mutableStateOf(System.currentTimeMillis()) }
+    val startAt = remember(job.id) { System.currentTimeMillis() }
+    LaunchedEffect(job.id, job.status) {
+        while (job.isActive) {
+            delay(500)
+            now = System.currentTimeMillis()
+        }
+        now = System.currentTimeMillis()
+    }
+    val elapsed = ((now - startAt) / 1000L).coerceAtLeast(0L)
     NovelCard {
-        Text("检查报告 · ${formatDayTime(r.createdAt)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-        val c = r.summary.counts
-        Text("确定错误 ${c.error} · 高风险 ${c.highRisk} · 待确认 ${c.needsConfirm} · 建议 ${c.suggestion}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-        r.summary.aiError?.let { Text("AI 审查未跑，只给了本地规则结果：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when {
+                    job.kind == "fix" && job.status == "done" -> "AI 修订结果"
+                    job.kind == "fix" -> "AI 修订进行中"
+                    job.status == "failed" -> "检查失败"
+                    else -> "连贯性检查进行中"
+                },
+                style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+            )
+            Text("${job.progress.coerceIn(0, 100)}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        }
         Spacer(Modifier.height(6.dp))
-        if (r.items.isEmpty()) {
-            Text("这次没发现明显矛盾。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else {
-            r.items.forEach { ItemRow(it) }
+        LinearProgressIndicator(
+            progress = { if (job.isActive) (job.progress.coerceIn(4, 95)) / 100f else job.progress.coerceIn(0, 100) / 100f },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(6.dp))
+        job.stage?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+        job.message?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        when {
+            job.isActive -> Text("已进行 ${elapsed} 秒，完成后会自动刷新报告", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            job.status == "failed" -> Text(job.error ?: "任务失败，可再点一次重试", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            job.status == "done" && job.kind == "fix" -> {
+                val okChapters = job.result?.get("chapters")?.let { el ->
+                    (el as? kotlinx.serialization.json.JsonArray)?.count { item ->
+                        (item as? kotlinx.serialization.json.JsonObject)?.get("ok")?.toString() == "true"
+                    }
+                } ?: 0
+                val skipped = job.result?.get("skipped")?.let { el ->
+                    (el as? kotlinx.serialization.json.JsonArray)?.size
+                } ?: 0
+                val text = job.message ?: if (okChapters > 0) "已修订 $okChapters 章并生成新版本，旧版仍可在章节历史里回退" else "没有生成新版本"
+                Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (okChapters == 0 && skipped > 0) Text("有 $skipped 条没有指向有正文的章节，请手动改设定/大纲或忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
 
 @Composable
-private fun ItemRow(it: ConsistencyItemDto) {
+private fun ReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: String, busy: Boolean) {
+    val openCount = r.items.count { (it.status ?: "open") == "open" }
+    NovelCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("检查报告 · ${formatDayTime(r.createdAt)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                val c = r.summary.counts
+                Text("确定错误 ${c.error} · 高风险 ${c.highRisk} · 待确认 ${c.needsConfirm} · 建议 ${c.suggestion}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                if (openCount != r.items.size) Text("待处理 $openCount / 共 ${r.items.size} 条", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (openCount > 0) {
+                TextButton(enabled = !busy, onClick = { vm.fixConsistency(novelId, r.id, emptyList(), r.chapterId) }) { Text("AI 修订待处理") }
+            }
+        }
+        r.summary.aiError?.let { Text("AI 审查未跑，只给了本地规则结果：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
+        Spacer(Modifier.height(6.dp))
+        if (r.items.isEmpty()) {
+            Text("这次没发现明显矛盾。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            r.items.forEachIndexed { idx, it ->
+                ItemRow(
+                    it = it,
+                    busy = busy,
+                    onFix = { vm.fixConsistency(novelId, r.id, listOf(idx), r.chapterId) },
+                    onIgnore = { vm.markConsistencyItem(novelId, r.id, idx, "ignored") },
+                    onReopen = { vm.markConsistencyItem(novelId, r.id, idx, "open") },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ItemRow(it: ConsistencyItemDto, busy: Boolean, onFix: () -> Unit, onIgnore: () -> Unit, onReopen: () -> Unit) {
+    val status = it.status ?: "open"
     val label = when (it.level) {
         "error" -> "确定错误"
         "high_risk" -> "高风险疑点"
@@ -303,10 +389,34 @@ private fun ItemRow(it: ConsistencyItemDto) {
         else -> "普通建议"
     }
     Column(Modifier.padding(vertical = 4.dp)) {
-        Text("$label · ${it.category ?: "连贯性"}${it.location?.let { " · $it" } ?: ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        Text(it.description, style = MaterialTheme.typography.bodySmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "$label · ${it.category ?: "连贯性"}${it.location?.let { " · $it" } ?: ""}",
+                style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold,
+                color = if (status == "open") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            when (status) {
+                "resolved" -> Text("已处理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                "ignored" -> Text("已忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Text(it.description, style = MaterialTheme.typography.bodySmall, color = if (status == "ignored") MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
         it.suggestion?.takeIf { it.isNotBlank() }?.let {
             Text("建议：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        it.lastError?.takeIf { it.isNotBlank() }?.let {
+            Text("上次处理失败：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+        }
+        if (status == "open") {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(enabled = !busy, onClick = onIgnore) { Text("忽略") }
+                TextButton(enabled = !busy, onClick = onFix) { Text("AI 处理") }
+            }
+        } else if (status == "ignored") {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(enabled = !busy, onClick = onReopen) { Text("恢复待处理") }
+            }
         }
     }
 }

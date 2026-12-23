@@ -85,4 +85,29 @@ class NovelCoreTest {
         assertEquals(WriteOutcome.FAILED, NovelWriteStatus.judge(cancelled))
         assertTrue(NovelWriteStatus.message(cancelled, versionCount = 3).startsWith("写作失败"))
     }
+
+    @Test
+    fun `连贯性任务按状态判断进行中并区分修订类型`() {
+        val queued = ConsistencyJobDto(id = "j1", kind = "check", status = "queued", progress = 0)
+        val running = queued.copy(status = "running", stage = "AI 审查设定与大纲（第一段）", progress = 42)
+        val done = queued.copy(status = "done", progress = 100)
+        val failed = queued.copy(status = "failed", error = "超时")
+        assertTrue(queued.isActive)
+        assertTrue(running.isActive)
+        assertTrue(!done.isActive)
+        assertTrue(!failed.isActive)
+        assertEquals("fix", done.copy(kind = "fix").kind)
+    }
+
+    @Test
+    fun `检查项默认待处理，忽略与已处理可区分`() {
+        val open = ConsistencyItemDto(level = "error", description = "矛盾")
+        assertEquals("open", open.status ?: "open")
+        val ignored = open.copy(status = "ignored")
+        val resolved = open.copy(status = "resolved", newVersionId = "v2")
+        assertEquals("ignored", ignored.status)
+        assertEquals("v2", resolved.newVersionId)
+        assertNull(resolved.lastError)
+        assertEquals(1, listOf(open, ignored, resolved).count { (it.status ?: "open") == "open" })
+    }
 }

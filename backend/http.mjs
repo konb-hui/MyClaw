@@ -878,7 +878,52 @@ export function createHttpRoutes(svc, ctx) {
                 if (m === "GET" && /^\/api\/novels\/[^/]+\/consistency$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]);
                     if (!hasNovel(id)) return true;
-                    return send(res, 200, { reports: nv.consistencyReports(id) }), true;
+                    return send(res, 200, { reports: nv.consistencyReports(id), jobs: nv.consistencyJobs(id) }), true;
+                }
+                if (m === "GET" && /^\/api\/novels\/[^/]+\/consistency\/jobs$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    return send(res, 200, { jobs: nv.consistencyJobs(id) }), true;
+                }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/consistency\/jobs$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const job = nv.startConsistencyCheck(id, body.chapter_id || null);
+                        return send(res, 202, { job }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/consistency\/jobs\/([^/]+)$/.exec(p);
+                if (mm && m === "GET") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    const job = nv.consistencyJob(id, decodeURIComponent(mm[2]));
+                    if (!job) return fail(res, 404, "任务不存在"), true;
+                    return send(res, 200, { job }), true;
+                }
+                mm = /^\/api\/novels\/([^/]+)\/consistency\/reports\/([^/]+)\/items\/([^/]+)$/.exec(p);
+                if (mm && m === "PATCH") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const report = nv.markConsistencyItem(id, decodeURIComponent(mm[2]), Number(mm[3]), String(body.status || "ignored"));
+                        return send(res, 200, { report }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
+                mm = /^\/api\/novels\/([^/]+)\/consistency\/reports\/([^/]+)\/fix$/.exec(p);
+                if (mm && m === "POST") {
+                    const id = decodeURIComponent(mm[1]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const job = nv.startConsistencyFix(id, decodeURIComponent(mm[2]), {
+                            itemIndices: Array.isArray(body.item_indices) ? body.item_indices : [],
+                            chapterId: body.chapter_id || null,
+                        });
+                        return send(res, 202, { job }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
                 }
                 if (m === "POST" && /^\/api\/novels\/[^/]+\/consistency\/check$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]);
