@@ -2,7 +2,6 @@ package com.myclaw.app.ui.novel
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,9 +15,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.NavigateBefore
@@ -42,10 +41,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -56,11 +57,20 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalTextToolbar
+import androidx.compose.ui.platform.TextToolbar
+import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -72,9 +82,12 @@ import com.myclaw.app.data.AnnotationDto
 import com.myclaw.app.data.NovelRepository
 import com.myclaw.app.data.NovelSelection
 import com.myclaw.app.data.RevisionResult
+import com.myclaw.app.data.SelectionAnchor
 import com.myclaw.app.data.VersionDto
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private enum class ReaderPanel { NONE, TOC, VERSIONS, ANNOTATIONS, SETTINGS }
 
@@ -109,18 +122,30 @@ fun NovelReaderScreen(
     var searchOpen by remember { mutableStateOf(false) }
     var annoQuote by remember { mutableStateOf<String?>(null) }
     var annoParagraph by remember { mutableStateOf<Int?>(null) }
+    var annoRange by remember { mutableStateOf<SelectionAnchor?>(null) }
     var annoError by remember { mutableStateOf<String?>(null) }
     var annoOpinion by remember { mutableStateOf("") }
     var annoMode by remember { mutableStateOf("local") }
     var result by remember { mutableStateOf<RevisionResult?>(null) }
     var lastApplyId by remember { mutableStateOf<String?>(null) }
 
-    val listState = rememberLazyListState()
+    val scrollState = rememberScrollState()
+    val clipboard = LocalClipboardManager.current
+    val readerToolbar = remember { ReaderTextToolbar() }
     val scope = rememberCoroutineScope()
     val current = versions.firstOrNull { it.id == chapter?.currentVersionId } ?: versions.firstOrNull()
     val shownVersion = previewVersion ?: current
     val content = shownVersion?.content.orEmpty()
-    val paragraphs = remember(content) { content.split(Regex("\\n+")).map { it.trim() }.filter { it.isNotEmpty() } }
+    val bodyText = remember(content, search) { highlight(content, search) }
+    // 整章正文放进一个只读文本框：选区能跨段落自由拖选，且能直接拿到准确字符选区。
+    var fieldValue by remember(content, search) { mutableStateOf(TextFieldValue(annotatedString = bodyText)) }
+    val selectedRange: Pair<Int, Int>? = remember(fieldValue.selection, content) {
+        val sel = fieldValue.selection
+        if (content.isEmpty() || sel.collapsed) return@remember null
+        val a = sel.min.coerceIn(0, content.length)
+        val b = sel.max.coerceIn(0, content.length)
+        if (a == b) null else a to b
+    }
     val bgPair = readerBackgrounds[prefs.background]
     val bg = bgPair?.first ?: MaterialTheme.colorScheme.background
     val fg = bgPair?.second ?: MaterialTheme.colorScheme.onBackground
@@ -128,16 +153,21 @@ fun NovelReaderScreen(
 
     LaunchedEffect(novelId, chapterId) {
         vm.loadChapter(novelId, chapterId)
-        val (cid, pos) = vm.readingProgress(novelId)
-        if (cid == chapterId && pos > 0) {
-            listState.scrollToItem(pos / 400)
-        }
     }
     LaunchedEffect(content) {
         if (!editMode) editText = content
     }
-    LaunchedEffect(Unit) {
-        snapshotFlow { listState.firstVisibleItemIndex * 400 }
+    LaunchedEffect(content, chapterId) {
+        if (content.isEmpty()) return@LaunchedEffect
+        val (cid, pos) = vm.readingProgress(novelId)
+        if (cid == chapterId && pos > 0) {
+            snapshotFlow { scrollState.maxValue }.first { it > 0 }
+            scrollState.scrollTo(pos.coerceIn(0, scrollState.maxValue))
+        }
+    }
+    LaunchedEffect(content, chapterId) {
+        if (content.isEmpty()) return@LaunchedEffect
+        snapshotFlow { scrollState.value }
             .distinctUntilChanged()
             .collect { vm.saveReadingProgress(novelId, chapterId, it) }
     }
@@ -145,7 +175,27 @@ fun NovelReaderScreen(
     val idx = chapters.indexOfFirst { it.id == chapterId }
     val prev = chapters.getOrNull(idx - 1)
     val next = chapters.getOrNull(idx + 1)
-    val progress by remember { derivedStateOf { if (paragraphs.isEmpty()) 0 else ((listState.firstVisibleItemIndex + 1) * 100 / paragraphs.size).coerceIn(0, 100) } }
+    val progress by remember(content) {
+        derivedStateOf {
+            val max = scrollState.maxValue
+            if (content.isEmpty() || max <= 0) 0 else (scrollState.value * 100f / max).toInt().coerceIn(0, 100)
+        }
+    }
+
+    val openAnnotationDialog: (Pair<Int, Int>) -> Unit = { range ->
+        val anchor = NovelSelection.anchorForRange(content, range.first, range.second)
+        if (anchor == null) {
+            // 选区全是空白：直接清掉，不弹窗
+            fieldValue = fieldValue.copy(selection = TextRange.Zero)
+        } else {
+            annoRange = anchor
+            annoQuote = anchor.quote
+            annoParagraph = anchor.paragraphIndex
+            annoError = null
+            annoOpinion = ""
+            annoMode = "local"
+        }
+    }
 
     Scaffold(
         containerColor = bg,
@@ -176,10 +226,9 @@ fun NovelReaderScreen(
                     actions = {
                         IconButton(onClick = { searchOpen = !searchOpen }) { Icon(Icons.Filled.Search, "正文搜索") }
                         IconButton(onClick = {
-                            val at = listState.firstVisibleItemIndex * 400
-                            vm.toggleBookmark(novelId, chapterId, at)
+                            vm.toggleBookmark(novelId, chapterId, scrollState.value)
                         }) {
-                            Icon(if (listState.firstVisibleItemIndex in bookmarks) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder, "书签")
+                            Icon(if (bookmarks.any { abs(it - scrollState.value) <= 240 }) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder, "书签")
                         }
                         IconButton(onClick = { panel = ReaderPanel.TOC }) { Icon(Icons.Filled.MenuBook, "目录") }
                         IconButton(onClick = { panel = ReaderPanel.ANNOTATIONS }) { Icon(Icons.Filled.Comment, "批注 ${annotations.size}") }
@@ -224,77 +273,92 @@ fun NovelReaderScreen(
                 Column(Modifier.align(Alignment.Center).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("这一章还没有正文", color = fg, style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
-                    Text("长按段落可以加批注；也可以让 AI 按大纲来写。", color = fg.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
+                    Text("长按正文选中文字，可跨段拖选；也可以让 AI 按大纲来写。", color = fg.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(12.dp))
                     Button(onClick = { vm.writeChapter(novelId, chapterId) }) { Text("让 AI 写这一章") }
                     Spacer(Modifier.height(6.dp))
                     TextButton(onClick = { editMode = true; editText = "" }) { Text("自己写正文") }
                 }
             } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp, 16.dp, 20.dp, 60.dp),
-                    verticalArrangement = Arrangement.spacedBy((prefs.fontSize * 0.55f).dp),
+                Column(
+                    Modifier.fillMaxSize().verticalScroll(scrollState)
+                        .padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 96.dp),
                 ) {
                     if (previewVersion != null) {
-                        item {
-                            Row(
-                                Modifier.fillMaxWidth().background(Color(0xFFFFB74D).copy(alpha = 0.2f)).padding(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("正在预览旧版 v${previewVersion?.versionNo}", style = MaterialTheme.typography.labelSmall, color = fg)
-                                Spacer(Modifier.weight(1f))
-                                TextButton(onClick = {
-                                    previewVersion?.let { vm.restoreVersion(novelId, chapterId, it.id) { previewVersion = null } }
-                                }) { Text("恢复这一版") }
-                                TextButton(onClick = { previewVersion = null }) { Text("回到当前") }
-                            }
+                        Row(
+                            Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                                .background(Color(0xFFFFB74D).copy(alpha = 0.2f)).padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("正在预览旧版 v${previewVersion?.versionNo}", style = MaterialTheme.typography.labelSmall, color = fg)
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = {
+                                previewVersion?.let { vm.restoreVersion(novelId, chapterId, it.id) { previewVersion = null } }
+                            }) { Text("恢复这一版") }
+                            TextButton(onClick = { previewVersion = null }) { Text("回到当前") }
                         }
                     }
                     if (searchOpen) {
-                        item {
-                            OutlinedTextField(
-                                value = search,
-                                onValueChange = { search = it },
-                                placeholder = { Text("在正文中查找") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                            )
-                        }
+                        OutlinedTextField(
+                            value = search,
+                            onValueChange = { search = it },
+                            placeholder = { Text("在正文中查找") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                        )
                     }
-                    itemsIndexed(paragraphs, key = { i, _ -> "$content:$i" }) { i, p ->
-                        val noteCount = annotations.count { it.quote.isNotBlank() && p.contains(it.quote) }
-                        SelectionContainer {
-                            Text(
-                                text = highlight(p, search),
+                    // 整章合成一个只读文本框，原生选区才能跨段拖选；选区偏移与 content 逐字符一致。
+                    CompositionLocalProvider(LocalTextToolbar provides readerToolbar) {
+                        BasicTextField(
+                            value = fieldValue,
+                            onValueChange = { nv ->
+                                // 只读正文：只接收选区变化，正文始终以当前版本内容为准
+                                fieldValue = TextFieldValue(annotatedString = bodyText, selection = nv.selection)
+                            },
+                            readOnly = true,
+                            textStyle = TextStyle(
                                 color = fg,
                                 fontSize = prefs.fontSize.sp,
                                 lineHeight = (prefs.fontSize * prefs.lineHeight).sp,
                                 fontFamily = FontFamily.Serif,
                                 textAlign = TextAlign.Justify,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .combinedClickable(
-                                        onClick = {},
-                                        onLongClick = {
-                                            annoQuote = p
-                                            annoParagraph = i
-                                            annoError = null
-                                            annoOpinion = ""
-                                            annoMode = "local"
-                                        },
-                                    )
-                                    .padding(vertical = 2.dp),
-                            )
-                        }
-                        if (noteCount > 0) {
+                            ),
+                            cursorBrush = SolidColor(Color.Transparent),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        "长按正文开始选择，拖动两端可跨段选中；选中后点「AI 改这段」或「加批注」。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = fg.copy(alpha = 0.55f),
+                    )
+                }
+
+                selectedRange?.let { range ->
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 6.dp,
+                        shadowElevation = 6.dp,
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             Text(
-                                "$noteCount 条批注 · 长按这段文字可继续提意见",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(top = 2.dp),
+                                "已选 ${range.second - range.first} 字",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f),
                             )
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(content.substring(range.first, range.second)))
+                            }) { Text("复制") }
+                            TextButton(onClick = { openAnnotationDialog(range) }) { Text("加批注") }
+                            Button(onClick = { openAnnotationDialog(range) }) { Text("AI 改这段") }
+                            // 两个入口都进同一个意见框，由「只存批注 / 保存并 AI 改」决定是否立刻改稿
                         }
                     }
                 }
@@ -316,7 +380,10 @@ fun NovelReaderScreen(
                                 panel = ReaderPanel.NONE; onSwitchChapter(it)
                             }, onJumpBookmark = { pos ->
                                 panel = ReaderPanel.NONE
-                                scope.launch { listState.scrollToItem(pos / 400) }
+                                scope.launch {
+                                    snapshotFlow { scrollState.maxValue }.first { it > 0 }
+                                    scrollState.scrollTo(pos.coerceIn(0, scrollState.maxValue))
+                                }
                             }, onClose = { panel = ReaderPanel.NONE })
                             ReaderPanel.VERSIONS -> VersionsPanel(versions, current, onPreview = {
                                 previewVersion = it
@@ -341,13 +408,47 @@ fun NovelReaderScreen(
         }
     }
 
+    val submitAnnotation: (Boolean) -> Unit = { applyNow ->
+        val raw = annoQuote.orEmpty()
+        val original = annoRange
+        val anchor = if (original != null && raw == original.quote) original
+            else NovelSelection.locate(content, raw, annoParagraph ?: original?.paragraphIndex)
+        if (anchor == null) {
+            annoError = "选区在正文里无法唯一定位（可能多段重复出现或已变动），请少选几个字或换一处再试。"
+        } else {
+            vm.createAnnotation(
+                novelId,
+                AnnotationCreateRequest(
+                    chapterId = chapterId,
+                    targetVersionId = shownVersion?.id,
+                    quote = anchor.quote,
+                    opinion = annoOpinion.trim(),
+                    mode = annoMode,
+                    anchorBefore = anchor.anchorBefore,
+                    anchorAfter = anchor.anchorAfter,
+                    paragraphIndex = anchor.paragraphIndex,
+                    selectionStart = anchor.start,
+                    selectionEnd = anchor.end,
+                ),
+            ) { aid ->
+                annoQuote = null
+                annoError = null
+                annoRange = null
+                fieldValue = fieldValue.copy(selection = TextRange.Zero)
+                if (applyNow) {
+                    lastApplyId = aid
+                    vm.applyAnnotation(novelId, aid) { result = it }
+                }
+            }
+        }
+    }
     annoQuote?.let { q ->
         AlertDialog(
-            onDismissRequest = { annoQuote = null },
+            onDismissRequest = { annoQuote = null; annoRange = null },
             title = { Text("给选中的文字提意见") },
             text = {
                 Column {
-                    Text("可以只留其中半句 / 一句，不必等于整段；选区必须在正文里能唯一定位。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("可以跨段多选，也可以只留其中半句 / 一句；选区必须在正文里能唯一定位。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(6.dp))
                     OutlinedTextField(
                         value = q,
@@ -369,30 +470,18 @@ fun NovelReaderScreen(
                 }
             },
             confirmButton = {
-                TextButton(enabled = annoOpinion.isNotBlank() && !q.isNullOrBlank(), onClick = {
-                    val anchor = NovelSelection.locate(content, q.orEmpty(), annoParagraph)
-                    if (anchor == null) {
-                        annoError = "选区在正文里无法唯一定位（可能重复出现或跨段），请多带几个字或只选同一段里的句子。"
-                    } else {
-                        vm.createAnnotation(
-                            novelId,
-                            AnnotationCreateRequest(
-                                chapterId = chapterId,
-                                targetVersionId = shownVersion?.id,
-                                quote = anchor.quote,
-                                opinion = annoOpinion.trim(),
-                                mode = annoMode,
-                                anchorBefore = anchor.anchorBefore,
-                                anchorAfter = anchor.anchorAfter,
-                                paragraphIndex = anchor.paragraphIndex,
-                                selectionStart = anchor.start,
-                                selectionEnd = anchor.end,
-                            ),
-                        ) { annoQuote = null; annoError = null }
-                    }
-                }) { Text("保存批注") }
+                Row {
+                    TextButton(
+                        enabled = annoOpinion.isNotBlank() && q.isNotBlank() && !busy,
+                        onClick = { submitAnnotation(false) },
+                    ) { Text("只存批注") }
+                    Button(
+                        enabled = annoOpinion.isNotBlank() && q.isNotBlank() && !busy,
+                        onClick = { submitAnnotation(true) },
+                    ) { Text("保存并 AI 改") }
+                }
             },
-            dismissButton = { TextButton(onClick = { annoQuote = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { annoQuote = null; annoRange = null }) { Text("取消") } },
         )
     }
     result?.let { r ->
@@ -456,8 +545,8 @@ private fun TocPanel(
             Spacer(Modifier.height(8.dp))
             Text("本章书签", style = MaterialTheme.typography.labelLarge)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                bookmarks.sorted().forEach { b ->
-                    FilterChip(selected = false, onClick = { onJumpBookmark(b * 400) }, label = { Text("位置 ${b + 1}") })
+                bookmarks.sorted().forEachIndexed { i, b ->
+                    FilterChip(selected = false, onClick = { onJumpBookmark(b) }, label = { Text("书签 ${i + 1}") })
                 }
             }
         }
@@ -508,7 +597,7 @@ private fun AnnotationsPanel(
         Text("本章批注", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(8.dp))
         if (annotations.isEmpty()) {
-            Text("还没有批注。读的时候长按某一段，就能给这段文字提意见。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("还没有批注。在正文里长按选中文字（可跨段），再点「加批注」或「AI 改这段」。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(annotations, key = { it.id }) { a ->
@@ -543,5 +632,25 @@ private fun ReaderSettingsPanel(prefs: NovelRepository.ReaderPrefs, onPrefs: (No
         }
         Spacer(Modifier.height(8.dp))
         TextButton(onClick = onEdit) { Icon(Icons.Filled.Tune, null); Text("进入手动编辑（生成新版本）") }
+    }
+}
+
+/** 接管系统文字选择工具栏：不弹系统浮条，改由阅读页底部操作条处理复制 / 批注 / AI 改。 */
+private class ReaderTextToolbar : TextToolbar {
+    override var status: TextToolbarStatus = TextToolbarStatus.Hidden
+        private set
+
+    override fun showMenu(
+        rect: Rect,
+        onCopyRequested: (() -> Unit)?,
+        onPasteRequested: (() -> Unit)?,
+        onCutRequested: (() -> Unit)?,
+        onSelectAllRequested: (() -> Unit)?,
+    ) {
+        status = TextToolbarStatus.Shown
+    }
+
+    override fun hide() {
+        status = TextToolbarStatus.Hidden
     }
 }

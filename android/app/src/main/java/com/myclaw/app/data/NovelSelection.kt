@@ -66,13 +66,36 @@ object NovelSelection {
         if (cands.isEmpty()) return null
         if (preferredParagraph != null) {
             val para = paras.getOrNull(preferredParagraph) ?: return null
-            cands = cands.filter { it.first >= para.start && it.last < para.end }
+            val inside = cands.filter { it.first >= para.start && it.last < para.end }
+            // 选区可以跨段：从首选段落开始、一直连到后面几段也算合法候选
+            val fromHere = if (quote.contains('\n')) cands.filter { it.first >= para.start && it.first < para.end } else emptyList()
+            cands = if (inside.isNotEmpty()) inside else fromHere
             if (cands.isEmpty()) return null
         }
         if (cands.size != 1) return null
         val r = cands[0]
         val start = r.first
         val end = r.last + 1
+        val pIdx = paras.indexOfFirst { start >= it.start && start < it.end }
+        val before = if (start > 0) content.substring(maxOf(0, start - ANCHOR_LEN), start) else null
+        val after = if (end < content.length) content.substring(end, minOf(content.length, end + ANCHOR_LEN)) else null
+        return SelectionAnchor(start, end, pIdx, quote, before, after)
+    }
+
+    /**
+     * 把阅读器里的字符选区（可跨多段、含换行）转成选区锚点。
+     * 首尾空白会收缩掉，保证 quote 与 content.substring(start, end) 逐字符一致，
+     * 后端 createAnnotation 的偏移校验才能通过。全部是空白时返回 null。
+     */
+    fun anchorForRange(content: String, rawStart: Int, rawEnd: Int): SelectionAnchor? {
+        var start = rawStart.coerceIn(0, content.length)
+        var end = rawEnd.coerceIn(0, content.length)
+        if (start > end) start = end.also { end = start }
+        while (start < end && content[start].isWhitespace()) start++
+        while (end > start && content[end - 1].isWhitespace()) end--
+        if (start >= end) return null
+        val quote = content.substring(start, end)
+        val paras = splitParagraphs(content)
         val pIdx = paras.indexOfFirst { start >= it.start && start < it.end }
         val before = if (start > 0) content.substring(maxOf(0, start - ANCHOR_LEN), start) else null
         val after = if (end < content.length) content.substring(end, minOf(content.length, end + ANCHOR_LEN)) else null

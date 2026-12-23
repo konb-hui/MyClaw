@@ -554,7 +554,52 @@ ok("归属隔离：别的 user 看不到", () => {
     assert.throws(() => nv.createAnnotation(novelId, {
         chapter_id: dup2.c.id, quote: "门开了", opinion: "x", mode: "local", selection_start: 0, selection_end: 1,
     }), /不一致|不合法/);
-    console.log("  ok 局部修改：漏段/乱序/改选区外/空返回/80%陷阱/重复文本全部按规则拒绝");
+    // 跨段选区：一次选中多段（含换行）并让 AI 改，选区外正文必须原样保留
+    const multiContent = "第一段：夜里两点十七分，他被手腕的疤烫醒。\n\n第二段：墙上多出一道缝，正对着床。\n\n第三段：他摸到一把旧铜钥匙。\n\n第四段：天快亮时，他给母亲打了电话。";
+    const multiQuote = "第一段：夜里两点十七分，他被手腕的疤烫醒。\n\n第二段：墙上多出一道缝，正对着床。";
+    const multiCase = makeLocalCase("跨段选区", multiContent, multiQuote, { paragraph_index: 0 });
+    assert.equal(multiCase.a.selection_start, 0);
+    assert.equal(multiCase.a.selection_end, multiQuote.length);
+    assert.ok(multiCase.a.quote.includes("\n\n"));
+    const multiExpected = multiContent.replace("正对着床。", "正对着他的床，缝在轻轻翕动。");
+    aiReply = multiExpected + "\n===AI_META===\n{}";
+    const multiRes = await nv.applyAnnotation(novelId, multiCase.a.id);
+    assert.equal(multiRes.ok, true, "跨段选区应能成功：" + (multiRes.error || ""));
+    assert.equal(multiRes.version.content, multiExpected);
+    assert.ok(multiRes.version.content.endsWith("第三段：他摸到一把旧铜钥匙。\n\n第四段：天快亮时，他给母亲打了电话。"), "选区之外的段落必须原样保留");
+    // 跨段选区不带偏移时：从指定段落起始、唯一匹配仍可定位；重复出现则拒绝
+    const crossNoOffset = makeLocalCase("跨段无偏移", multiContent, multiQuote, { omitOffsets: true, paragraph_index: 0 });
+    const locCross = nv.createAnnotation(novelId, {
+        chapter_id: crossNoOffset.c.id, target_version_id: crossNoOffset.v.id, quote: multiQuote,
+        opinion: "改一下", mode: "local", paragraph_index: 0,
+    });
+    assert.equal(nv.annotation(novelId, locCross.id).paragraph_index, 0);
+    const dupCross = "甲段。\n\n乙段。\n\n甲段。\n\n乙段。";
+    const dupCrossCase = makeLocalCase("跨段重复歧义", dupCross, "甲段。\n\n乙段。", { omitOffsets: true, noAnchors: true });
+    const aiCountCross = aiCalls.length;
+    aiReply = dupCross.replace("甲段。\n\n乙段。", "甲段改。\n\n乙段。") + "\n===AI_META===\n{}";
+    const dupCrossRes = await nv.applyAnnotation(novelId, dupCrossCase.a.id);
+    assert.equal(dupCrossRes.ok, false);
+    assert.equal(dupCrossRes.code, "selection_ambiguous");
+    assert.equal(aiCalls.length, aiCountCross, "跨段重复歧义时不得调用 AI");
+    // 超长跨段选区（>4000 字）：原文片段不得被截断，偏移仍能与定位一致
+    const longPara = "第N段：夜里两点十七分，墙上的缝轻轻翕动，他摸到一把旧铜钥匙。\n\n";
+    let longContent = "", longQuote = "";
+    for (let i = 0; i < 160; i++) {
+        const p = longPara.replace("N", String(i + 1));
+        longContent += p;
+        if (i < 140) longQuote += p;
+    }
+    longContent = longContent.trimEnd();
+    assert.ok(longQuote.length > 4000, "测试选区应超过 4000 字");
+    const longCase = makeLocalCase("超长跨段选区", longContent, longQuote.trimEnd(), { paragraph_index: 0 });
+    assert.equal(longCase.a.quote.length, longQuote.trimEnd().length, "超长选区原文片段不得被截断");
+    const longExpected = longContent.replace("第140段：", "第140段（改）：");
+    aiReply = longExpected + "\n===AI_META===\n{}";
+    const longRes = await nv.applyAnnotation(novelId, longCase.a.id);
+    assert.equal(longRes.ok, true, "超长跨段选区应能成功：" + (longRes.error || ""));
+    assert.equal(longRes.version.content, longExpected);
+    console.log("  ok 局部修改：跨多段选区（含超长选区）可保存偏移、局部改写并保留选区外原文");
 
     // 9m. P0 写作真正注入已启用 Skill 内容（按任务挑选、停用不注入、安装/停用/卸载文件状态）
     const cwSkillId = nv.skills().find((x) => x.name === "chapter-writer").id;

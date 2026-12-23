@@ -345,7 +345,7 @@ export function createAnnotation(db, novelId, input) {
     db.prepare(`INSERT INTO novel_annotations
         (id, novel_id, chapter_id, target_version_id, quote, anchor_before, anchor_after, paragraph_index, selection_start, selection_end, opinion, mode, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`)
-        .run(id, novelId, input.chapter_id, input.target_version_id || null, String(input.quote || "").slice(0, 4000),
+        .run(id, novelId, input.chapter_id, input.target_version_id || null, String(input.quote || ""),
             input.anchor_before || null, input.anchor_after || null, input.paragraph_index ?? null,
             selStart, selEnd,
             String(input.opinion || "").slice(0, 2000), input.mode || "local", at, at);

@@ -7,7 +7,7 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#技术栈)
 [![Node](https://img.shields.io/badge/Node-24%2B-339933?logo=node.js&logoColor=white)](#服务端)
 [![Protocol](https://img.shields.io/badge/MyClaw%20protocol-2-blue)](#接口一览)
-[![Version](https://img.shields.io/badge/version-0.1.46-orange)](docs/BUILD.md)
+[![Version](https://img.shields.io/badge/version-0.1.47-orange)](docs/BUILD.md)
 [![CI](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml/badge.svg)](https://github.com/konb-hui/MyClaw/actions/workflows/ci.yml)
 
 MyClaw 由两部分组成：
@@ -457,6 +457,7 @@ OpenCode 的模型由它自己的配置决定，不要在 MyClaw 里给它塞 Co
 
 | 版本 | 内容 |
 | --- | --- |
+| 0.1.47 | 阅读器改为整章只读文本框，支持跨多段自由拖选，选中即出现底部操作条（复制 / 加批注 / AI 改这段）；保存准确字符起止与前后文锚点，跨段局部改写及超长选区通过安全闸且选区外正文逐字符保留；补 Android 与后端回归测试 |
 | 0.1.46 | 连贯性检查的设定/人物档案/大纲/章节大纲改由 AI 直接修订：AI 返回结构化修改，后端校验原文片段唯一命中后落库；企划生成新版本保留旧版，人物/大纲/章节大纲记录改动前后；校验失败整条拒收不改文档；需手动条目可再点 AI 处理；补后端回归测试 |
 | 0.1.45 | 检查项处理状态清晰化：无正文等条目给明确原因，每条显示待处理/已处理/需手动/已忽略，已处理带新版本号，报告头显示各类计数 |
 | 0.1.44 | 连贯性检查改后台任务并带阶段/百分比进度；检查后每条可让 AI 修订或忽略，整份报告可一键修订并生成新版本（旧版保留可回退，空/截断结果拒收）；schema v9 新增连贯性任务表；补后端与 Android 单测 |

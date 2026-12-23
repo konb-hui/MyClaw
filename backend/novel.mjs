@@ -402,7 +402,10 @@ ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} 
         if (Number.isInteger(anno?.paragraph_index)) {
             const para = paras[anno.paragraph_index];
             if (!para) return null;
-            cands = cands.filter((c) => c.start >= para.start && c.end <= para.end);
+            const inside = cands.filter((c) => c.start >= para.start && c.end <= para.end);
+            // 选区允许跨多段：从该段开始、延伸到后面段落里的整段匹配也算候选
+            const fromHere = quote.includes("\n") ? cands.filter((c) => c.start >= para.start && c.start < para.end) : [];
+            cands = inside.length ? inside : fromHere;
             if (!cands.length) return null;
         }
         const before = typeof anno?.anchor_before === "string" && anno.anchor_before ? anno.anchor_before : "";
@@ -511,7 +514,8 @@ ${target.content.slice(0, 12000)}
         try {
             const raw = await ai({ prompt, maxChars: 30000, signal });
             const cut = raw.indexOf("===AI_META===");
-            const newContent = (cut >= 0 ? raw.slice(0, cut) : raw).trim();
+            const rawContent = cut >= 0 ? raw.slice(0, cut) : raw;
+            const newContent = rawContent.trim();
             let meta = null;
             if (cut >= 0) {
                 const metaRaw = raw.slice(cut + "===AI_META===".length).trim();
@@ -528,8 +532,15 @@ ${target.content.slice(0, 12000)}
                 throw Object.assign(new Error("AI 返回的正文为空，已拒绝保存"), { code: "empty_result" });
             }
             // 局部修改严格安全闸：选区之外逐字符必须和原稿一致，不靠段落保留率。
+            // 原文末尾带空行时 trim 会破坏后缀逐字符比对，因此优先验收原始返回，再退回去空白版本。
+            let finalContent = newContent;
             if (anno.mode === "local") {
-                const verdict = validateLocalRewrite(target.content, newContent, loc);
+                let verdict = validateLocalRewrite(target.content, rawContent, loc);
+                finalContent = rawContent;
+                if (!verdict.ok) {
+                    verdict = validateLocalRewrite(target.content, newContent, loc);
+                    finalContent = newContent;
+                }
                 if (!verdict.ok) {
                     ns.updateAnnotation(db, annoId, novelId, { status: "failed", ai_result: { error: verdict.error, code: verdict.code, meta } });
                     ns.updateRevisionTask(db, task.id, novelId, { status: "failed", error: verdict.error });
@@ -538,10 +549,10 @@ ${target.content.slice(0, 12000)}
                     return { ok: false, code: verdict.code, error: verdict.error, task, task_id: task.id };
                 }
             }
-            const diff = simpleDiff(target.content, newContent);
+            const diff = simpleDiff(target.content, finalContent);
             const result = tx(db, () => {
                 const v = ns.addVersion(db, novelId, ch.id, {
-                    content: newContent, source: anno.mode === "local" ? "ai_local" : anno.mode === "polish" ? "ai_polish" : "ai_restructure",
+                    content: finalContent, source: anno.mode === "local" ? "ai_local" : anno.mode === "polish" ? "ai_polish" : "ai_restructure",
                     reason: `批注修改：${anno.opinion.slice(0, 80)}`,
                     parentVersionId: target.id, annotationId: annoId, taskId: task.id,
                     changeNote: {

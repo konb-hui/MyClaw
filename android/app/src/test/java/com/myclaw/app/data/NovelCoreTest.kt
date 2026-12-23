@@ -55,11 +55,44 @@ class NovelCoreTest {
     }
 
     @Test
-    fun `选区跨段或找不到时拒绝保存`() {
-        val content = "第一段内容。\n\n第二段内容。"
-        assertNull(NovelSelection.locate(content, "内容。\n\n第二段", preferredParagraph = 0))
+    fun `选区跨多段且原文唯一时可定位并保留跨段偏移`() {
+        val content = "第一段内容。\n\n第二段内容。\n\n第三段。"
+        val quote = "第一段内容。\n\n第二段内容。"
+        val a = NovelSelection.locate(content, quote, preferredParagraph = 0)
+        assertNotNull(a)
+        a!!
+        assertEquals(0, a.start)
+        assertEquals(quote.length, a.end)
+        assertEquals(quote, content.substring(a.start, a.end))
+        assertEquals(0, a.paragraphIndex)
+        // 跨段重复出现又无偏移/锚点仍然拒绝
+        val dup = "甲段。\n\n乙段。\n\n甲段。\n\n乙段。"
+        assertNull(NovelSelection.locate(dup, "甲段。\n\n乙段。", preferredParagraph = null))
         assertNull(NovelSelection.locate(content, "不存在的句子", preferredParagraph = 0))
         assertNull(NovelSelection.locate(content, "  ", preferredParagraph = 0))
+    }
+
+    @Test
+    fun `阅读器字符选区转锚点时收缩首尾空白且偏移与原文一致`() {
+        val content = "第一段。\n\n第二段开头，第二段结尾。\n\n第三段。"
+        val rawStart = content.indexOf("\n\n第二段") + 1 // 带上了前面的换行
+        val rawEnd = content.indexOf("第二段结尾。") + "第二段结尾。".length
+        val a = NovelSelection.anchorForRange(content, rawStart, rawEnd)
+        assertNotNull(a)
+        a!!
+        assertEquals("第二段开头，第二段结尾。", a.quote)
+        assertEquals(a.quote, content.substring(a.start, a.end))
+        assertEquals(1, a.paragraphIndex)
+        assertTrue(a.start > rawStart)
+        // 跨多段：从第一段中间选到第三段中间
+        val multi = NovelSelection.anchorForRange(content, content.indexOf("一段"), content.indexOf("三段") + 2)
+        assertNotNull(multi)
+        multi!!
+        assertTrue(multi.quote.contains("\n\n第二段"))
+        assertTrue(multi.quote.contains("\n\n第三段"))
+        assertEquals(multi.quote, content.substring(multi.start, multi.end))
+        assertNull(NovelSelection.anchorForRange(content, 0, 0))
+        assertNull(NovelSelection.anchorForRange(content, content.indexOf("\n\n"), content.indexOf("第二段")))
     }
 
     @Test
