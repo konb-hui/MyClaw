@@ -116,6 +116,8 @@ class NovelRepository(private val container: com.myclaw.app.AppContainer) {
         safe { api.patchConsistencyItem(id, rid, idx, ConsistencyItemStatusRequest(status)).report }
     suspend fun deleteConsistencyItem(id: String, rid: String, idx: Int) =
         safe { api.deleteConsistencyItem(id, rid, idx).report }
+    suspend fun commonsenseReview(id: String, chapterId: String? = null) =
+        safe { api.commonsenseReview(id, CheckRequest(chapterId)).report }
     suspend fun fixConsistency(id: String, rid: String, indices: List<Int>, chapterId: String? = null) =
         safe { api.fixConsistency(id, rid, ConsistencyFixRequest(indices, chapterId)).job }
     suspend fun foreshadows(id: String, status: String? = null) = safe { api.foreshadows(id, status).foreshadows }

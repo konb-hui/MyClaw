@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { wrapNovelAi, literaryStatus, verifyLocalPackage, resolveNovelProfile, literaryRequestRecords } from "./literary.mjs";
+import { wrapNovelAi, literaryStatus, verifyLocalPackage, resolveNovelProfile, literaryRequestRecords, getLiteraryEngine } from "./literary.mjs";
 
 // 规则包本地校验：版本/哈希可核对
 const verify = verifyLocalPackage();
@@ -66,6 +66,33 @@ assert.ok(logs.some((s) => s.includes('"request_id"')));
     assert.ok(verifyLocalPackage(dir).problems.some((p) => p.includes("缺失")));
 }
 
+// 运行时缓存失效：规则包更新后自动重校验；损坏后 fail-closed 不用旧缓存
+{
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "le-runtime-"));
+    fs.cpSync(new URL("./literary-engine", import.meta.url), dir, { recursive: true });
+    const e1 = getLiteraryEngine(dir);
+    assert.equal(getLiteraryEngine(dir), e1, "未变化时用缓存");
+    // 模拟同步更新：改规则文件并同步更新清单哈希与 exported_at
+    const stylePath = path.join(dir, "core/style.md");
+    fs.appendFileSync(stylePath, "\n<!-- 更新 -->\n");
+    const manPath = path.join(dir, "package-manifest.json");
+    const man = JSON.parse(fs.readFileSync(manPath, "utf8"));
+    const { createHash } = await import("node:crypto");
+    man.files["core/style.md"] = createHash("sha256").update(fs.readFileSync(stylePath, "utf8")).digest("hex");
+    man.package_hash = createHash("sha256").update(Object.keys(man.files).sort().map((k) => `${k}:${man.files[k]}`).join("\n")).digest("hex");
+    man.exported_at = new Date().toISOString();
+    fs.writeFileSync(manPath, JSON.stringify(man, null, 2));
+    const e2 = getLiteraryEngine(dir);
+    assert.notEqual(e2, e1, "清单变化后应自动重新加载，无需手动 reset");
+    assert.ok(e2.modules.style.content.includes("更新"));
+    // 更新后损坏：清单再变但文件哈希不符 -> fail-closed，且不回退旧缓存
+    man.exported_at = new Date(Date.now() + 1000).toISOString();
+    man.files["core/style.md"] = "0".repeat(64);
+    fs.writeFileSync(manPath, JSON.stringify(man, null, 2));
+    assert.throws(() => getLiteraryEngine(dir), /fail-closed/);
+    assert.throws(() => getLiteraryEngine(dir), /fail-closed/, "损坏状态下不得恢复旧缓存");
+}
+
 // 所有小说 AI 入口带任务标记；普通聊天不加载 Engine
 for (const f of ["novel.mjs", "novel-tools.mjs", "novel-learning.mjs", "novel-growth.mjs", "novel-memory.mjs"]) {
     const src = fs.readFileSync(new URL(`./${f}`, import.meta.url), "utf8");
@@ -87,10 +114,27 @@ for (const f of ["brain.mjs", "service.mjs", "http.mjs"]) {
     const fake = async ({ system, prompt }) => {
         systems.push(system);
         if (prompt.includes("小说记忆提取员")) return JSON.stringify({ chapter_summary: { one_line: "s", detail: "s" }, memories: [] });
-        if (prompt.includes("常识与逻辑专项审查")) return JSON.stringify([
-            { dimension: "物件", location: "第1章开头", quote: "他把手机揣进口袋", description: "手机此前已摔碎关机，后文又正常使用", impact: "物件状态矛盾", suggestion: "补一句换了备用机", severity: "high_risk" },
-            { dimension: "人物认知", location: "第1章中段", quote: "她知道他的名字", description: "她不可能知道未被告知的名字", impact: "信息差穿帮", suggestion: "改为先问名", severity: "error" },
-        ]);
+        if (prompt.includes("常识与逻辑专项审查")) {
+            if (globalThis.__leMode === "missing") return JSON.stringify({ dimensions: [
+                { dimension: "物件", status: "clear", note: "无" }], items: [] });
+            if (globalThis.__leMode === "invalid") return JSON.stringify({ dimensions: [
+                ...["物件","现实生活","人物行为","时间","空间","因果","人物认知"].map((d) => ({ dimension: d, status: "clear", note: "" }))],
+                items: [{ dimension: "玄学", location: "x", quote: "y", description: "非法维度条目", impact: "", suggestion: "", severity: "error" }] });
+            if (globalThis.__leMode === "empty") return JSON.stringify({ dimensions: [
+                ...["物件","现实生活","人物行为","时间","空间","因果","人物认知"].map((d) => ({ dimension: d, status: "clear", note: "已审查" }))], items: [] });
+            return JSON.stringify({ dimensions: [
+                { dimension: "物件", status: "issues", note: "手机状态矛盾" },
+                { dimension: "现实生活", status: "clear", note: "" },
+                { dimension: "人物行为", status: "clear", note: "" },
+                { dimension: "时间", status: "clear", note: "" },
+                { dimension: "空间", status: "clear", note: "" },
+                { dimension: "因果", status: "clear", note: "" },
+                { dimension: "人物认知", status: "issues", note: "知道不该知道的名字" }],
+                items: [
+                    { dimension: "物件", location: "第1章开头", quote: "他把手机揣进口袋", description: "手机此前已摔碎关机，后文又正常使用", impact: "物件状态矛盾", suggestion: "补一句换了备用机", severity: "high_risk" },
+                    { dimension: "人物认知", location: "第1章中段", quote: "她知道他的名字", description: "她不可能知道未被告知的名字", impact: "信息差穿帮", suggestion: "改为先问名", severity: "error" },
+                ] });
+        }
         if (prompt.includes("连贯性修订编辑")) {
             const m = /【当前正文】\n([\s\S]*)$/.exec(prompt);
             return (m ? m[1] : "正文") + "\n（已修订）";
@@ -107,6 +151,9 @@ for (const f of ["brain.mjs", "service.mjs", "http.mjs"]) {
 
     const report = await nv.commonsenseReview(novel.id, ch.id);
     assert.equal(report.scope, "commonsense");
+    assert.equal(report.summary.complete, true);
+    assert.equal(report.summary.dimension_status.length, 7);
+    assert.equal(report.summary.dimension_status.find((d) => d.dimension === "时间").status, "clear");
     assert.equal(report.items.length, 2);
     assert.equal(report.items[0].dimension, "物件");
     assert.ok(report.items[0].quote && report.items[0].impact && report.items[0].severity);
@@ -124,5 +171,23 @@ for (const f of ["brain.mjs", "service.mjs", "http.mjs"]) {
     await new Promise((r) => setTimeout(r, 300));
     const after = nv.chapter(novel.id, ch.id).current_version_id;
     assert.notEqual(after, before, "确认后修订应生成新版本");
+    // 模型漏项：报告不完整，漏掉维度标 unknown 提醒人工检查
+    globalThis.__leMode = "missing";
+    const r2 = await nv.commonsenseReview(novel.id, ch.id);
+    assert.equal(r2.summary.complete, false);
+    assert.ok(r2.summary.needs_manual.includes("人物认知"));
+    assert.equal(r2.summary.dimension_status.find((d) => d.dimension === "空间").status, "unknown");
+    // 非法维度条目：不计入问题、报告不完整
+    globalThis.__leMode = "invalid";
+    const r3 = await nv.commonsenseReview(novel.id, ch.id);
+    assert.equal(r3.items.length, 0);
+    assert.equal(r3.summary.invalid_items, 1);
+    assert.equal(r3.summary.complete, false);
+    // 空报告但七维全 clear：完整审查
+    globalThis.__leMode = "empty";
+    const r4 = await nv.commonsenseReview(novel.id, ch.id);
+    assert.equal(r4.items.length, 0);
+    assert.equal(r4.summary.complete, true);
+    globalThis.__leMode = null;
 }
 console.log("test-literary: OK");

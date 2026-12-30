@@ -182,7 +182,7 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
 
     Column {
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("连贯性", "伏笔", "时间线", "摘要").forEachIndexed { i, label ->
+            listOf("连贯性", "常识审查", "伏笔", "时间线", "摘要").forEachIndexed { i, label ->
                 FilterChip(selected = sub == i, onClick = { sub = i }, label = { Text(label) })
             }
         }
@@ -210,10 +210,36 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
                             }
                         }
                     }
-                    if (reports.isEmpty()) item { EmptyState("还没有检查报告", "点「检查」让 AI 对照企划、人物、大纲与伏笔审一遍") }
-                    items(reports, key = { it.id }) { r -> ReportCard(r, vm, novelId, busy) }
+                    val normal = reports.filter { it.scope != "commonsense" }
+                    if (normal.isEmpty()) item { EmptyState("还没有检查报告", "点「检查」让 AI 对照企划、人物、大纲与伏笔审一遍") }
+                    items(normal, key = { it.id }) { r -> ReportCard(r, vm, novelId, busy) }
                 }
                 1 -> {
+                    item {
+                        Column {
+                            Text("常识与逻辑七维专项审查：物件、现实生活、人物行为、时间、空间、因果、人物认知。只出报告；逐项确认后才能进入修订，未确认绝不改正式正文。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.height(6.dp))
+                            var selectedChapter by remember(novelId) { mutableStateOf(chapterId) }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                chapters.filter { it.currentVersionId != null }.takeLast(6).forEach { c ->
+                                    FilterChip(
+                                        selected = selectedChapter == c.id,
+                                        onClick = { selectedChapter = c.id },
+                                        label = { Text("第${c.chapterNo}章") },
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Button(enabled = !busy && selectedChapter != null, onClick = { vm.runCommonsenseReview(novelId, selectedChapter) }) {
+                                Text(if (busy) "审查中…" else "开始七维审查")
+                            }
+                        }
+                    }
+                    val csReports = reports.filter { it.scope == "commonsense" }
+                    if (csReports.isEmpty()) item { EmptyState("还没有七维审查报告", "选一章，点「开始七维审查」") }
+                    items(csReports, key = { it.id }) { r -> CommonsenseReportCard(r, vm, novelId, busy) }
+                }
+                2 -> {
                     item {
                         SectionTitle("伏笔（${foreshadows.size}）", action = {
                             TextButton(onClick = { showForeshadow = true }) { Text("记一条") }
@@ -222,7 +248,7 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
                     if (foreshadows.isEmpty()) item { EmptyState("还没有伏笔", "AI 写作时会自动提取候选，也可以自己记") }
                     items(foreshadows, key = { it.id }) { f -> ForeshadowCard(f, vm, novelId) }
                 }
-                2 -> {
+                3 -> {
                     item {
                         SectionTitle("时间线（${timeline.size}）", action = {
                             TextButton(onClick = { showTimeline = true }) { Text("加事件") }
@@ -231,7 +257,7 @@ fun NovelToolsTab(vm: NovelViewModel, novelId: String, chapterId: String?) {
                     if (timeline.isEmpty()) item { EmptyState("还没有时间线", "写章后自动提取事件，也可以手动补") }
                     items(timeline, key = { it.id }) { e -> TimelineCard(e) }
                 }
-                3 -> {
+                4 -> {
                     item { SectionTitle("自动摘要", action = null) }
                     item { Text("生成结构化摘要，并同步新伏笔与时间线候选；只更新版本摘要，不动正文。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                     items(chapters, key = { it.id }) { c ->
@@ -503,5 +529,81 @@ private fun TimelineCard(e: TimelineEventDto) {
         Text(listOfNotNull(e.eventTime, e.title).joinToString(" · "), style = MaterialTheme.typography.titleSmall)
         e.detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         e.chapterNo?.let { Text("第 $it 章", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+    }
+}
+
+/* ───────────── 常识与逻辑七维专项审查 ───────────── */
+
+@Composable
+private fun CommonsenseReportCard(r: ConsistencyReportDto, vm: NovelViewModel, novelId: String, busy: Boolean) {
+    val confirmedIndices = r.items.mapIndexedNotNull { i, it -> if (it.status == "confirmed") i else null }
+    NovelCard {
+        Text("七维审查报告 · ${formatDayTime(r.createdAt)}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        if (r.summary.complete == false) {
+            Text(
+                "审查不完整：${r.summary.needsManual.joinToString("、")} 无法判断，请人工检查这几维，不要当作已审完。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        r.summary.dimensionStatus.forEach { d ->
+            val label = when (d.status) {
+                "issues" -> "发现问题 ${d.itemCount} 条"
+                "clear" -> "未发现问题"
+                else -> "无法判断，需人工检查"
+            }
+            Text(
+                "${d.dimension}：$label${d.note?.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: ""}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (d.status == "unknown") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        if (r.items.isEmpty()) {
+            Text("本章未发现七维问题。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            r.items.forEachIndexed { idx, it ->
+                Column(Modifier.padding(vertical = 4.dp)) {
+                    Text(
+                        "${it.dimension ?: it.category ?: "常识"} · ${it.location ?: ""} · ${it.severity ?: it.level}",
+                        style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    it.quote?.takeIf { q -> q.isNotBlank() }?.let {
+                        Text("原文：「$it」", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Text(it.description, style = MaterialTheme.typography.bodySmall)
+                    it.impact?.takeIf { i -> i.isNotBlank() }?.let {
+                        Text("影响：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    it.suggestion?.takeIf { s -> s.isNotBlank() }?.let {
+                        Text("建议：$it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    when (it.status ?: "open") {
+                        "confirmed" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Text("已确认", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            TextButton(enabled = !busy, onClick = { vm.markConsistencyItem(novelId, r.id, idx, "open") }) { Text("撤销确认") }
+                        }
+                        "ignored" -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            Text("已忽略", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(enabled = !busy, onClick = { vm.markConsistencyItem(novelId, r.id, idx, "open") }) { Text("恢复") }
+                        }
+                        "resolved" -> Text("已处理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        else -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(enabled = !busy, onClick = { vm.markConsistencyItem(novelId, r.id, idx, "ignored") }) { Text("忽略") }
+                            TextButton(enabled = !busy, onClick = { vm.markConsistencyItem(novelId, r.id, idx, "confirmed") }) { Text("确认属实") }
+                        }
+                    }
+                }
+            }
+        }
+        if (confirmedIndices.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Button(enabled = !busy, onClick = { vm.fixConsistency(novelId, r.id, confirmedIndices, r.chapterId) }) {
+                    Text("修订已确认的 ${confirmedIndices.size} 条")
+                }
+            }
+            Text("只有已确认条目会进入修订；未确认条目不会改动正式正文。", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }

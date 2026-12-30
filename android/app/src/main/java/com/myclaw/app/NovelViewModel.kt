@@ -483,6 +483,22 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
             .onFailure { _busy.value = false; fail(it, "检查失败") }
     }
 
+    /** 常识与逻辑七维专项审查：只出报告，作者逐项确认前不改正式正文。 */
+    fun runCommonsenseReview(novelId: String, chapterId: String?) = viewModelScope.launch {
+        if (_busy.value) return@launch
+        _busy.value = true
+        repo.commonsenseReview(novelId, chapterId)
+            .onSuccess { r ->
+                _reports.value = listOf(r) + _reports.value.filter { it.id != r.id }
+                _toast.tryEmit(
+                    if (r.summary.complete == false) "七维审查完成但不完整：${r.summary.needsManual.joinToString("、")} 需人工检查"
+                    else "七维审查完成：${r.items.size} 个问题待你确认"
+                )
+            }
+            .onFailure { fail(it, "常识审查失败") }
+        _busy.value = false
+    }
+
     fun fixConsistency(novelId: String, reportId: String, indices: List<Int>, chapterId: String? = null) = viewModelScope.launch {
         if (_busy.value) return@launch
         _busy.value = true
@@ -498,6 +514,7 @@ class NovelViewModel(app: Application) : AndroidViewModel(app) {
                 _toast.tryEmit(
                     when (status) {
                         "ignored" -> "已忽略这条"
+                        "confirmed" -> "已确认，可进入修订"
                         "resolved" -> "已标为已处理"
                         else -> "已恢复待处理"
                     }

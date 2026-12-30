@@ -286,6 +286,10 @@ data class ConsistencyItemDto(
     val description: String,
     val suggestion: String? = null,
     val status: String? = null,
+    val dimension: String? = null,
+    val quote: String? = null,
+    val impact: String? = null,
+    val severity: String? = null,
     @SerialName("new_version_id") val newVersionId: String? = null,
     @SerialName("new_version_no") val newVersionNo: Int? = null,
     @SerialName("handled_chapter_no") val handledChapterNo: Int? = null,
@@ -301,10 +305,21 @@ data class ConsistencyCountsDto(
     val suggestion: Int = 0,
 )
 @Serializable
+@Serializable
+data class DimensionStatusDto(
+    val dimension: String,
+    val status: String = "unknown",
+    val note: String? = null,
+    @SerialName("item_count") val itemCount: Int = 0,
+)
+@Serializable
 data class ConsistencySummaryDto(
     val counts: ConsistencyCountsDto = ConsistencyCountsDto(),
     @SerialName("aiError") val aiError: String? = null,
     val mode: String? = null,
+    @SerialName("dimension_status") val dimensionStatus: List<DimensionStatusDto> = emptyList(),
+    val complete: Boolean? = null,
+    @SerialName("needs_manual") val needsManual: List<String> = emptyList(),
 )
 @Serializable
 data class ConsistencyReportDto(

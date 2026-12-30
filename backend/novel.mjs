@@ -633,8 +633,8 @@ ${target.content.slice(0, 12000)}
         const prev = chapters.filter((c) => c.chapter_no < target.chapter_no && c.current_version_id).slice(-1)[0];
         const prevVersion = prev ? ns.getVersion(db, prev.current_version_id, novelId) : null;
         const prompt = `请对下面这一章做常识与逻辑专项审查，覆盖七个维度：物件、现实生活、人物行为、时间、空间、因果、人物认知。
-只审查、列问题，绝不修改正文。每个问题输出：dimension（七维之一）、location（位置）、quote（对应原文短引）、description（问题描述）、impact（可能影响）、suggestion（修改建议）、severity（error|high_risk|needs_confirm|suggestion）。
-只输出 JSON 数组，没有问题输出 []，不要解释。
+只审查、列问题，绝不修改正文。输出一个 JSON 对象：{"dimensions":[{"dimension":"物件","status":"issues|clear|unknown","note":"该维度结论说明"}, ...七个维度各一条，缺一不可...],"items":[每个问题含 dimension（七维之一）、location（位置）、quote（对应原文短引）、description（问题描述）、impact（可能影响）、suggestion（修改建议）、severity（error|high_risk|needs_confirm|suggestion）]}。
+status 含义：issues=发现问题（items 中须有该维度条目）；clear=已审查未发现问题；unknown=材料不足无法判断。漏报任一维度视为审查不完整。不要解释，只输出 JSON。
 
 ${contextText(novelId, target.id, { task: "commonsense-review", taskText: `${target.title || ""} ${target.outline || ""}` })}
 【上一章结尾（衔接上下文）】
@@ -643,14 +643,17 @@ ${prevVersion ? prevVersion.content.slice(-1500) : "（无）"}
 【本章正文】
 ${version.content.slice(0, 30000)}`;
         const raw = await ai({ prompt, maxChars: 16000, signal, task: "commonsense-review", novelId,
-            outputConstraint: "只输出 JSON 数组（每项含 dimension/location/quote/description/impact/suggestion/severity），不解释，绝不修改正文。" });
-        let arr = null;
-        try { arr = JSON.parse(String(raw || "").replace(/^```(?:json)?|```$/g, "").trim()); } catch { arr = null; }
-        if (!Array.isArray(arr)) throw Object.assign(new Error("AI 审查结果不是合法 JSON，未生成报告，正文未改动"), { status: 502 });
+            outputConstraint: "只输出 JSON 对象 {dimensions:[七维各一条 status],items:[问题条目]}，不解释，绝不修改正文。" });
+        let parsed = null;
+        try { parsed = JSON.parse(String(raw || "").replace(/^```(?:json)?|```$/g, "").trim()); } catch { parsed = null; }
+        // 兼容旧数组格式，但无 dimensions 声明即视为七维全部未覆盖（不完整）
+        const rawItems = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : null);
+        if (!rawItems) throw Object.assign(new Error("AI 审查结果不是合法 JSON，未生成报告，正文未改动"), { status: 502 });
         const DIMS = ["物件", "现实生活", "人物行为", "时间", "空间", "因果", "人物认知"];
-        const items = arr.filter((x) => x && typeof x === "object" && x.description).map((x) => ({
-            dimension: DIMS.includes(x.dimension) ? x.dimension : "因果",
-            category: `常识·${DIMS.includes(x.dimension) ? x.dimension : "因果"}`,
+        const invalidItems = rawItems.filter((x) => x && typeof x === "object" && x.description && !DIMS.includes(x.dimension));
+        const items = rawItems.filter((x) => x && typeof x === "object" && x.description && DIMS.includes(x.dimension)).map((x) => ({
+            dimension: x.dimension,
+            category: `常识·${x.dimension}`,
             level: ["error", "high_risk", "needs_confirm", "suggestion"].includes(x.severity) ? x.severity : "needs_confirm",
             severity: ["error", "high_risk", "needs_confirm", "suggestion"].includes(x.severity) ? x.severity : "needs_confirm",
             location: String(x.location || `第 ${target.chapter_no} 章`).slice(0, 160),
@@ -660,16 +663,38 @@ ${version.content.slice(0, 30000)}`;
             suggestion: String(x.suggestion || "").slice(0, 800),
             status: "open",
         }));
+        // 七维完整性：每维必须有明确状态；漏报/非法状态/声称 clear 却有条目/声称 issues 却无条目
+        // 一律降为 unknown 并标记报告不完整，提醒作者人工检查，绝不冒充完整审查。
+        const declared = new Map();
+        for (const d of (Array.isArray(parsed?.dimensions) ? parsed.dimensions : [])) {
+            if (d && DIMS.includes(d.dimension) && ["issues", "clear", "unknown"].includes(d.status)) {
+                declared.set(d.dimension, { status: d.status, note: String(d.note || "").slice(0, 300) });
+            }
+        }
+        const dimensionStatus = DIMS.map((dim) => {
+            const n = items.filter((x) => x.dimension === dim).length;
+            const d = declared.get(dim);
+            let status, note = d?.note || "";
+            if (!d) { status = "unknown"; note = "模型未报告该维度，需作者人工检查"; }
+            else if (d.status === "clear" && n > 0) { status = "issues"; note = note || "模型声明无问题但给出了条目，按发现问题记录"; }
+            else if (d.status === "issues" && n === 0) { status = "unknown"; note = "模型声明有问题但未给出条目，需作者人工检查"; }
+            else status = d.status;
+            if (status === "unknown" && !note) note = "无法判断，需作者人工检查";
+            return { dimension: dim, status, note, item_count: n };
+        });
+        const needsManual = dimensionStatus.filter((d) => d.status === "unknown").map((d) => d.dimension);
+        const complete = needsManual.length === 0 && invalidItems.length === 0;
         const id = crypto.randomUUID();
         const counts = {};
         for (const x of items) counts[x.level] = (counts[x.level] || 0) + 1;
+        const summary = { counts, mode: "commonsense-review", dimensions: DIMS,
+            dimension_status: dimensionStatus, complete, needs_manual: needsManual,
+            invalid_items: invalidItems.length };
         db.prepare(`INSERT INTO novel_consistency_reports (id, novel_id, chapter_id, scope, items, summary, created_at)
                     VALUES (?, ?, ?, 'commonsense', ?, ?, ?)`)
-            .run(id, novelId, target.id, JSON.stringify(items),
-                JSON.stringify({ counts, mode: "commonsense-review", dimensions: DIMS }), Date.now());
-        emit("consistency.commonsense_reviewed", novelId, { report_id: id, chapter_id: target.id, items: items.length });
-        return { id, novel_id: novelId, chapter_id: target.id, scope: "commonsense", items,
-            summary: { counts, mode: "commonsense-review" }, created_at: Date.now() };
+            .run(id, novelId, target.id, JSON.stringify(items), JSON.stringify(summary), Date.now());
+        emit("consistency.commonsense_reviewed", novelId, { report_id: id, chapter_id: target.id, items: items.length, complete });
+        return { id, novel_id: novelId, chapter_id: target.id, scope: "commonsense", items, summary, created_at: Date.now() };
     }
     const consistencyJob = (novelId, id) => nt.getConsistencyJob(db, novelId, id);
     const startConsistencyCheck = (novelId, chapterId) => nt.startConsistencyCheck(db, novelId, ai, { chapterId, log });

@@ -162,6 +162,9 @@ interface NovelApi {
         @Path("id") id: String, @Path("rid") rid: String, @Path("idx") idx: Int,
     ): CheckResponse
 
+    @POST("api/novels/{id}/commonsense-review")
+    suspend fun commonsenseReview(@Path("id") id: String, @Body body: CheckRequest = CheckRequest()): CheckResponse
+
     @POST("api/novels/{id}/consistency/reports/{rid}/fix")
     suspend fun fixConsistency(
         @Path("id") id: String, @Path("rid") rid: String,

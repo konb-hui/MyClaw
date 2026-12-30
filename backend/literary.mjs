@@ -8,7 +8,7 @@
  * 所有小说 AI 入口经 wrapNovelAi 统一组装；每次请求留结构化记录
  * （不含正文与密钥），可追踪实际加载的规则。
  */
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -16,7 +16,10 @@ import { loadEngine, compilePrompt, sha256 } from "./literary-engine/compiler/pr
 import { checkText } from "./literary-engine/compiler/quality-check.mjs";
 
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), "literary-engine");
-let cached = null; // { engine, manifest }
+let cached = null; // { engine, manifest, fingerprint }
+// 缓存失效：每次小说请求先比对规则包清单指纹（mtime+size+内容哈希，只读清单一个文件），
+// 清单变化（同步更新/被改动）即自动全量重校验，不依赖手动 reset；
+// 重校验失败则清缓存并 fail-closed，绝不继续用旧规则或不确定状态。
 const requestRecords = []; // 最近 100 条结构化记录（内存环形缓冲）
 
 export function verifyLocalPackage(dir = PACKAGE_DIR) {
@@ -43,16 +46,25 @@ export function verifyLocalPackage(dir = PACKAGE_DIR) {
     return { ok: !problems.length, version: manifest.version, package_hash: manifest.package_hash, source: manifest.source, problems };
 }
 
-export function getLiteraryEngine() {
-    if (cached) return cached.engine;
-    const verify = verifyLocalPackage();
+function manifestFingerprint(dir = PACKAGE_DIR) {
+    const p = join(dir, "package-manifest.json");
+    if (!existsSync(p)) return "missing";
+    const st = statSync(p);
+    return `${st.mtimeMs}:${st.size}:${sha256(readFileSync(p, "utf8"))}`;
+}
+
+export function getLiteraryEngine(dir = PACKAGE_DIR) {
+    const fingerprint = manifestFingerprint(dir);
+    if (cached && cached.dir === dir && cached.fingerprint === fingerprint) return cached.engine;
+    const verify = verifyLocalPackage(dir);
     if (!verify.ok) {
+        cached = null; // 更新失败/损坏：不保留旧缓存，避免不确定规则状态
         throw Object.assign(
             new Error(`Literary Engine 规则包损坏，小说功能已停止（fail-closed）：${verify.problems.join("；")}。请运行 npm run literary:sync 重新同步。`),
             { status: 503, code: "literary_engine_corrupt", problems: verify.problems });
     }
-    const engine = loadEngine(PACKAGE_DIR);
-    cached = { engine, manifest: verify };
+    const engine = loadEngine(dir);
+    cached = { engine, manifest: verify, fingerprint, dir };
     return engine;
 }
 
