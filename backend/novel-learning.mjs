@@ -143,7 +143,7 @@ ${excerpt || "（无摘录，仅基于资料名称与授权信息给出研究方
 请只输出 JSON 数组，每项：
 {"title":"技法名","category":"开篇/人物/冲突/情绪/悬念/伏笔/节奏/对话/视角/世界观呈现/章节结尾/信息控制","content":"可迁移的做法，不含原文情节","applicable":"适用场景"}
 没有足够依据就输出 []。`;
-    const raw = await ai({ prompt, maxChars: 6000 });
+    const raw = await ai({ prompt, maxChars: 6000, task: "plot", outputConstraint: "按任务要求输出，不复制具体情节与原文。" });
     const cards = parseJsonArray(raw).filter((c) => c && c.title && c.content).slice(0, 12).map((c) => ({
         title: String(c.title).slice(0, 120),
         category: String(c.category || "写作技法").slice(0, 60),
@@ -285,6 +285,7 @@ export async function extractLearning(db, novelId, ai) {
     let items = [], mode = "ai";
     try {
         const raw = await ai({
+            task: "organize", outputConstraint: "只输出 JSON 数组。",
             prompt: `你是小说创作学习引擎。从下面的用户反馈中归纳四类知识，只输出 JSON 数组：
 A preference（用户长期写作偏好，至少 3 次同类反馈才允许提出，措辞必须可证伪，不许写成永久绝对规则）
 B work_specific（这部小说专属的风格与约束）
@@ -350,6 +351,7 @@ export async function draftSkillImprovement(db, novelId, ai) {
     let items = [];
     try {
         const raw = await ai({
+            task: "suggest", outputConstraint: "只输出 JSON 数组，绝不直接修改 Skill 或正文。",
             prompt: `你是小说 Skill 维护助手。根据反馈提出 Skill 改进草稿，只输出 JSON 数组，绝不直接改文件：
 {"skill_name":"已有 Skill 名","issue":"发现的问题","suggestion":"可执行的改进建议","test_case":"验证方法"}
 一次只提可小步验证的改动，涉及核心 Skill 覆盖或权限变更必须注明需人工批准。

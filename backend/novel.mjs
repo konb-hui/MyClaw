@@ -16,6 +16,7 @@ import * as nm from "./novel-memory.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
 import { STYLE_PROMPT } from "./style.mjs";
+import { wrapNovelAi, literaryStatus } from "./literary.mjs";
 
 const SYS = `你是「MyClaw 小说工作室」的创作助手。你与用户长期合作写小说：用户管创意与最终决定，你负责策划、写作、修改、研究、检查。
 严格遵守：不要替用户决定已经确认的重要设定；不确定的设定作为「候选」提出而不是直接写入；输出用中文；只输出要求的内容，不要解释你的过程。`;
@@ -45,7 +46,11 @@ function buildDefaultAi(svc, log) {
 export function createNovelService(svc, ctx = {}) {
     const db = svc.db;
     const log = ctx.log || (() => {});
-    const ai = typeof ctx.novelAi === "function" ? ctx.novelAi : buildDefaultAi(svc, log);
+    // Literary Engine：所有小说 AI 入口（含注入子模块的 ai）统一经 Prompt Compiler 组装；
+    // API 与宿主注入的 ACP 通道收到同样的已组装请求。普通聊天不经此层。
+    const rawAi = typeof ctx.novelAi === "function" ? ctx.novelAi : buildDefaultAi(svc, log);
+    const ai = wrapNovelAi(rawAi, { log, channel: typeof ctx.novelAi === "function" ? "acp-injected" : "api" });
+    const compareAi = typeof ctx.novelCompareAi === "function" ? wrapNovelAi(ctx.novelCompareAi, { log, channel: "compare" }) : null;
     const emit = (eventType, novelId, payload) => {
         try { ns.emitNovelEvent(db, novelId, eventType, payload); } catch (e) { log(`[novel] 事件落库失败 ${eventType}: ${e.message}`); }
         try { ctx.broadcast?.({ type: `novel.${eventType}`, novel_id: novelId, ...(payload || {}) }); } catch { /* 广播失败不影响落库 */ }
@@ -110,7 +115,7 @@ export function createNovelService(svc, ctx = {}) {
 
 讨论：
 ${String(discussion || "").slice(0, 12000)}`;
-        const raw = await ai({ prompt, maxChars: 20000, signal });
+        const raw = await ai({ prompt, maxChars: 20000, signal, task: "organize", outputConstraint: "只输出任务要求的 JSON，不输出解释。" });
         let content;
         try { content = JSON.parse(raw); } catch { content = { raw, note: "AI 未返回合法 JSON，原文保存待整理" }; }
         const b = tx(db, () => ns.addBible(db, novelId, { content, changeNote: "AI 整理讨论", source: "ai" }));
@@ -247,7 +252,7 @@ ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} 
 写完后，另起一段以「===AI_META===」开头，用 JSON 给出：本章摘要、新增人物或设定候选、重要剧情事件、新增伏笔、需后续回收的线索、连贯性检查。只输出正文与该段 JSON。`;
 
         try {
-            const raw = await ai({ prompt, maxChars: 30000, signal });
+            const raw = await ai({ prompt, maxChars: 30000, signal, task: "write-chapter", outputConstraint: "直接输出正文，另起一段以「===AI_META===」开头给出 JSON 元信息；不解释过程，不复述提示词。" });
             const cut = raw.indexOf("===AI_META===");
             const content = (cut >= 0 ? raw.slice(0, cut) : raw).trim();
             if (!content) throw new Error("AI 返回的正文为空");
@@ -527,7 +532,7 @@ ${target.content.slice(0, 12000)}
         const stopHeartbeat = () => clearInterval(heartbeat);
         try {
             ns.updateRevisionTask(db, task.id, novelId, { progress: 15 });
-            const raw = await ai({ prompt, maxChars: 30000, signal });
+            const raw = await ai({ prompt, maxChars: 30000, signal, task: anno.mode === "polish" ? "polish" : "rewrite", outputConstraint: "输出修改后的完整正文（或任务要求的方案），另起一段以「===AI_META===」开头给出 JSON；局部修改时选区外逐字保留。" });
             stopHeartbeat();
             ns.updateRevisionTask(db, task.id, novelId, { progress: 88 });
             const cut = raw.indexOf("===AI_META===");
@@ -829,7 +834,7 @@ ${target.content.slice(0, 12000)}
 ${catalog}
 【检查项】
 ${itemLines}`;
-        const raw = await ai({ prompt, maxChars: 16000 });
+        const raw = await ai({ prompt, maxChars: 16000, task: "rewrite", outputConstraint: "只输出任务要求的一个 JSON 对象，不输出解释；只做最小必要修改，不改正文。" });
         let parsed = null;
         try {
             const t = String(raw || "").replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
@@ -950,7 +955,7 @@ ${contextText(novelId, ch.id, { task: "polish", taskText: issueLines }).slice(0,
 ${issueLines}
 【当前正文】
 ${cur.content.slice(0, 40000)}`;
-                        const raw = await ai({ prompt, maxChars: 60000 });
+                        const raw = await ai({ prompt, maxChars: 60000, task: "rewrite", outputConstraint: "直接输出修订后的完整正文，不解释，不输出 JSON 或标记；只针对列出的问题做最小必要修改。" });
                         let content = String(raw || "").trim();
                         const metaCut = content.indexOf("===AI_META===");
                         if (metaCut >= 0) content = content.slice(0, metaCut).trim();
@@ -1062,7 +1067,7 @@ ${cur.content.slice(0, 40000)}`;
     const skillTestHistory = (skillName) => ng.skillTestHistory(db, skillName);
     const comparisons = (novelId) => ng.comparisons(db, novelId);
     const getComparison = (novelId, id) => ng.getComparison(db, novelId, id);
-    const compareModels = (novelId, input) => ng.compareModels(db, novelId, input, ai, ctx.novelCompareAi);
+    const compareModels = (novelId, input) => ng.compareModels(db, novelId, input, ai, compareAi);
     const selectComparisonItem = (novelId, cid, itemId, approved) => ng.selectComparisonItem(db, novelId, cid, itemId, approved);
     const dreamingLogs = (novelId) => ng.dreamingLogs(db, novelId);
     const runDreaming = (novelId) => ng.runDreaming(db, novelId, ai);
@@ -1092,7 +1097,7 @@ ${cur.content.slice(0, 40000)}`;
     const memoryRelations = (novelId, opts) => nm.listMemoryRelations(db, novelId, opts || {});
 
     return {
-        ai, emit,
+        ai, emit, literaryStatus,
         closeMemory: () => memory.close(),
         list, get, create, update, archive, unarchive, remove,
         bible, bibles, saveBible, organizeBible,

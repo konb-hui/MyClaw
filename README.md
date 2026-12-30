@@ -81,6 +81,7 @@ MyClaw 由两部分组成：
 - [x] 研究与学习：研究资料（来源/作者/授权状态可追溯，单次摘录 ≤3000 字）、技法卡库、写作成长记录（反馈分为长期偏好/作品专属/章节临时/通用经验）
 - [x] 学习审批与审计：归纳只停在候选；应用经验、覆盖核心 Skill、删除重要资料需确认，变更留审计可回滚
 - [x] 持续成长：写作质量评估（只出报告）、Skill 自动测试、多模型写作对比（采纳才写成新版本）、Dreaming 式后台整理（只给候选建议）、长期成长记录与快照
+- [x] Literary Engine：与 novel-workshop 共用一套文学规则（唯一权威源在 novel-workshop，本地规则包在 `backend/literary-engine/`，含版本/源 commit/哈希清单）；所有小说 AI 入口经统一 Prompt Compiler 按任务注入规则（写作/润色/审查规则组合不同），生成后机检分级只报告不改正文；普通聊天不加载。更新规则：`npm run literary:sync`（需 novel-workshop 检出，`NOVEL_WORKSHOP_DIR` 可指定路径），校验：`npm run literary:verify`
 - [x] 长篇小说记忆系统（Phase 1）：独立于模型的本地结构化记忆（人物/状态/关系/事件/世界规则/地点/物品/组织/伏笔/章节摘要/人物认知），每条可追溯到章节版本与原文证据；章节保存后后台自动提取（失败重试不影响正文，改稿旧记忆只标 stale 不删除）；低风险自动接受、中风险暂存审核、高风险必须确认，冲突单独记录绝不自动废弃旧设定；写作前按任务用 FTS5 + 结构化 SQL + 人物状态/规则/伏笔多路召回并按优先级组装有限长度上下文；快照采用增量记录 + 周期完整快照；长章节按段落重叠分块提取；App 内「长篇记忆」页提供总览/人物/时间线/伏笔/审核/搜索
 
 ### 通知与后台
@@ -380,6 +381,7 @@ MyClaw/
 
 ```bash
 cd backend
+node test-literary.mjs     # Literary Engine：规则包校验/任务注入/API 与 ACP 组装/普通聊天隔离
 node test-store.mjs        # 存储层：57 项
 node test-segments.mjs     # 分段器边界：25 项（围栏/缩进代码/引用/超长行）
 node test-reliability.mjs  # 一轮回复原子性：16 项（回滚/通知/广播失败）

@@ -571,6 +571,7 @@ ${snippets.slice(0, 10000)}`;
         onProgress(ph.stage, ph.progress, "模型正在返回结果，可能要等一会儿");
         try {
             const raw = await ai({
+                task: "consistency-check", outputConstraint: "只输出 JSON 数组，不解释，不修改正文。",
                 prompt: `你是小说连贯性审查员。只输出 JSON 数组，不要解释，不要修改正文。
 按下面四类分级检查：error（确定错误）、high_risk（高风险疑点）、needs_confirm（需要用户确认）、suggestion（普通建议）。
 ${ph.focus}
@@ -691,6 +692,7 @@ export async function summarizeChapter(db, novelId, chapterId, ai) {
     const v = ch.current_version_id ? ns.getVersion(db, ch.current_version_id, novelId) : null;
     if (!v) throw Object.assign(new Error("这一章还没有正文"), { status: 404 });
     const raw = await ai({
+        task: "organize", outputConstraint: "只输出任务要求的 JSON。",
         prompt: `请为下面这章小说正文生成结构化摘要，只输出 JSON：
 {"摘要":"120字以内","重要剧情事件":["..."],"新增伏笔":["..."],"时间线":["..."]}
 没有的项目给空数组。不要复制大段原文。
