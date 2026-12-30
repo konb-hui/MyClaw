@@ -305,7 +305,6 @@ data class ConsistencyCountsDto(
     val suggestion: Int = 0,
 )
 @Serializable
-@Serializable
 data class DimensionStatusDto(
     val dimension: String,
     val status: String = "unknown",

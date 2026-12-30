@@ -91,6 +91,26 @@ assert.ok(logs.some((s) => s.includes('"request_id"')));
     fs.writeFileSync(manPath, JSON.stringify(man, null, 2));
     assert.throws(() => getLiteraryEngine(dir), /fail-closed/);
     assert.throws(() => getLiteraryEngine(dir), /fail-closed/, "损坏状态下不得恢复旧缓存");
+    // 恢复为完好包后重新加载
+    fs.cpSync(new URL("./literary-engine", import.meta.url), dir, { recursive: true, force: true });
+    assert.ok(getLiteraryEngine(dir).modules.style.content.length > 0);
+    // 规则文件被改但 manifest 不变：必须触发完整校验并 fail-closed
+    fs.appendFileSync(stylePath, "\n篡改\n");
+    assert.throws(() => getLiteraryEngine(dir), /fail-closed/, "规则文件被改不得继续用旧缓存");
+    fs.cpSync(new URL("./literary-engine/core/style.md", import.meta.url), stylePath);
+    assert.ok(getLiteraryEngine(dir), "恢复后可重新加载");
+    // 同步中间状态：文件已替换、manifest 未落盘 -> fail-closed 不加载半更新
+    fs.appendFileSync(stylePath, "\n新版规则\n");
+    assert.throws(() => getLiteraryEngine(dir), /fail-closed/, "半更新状态不得加载");
+    const man2 = JSON.parse(fs.readFileSync(manPath, "utf8"));
+    man2.files["core/style.md"] = createHash("sha256").update(fs.readFileSync(stylePath, "utf8")).digest("hex");
+    man2.package_hash = createHash("sha256").update(Object.keys(man2.files).sort().map((k) => `${k}:${man2.files[k]}`).join("\n")).digest("hex");
+    man2.exported_at = new Date().toISOString();
+    fs.writeFileSync(manPath, JSON.stringify(man2, null, 2));
+    assert.ok(getLiteraryEngine(dir).modules.style.content.includes("新版规则"), "manifest 落盘后自动恢复");
+    // 规则文件被删除
+    fs.rmSync(stylePath);
+    assert.throws(() => getLiteraryEngine(dir), /fail-closed/, "文件缺失不得回退旧缓存");
 }
 
 // 所有小说 AI 入口带任务标记；普通聊天不加载 Engine
@@ -120,6 +140,18 @@ for (const f of ["brain.mjs", "service.mjs", "http.mjs"]) {
             if (globalThis.__leMode === "invalid") return JSON.stringify({ dimensions: [
                 ...["物件","现实生活","人物行为","时间","空间","因果","人物认知"].map((d) => ({ dimension: d, status: "clear", note: "" }))],
                 items: [{ dimension: "玄学", location: "x", quote: "y", description: "非法维度条目", impact: "", suggestion: "", severity: "error" }] });
+            if (globalThis.__leMode === "baditems") return JSON.stringify({ dimensions: [
+                ...["物件","现实生活","人物行为","时间","空间","因果","人物认知"].map((d) => ({ dimension: d, status: d === "物件" ? "issues" : "clear", note: "" })),
+                { dimension: "物件", status: "clear", note: "重复声明" }],
+                items: [
+                    { dimension: "物件", location: "x", quote: "y", description: "合法条目", impact: "", suggestion: "", severity: "error" },
+                    { dimension: "时间", location: "x", quote: "y", impact: "", suggestion: "", severity: "error" },
+                    { location: "x", description: "缺维度", severity: "error" },
+                    "不是对象",
+                ] });
+            if (globalThis.__leMode === "unknown") return JSON.stringify({ dimensions: [
+                ...["物件","现实生活","人物行为","时间","空间","因果"].map((d) => ({ dimension: d, status: "clear", note: "" })),
+                { dimension: "人物认知", status: "unknown", note: "材料不足" }], items: [] });
             if (globalThis.__leMode === "empty") return JSON.stringify({ dimensions: [
                 ...["物件","现实生活","人物行为","时间","空间","因果","人物认知"].map((d) => ({ dimension: d, status: "clear", note: "已审查" }))], items: [] });
             return JSON.stringify({ dimensions: [
@@ -188,6 +220,18 @@ for (const f of ["brain.mjs", "service.mjs", "http.mjs"]) {
     const r4 = await nv.commonsenseReview(novel.id, ch.id);
     assert.equal(r4.items.length, 0);
     assert.equal(r4.summary.complete, true);
+    // 混合合法/非法条目 + 重复维度声明：统计无效条目，报告不完整
+    globalThis.__leMode = "baditems";
+    const r5 = await nv.commonsenseReview(novel.id, ch.id);
+    assert.equal(r5.items.length, 1);
+    assert.equal(r5.summary.invalid_items, 3);
+    assert.equal(r5.summary.duplicate_dimensions, 1);
+    assert.equal(r5.summary.complete, false);
+    // 七维中存在 unknown：不完整并提醒人工检查
+    globalThis.__leMode = "unknown";
+    const r6 = await nv.commonsenseReview(novel.id, ch.id);
+    assert.equal(r6.summary.complete, false);
+    assert.deepEqual(r6.summary.needs_manual, ["人物认知"]);
     globalThis.__leMode = null;
 }
 console.log("test-literary: OK");

@@ -17,9 +17,10 @@ import { checkText } from "./literary-engine/compiler/quality-check.mjs";
 
 const PACKAGE_DIR = join(dirname(fileURLToPath(import.meta.url)), "literary-engine");
 let cached = null; // { engine, manifest, fingerprint }
-// 缓存失效：每次小说请求先比对规则包清单指纹（mtime+size+内容哈希，只读清单一个文件），
-// 清单变化（同步更新/被改动）即自动全量重校验，不依赖手动 reset；
-// 重校验失败则清缓存并 fail-closed，绝不继续用旧规则或不确定状态。
+// 缓存失效：每次小说请求比对清单指纹 + 全部受管理规则文件的 mtime/size（只 stat 不读内容，
+// 正常命中不重解析规则）；任一变化即自动全量 SHA-256 重校验，不依赖手动 reset。
+// 同步期间文件先替换、manifest 最后落盘，中间状态校验必然失败 -> 短暂 fail-closed，
+// manifest 落盘后下一次请求自动恢复，绝不加载半更新状态或回退旧缓存。
 const requestRecords = []; // 最近 100 条结构化记录（内存环形缓冲）
 
 export function verifyLocalPackage(dir = PACKAGE_DIR) {
@@ -46,15 +47,23 @@ export function verifyLocalPackage(dir = PACKAGE_DIR) {
     return { ok: !problems.length, version: manifest.version, package_hash: manifest.package_hash, source: manifest.source, problems };
 }
 
-function manifestFingerprint(dir = PACKAGE_DIR) {
+function packageFingerprint(dir = PACKAGE_DIR) {
     const p = join(dir, "package-manifest.json");
     if (!existsSync(p)) return "missing";
-    const st = statSync(p);
-    return `${st.mtimeMs}:${st.size}:${sha256(readFileSync(p, "utf8"))}`;
+    const raw = readFileSync(p, "utf8");
+    let files = [];
+    try { files = Object.keys(JSON.parse(raw).files || {}).sort(); } catch { return `bad-manifest:${sha256(raw)}`; }
+    const parts = [`manifest:${statSync(p).mtimeMs}:${sha256(raw)}`];
+    for (const rel of files) {
+        const fp = join(dir, rel);
+        if (!existsSync(fp)) parts.push(`${rel}:missing`);
+        else { const st = statSync(fp); parts.push(`${rel}:${st.mtimeMs}:${st.size}`); }
+    }
+    return sha256(parts.join("\n"));
 }
 
 export function getLiteraryEngine(dir = PACKAGE_DIR) {
-    const fingerprint = manifestFingerprint(dir);
+    const fingerprint = packageFingerprint(dir);
     if (cached && cached.dir === dir && cached.fingerprint === fingerprint) return cached.engine;
     const verify = verifyLocalPackage(dir);
     if (!verify.ok) {

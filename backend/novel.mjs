@@ -650,8 +650,12 @@ ${version.content.slice(0, 30000)}`;
         const rawItems = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : null);
         if (!rawItems) throw Object.assign(new Error("AI 审查结果不是合法 JSON，未生成报告，正文未改动"), { status: 502 });
         const DIMS = ["物件", "现实生活", "人物行为", "时间", "空间", "因果", "人物认知"];
-        const invalidItems = rawItems.filter((x) => x && typeof x === "object" && x.description && !DIMS.includes(x.dimension));
-        const items = rawItems.filter((x) => x && typeof x === "object" && x.description && DIMS.includes(x.dimension)).map((x) => ({
+        // 异常条目一律统计并使报告不完整，绝不静默丢弃后标记完整：
+        // 非对象、缺 description、缺 dimension、维度非法都算无效条目。
+        const isValidItem = (x) => x && typeof x === "object" && !Array.isArray(x)
+            && typeof x.description === "string" && x.description.trim() && DIMS.includes(x.dimension);
+        const invalidItems = rawItems.filter((x) => !isValidItem(x));
+        const items = rawItems.filter(isValidItem).map((x) => ({
             dimension: x.dimension,
             category: `常识·${x.dimension}`,
             level: ["error", "high_risk", "needs_confirm", "suggestion"].includes(x.severity) ? x.severity : "needs_confirm",
@@ -666,8 +670,10 @@ ${version.content.slice(0, 30000)}`;
         // 七维完整性：每维必须有明确状态；漏报/非法状态/声称 clear 却有条目/声称 issues 却无条目
         // 一律降为 unknown 并标记报告不完整，提醒作者人工检查，绝不冒充完整审查。
         const declared = new Map();
+        let duplicateDimensions = 0;
         for (const d of (Array.isArray(parsed?.dimensions) ? parsed.dimensions : [])) {
             if (d && DIMS.includes(d.dimension) && ["issues", "clear", "unknown"].includes(d.status)) {
+                if (declared.has(d.dimension)) { duplicateDimensions++; continue; } // 重复声明：保留首条并标记不完整
                 declared.set(d.dimension, { status: d.status, note: String(d.note || "").slice(0, 300) });
             }
         }
@@ -683,13 +689,13 @@ ${version.content.slice(0, 30000)}`;
             return { dimension: dim, status, note, item_count: n };
         });
         const needsManual = dimensionStatus.filter((d) => d.status === "unknown").map((d) => d.dimension);
-        const complete = needsManual.length === 0 && invalidItems.length === 0;
+        const complete = needsManual.length === 0 && invalidItems.length === 0 && duplicateDimensions === 0;
         const id = crypto.randomUUID();
         const counts = {};
         for (const x of items) counts[x.level] = (counts[x.level] || 0) + 1;
         const summary = { counts, mode: "commonsense-review", dimensions: DIMS,
             dimension_status: dimensionStatus, complete, needs_manual: needsManual,
-            invalid_items: invalidItems.length };
+            invalid_items: invalidItems.length, duplicate_dimensions: duplicateDimensions };
         db.prepare(`INSERT INTO novel_consistency_reports (id, novel_id, chapter_id, scope, items, summary, created_at)
                     VALUES (?, ?, ?, 'commonsense', ?, ?, ?)`)
             .run(id, novelId, target.id, JSON.stringify(items), JSON.stringify(summary), Date.now());
