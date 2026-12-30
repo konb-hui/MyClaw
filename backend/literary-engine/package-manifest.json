@@ -1,21 +1,21 @@
 {
   "name": "literary-engine",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "source": {
     "repo": "konb-hui/novel-workshop",
-    "commit": "e4dbe4dd530f87e0fb1805c78ecb5d5c3dc3b456",
+    "commit": "dc219e73a244b6ecdd02da2769172ede97c0784f",
     "path": "literary-engine"
   },
-  "exported_at": "2026-12-30T04:14:00.289Z",
+  "exported_at": "2026-12-30T04:50:51.029Z",
   "files": {
-    "engine.json": "bf7773446a4c25c3e3518b8837ff7dfd17e57ee2ad379cc176282c603cb4ae31",
+    "engine.json": "8072c266859d1056458dfb9c7df852b9767d0e1069ce3d414955a17493fa39a7",
     "README.md": "1b746b031860f53a9ba62af44365f0a131ca2ce36f5a931c529031ff96e625af",
     "core/autonomy.md": "8a7d26004c2322473a0feac4d4b51c5c37f4133b929748ed71dd96b04d6ca8c0",
     "core/cognition.md": "ae94289b4aa18f85b36fe88a04b8041c4a8be50f3c070646042c4c9b148d3b6c",
     "core/priority.md": "1f64a1e22672a57f331587828708da8d54d390e0c097c2a6cb41b5f2e2e70f40",
     "core/register.md": "a0aa37380d01c5a9e1c988e778b9f4e3e1ef30fe379b5a78323fad14b2910b36",
     "core/rhythm.md": "3412203ef28d924034f2b7095f68b78fd15d7bf776798d83edefa6815207bbb9",
-    "core/style.md": "fab2a35ef2c87ea5463cecc69349910447a1704de24b40db01ed7a6216835b66",
+    "core/style.md": "cd810e29fe85e9e7b2a862d5c2bb39bce2b02ba05b2376b93c8971691e8537bd",
     "profiles/default.md": "4e53381088d90ea8f3531d9b04115751586280b45c75a3fb94132c2035b41ac1",
     "profiles/wangchuan.md": "a4f07862f0c679fb57ab163c48151e253dd37d2e931f3795c16517e07b9617a7",
     "quality/checklist.md": "eae3bd2708e751e33fc18ce0eb43f26c9fd1f66f22c539259a4d27ef1280d43f",
@@ -23,7 +23,7 @@
     "schemas/engine.schema.json": "a81111b9e1d5331e711fe756f0e075c4ee74692a0a50baa38fefaf75c53dc331",
     "schemas/package-manifest.schema.json": "14d6942af9d200bbf32026fc6e62fb4c5945378a75007218d47f16dd7f0f30b7",
     "compiler/prompt-compiler.mjs": "038508b6c6a9f8f988281261fc88f7b3c2aae1a2cb95fe16287b322a49f8b41a",
-    "compiler/quality-check.mjs": "b0476b0998f8d1fdb2596d3be8f9d4411d09fd4b013d6abee862764b7db990f2"
+    "compiler/quality-check.mjs": "28a4ec96dddcc2072c2522690d31f05bfa85ea9238a1ae2bb0b1c3f85b0a0cc8"
   },
-  "package_hash": "e64bea6b75cd20eb285c702fcfa7510af73613e9dec2a4bde14ce2d0e90cef83"
+  "package_hash": "094200b199ba553a28c7a0140fa40b8b087ad2af3b03bd92d1cd80ac877bad62"
 }

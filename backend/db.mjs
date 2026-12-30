@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS novels (
     summary       TEXT,
     cover_path    TEXT,
     status        TEXT NOT NULL DEFAULT 'draft',
+    literary_profile TEXT,
     created_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL,
     archived_at   INTEGER
@@ -662,6 +663,12 @@ export function openDb(dbPath, { log = () => {} } = {}) {
 
 /** v1 → v5：消息状态、任务归属、Novel Studio、连贯性、Phase 4 持续成长。 */
 function migrate(db, from, log) {
+    if (from < 10) {
+        // v9→v10：小说项目 Literary Engine profile 配置列，只加列不动数据。
+        const novelCols = db.prepare("PRAGMA table_info(novels)").all().map((r) => r.name);
+        if (novelCols.length && !novelCols.includes("literary_profile")) db.exec("ALTER TABLE novels ADD COLUMN literary_profile TEXT");
+        log("[myclaw] 迁移 v9→v10：novels.literary_profile 列已就位（只加列，不动现有数据）");
+    }
     if (from < 9) {
         // v8→v9：连贯性检查/修订后台任务表，只加表不改旧数据。
         log("[myclaw] 迁移 v8→v9：连贯性任务表已就位（只加表，不动现有数据）");

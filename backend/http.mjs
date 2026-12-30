@@ -945,6 +945,15 @@ export function createHttpRoutes(svc, ctx) {
                         return send(res, 200, { report }), true;
                     } catch (e) { return fail(res, e.status || 500, e.message), true; }
                 }
+                if (m === "POST" && /^\/api\/novels\/[^/]+\/commonsense-review$/.test(p)) {
+                    const id = decodeURIComponent(p.split("/")[3]);
+                    if (!hasNovel(id)) return true;
+                    let body; try { body = await readJson(req); } catch { body = {}; }
+                    try {
+                        const report = await nv.commonsenseReview(id, body.chapter_id || null);
+                        return send(res, 200, { report }), true;
+                    } catch (e) { return fail(res, e.status || 500, e.message), true; }
+                }
                 if (m === "GET" && /^\/api\/novels\/[^/]+\/foreshadows$/.test(p)) {
                     const id = decodeURIComponent(p.split("/")[3]);
                     if (!hasNovel(id)) return true;

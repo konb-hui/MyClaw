@@ -1905,7 +1905,7 @@ export function createMemoryService({ db, ai, log = () => {}, emit = () => {}, a
             try {
                 if (chunks.length <= 1) {
                     const raw = await ai({
-                        task: "organize", outputConstraint: "按任务要求输出结构化提取结果，不编造正文没有的事实。",
+                        task: "organize", novelId: projectId, outputConstraint: "按任务要求输出结构化提取结果，不编造正文没有的事实。",
                         prompt: buildExtractionPrompt(chapter, content),
                         maxChars: 20000,
                     });
@@ -1917,7 +1917,7 @@ export function createMemoryService({ db, ai, log = () => {}, emit = () => {}, a
                         let raw;
                         try {
                             raw = await ai({
-                                task: "organize", outputConstraint: "按任务要求输出结构化提取结果，不编造正文没有的事实。",
+                                task: "organize", novelId: projectId, outputConstraint: "按任务要求输出结构化提取结果，不编造正文没有的事实。",
                             prompt: buildExtractionPrompt(chapter, chunk.text, { chunk }),
                                 maxChars: 20000,
                             });

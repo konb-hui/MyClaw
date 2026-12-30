@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import * as ns from "./novel-store.mjs";
 import { tx } from "./db.mjs";
-import { styleLocalChecks, STYLE_PROMPT, STYLE_AI_FOCUS } from "./style.mjs";
+import { styleLocalChecks, STYLE_AI_FOCUS } from "./style.mjs";
 
 const now = () => Date.now();
 const newId = () => crypto.randomUUID();
@@ -563,7 +563,6 @@ ${snippets.slice(0, 10000)}`;
         {
             stage: "AI 审查文风与表达（第三段）", progress: 78, label: "文风/表达",
             focus: STYLE_AI_FOCUS,
-            extra: STYLE_PROMPT,
         },
     ];
     const aiErrors = [];
@@ -571,7 +570,7 @@ ${snippets.slice(0, 10000)}`;
         onProgress(ph.stage, ph.progress, "模型正在返回结果，可能要等一会儿");
         try {
             const raw = await ai({
-                task: "consistency-check", outputConstraint: "只输出 JSON 数组，不解释，不修改正文。",
+                task: "consistency-check", novelId, outputConstraint: "只输出 JSON 数组，不解释，不修改正文。",
                 prompt: `你是小说连贯性审查员。只输出 JSON 数组，不要解释，不要修改正文。
 按下面四类分级检查：error（确定错误）、high_risk（高风险疑点）、needs_confirm（需要用户确认）、suggestion（普通建议）。
 ${ph.focus}
@@ -637,7 +636,7 @@ export function startConsistencyCheck(db, novelId, ai, { chapterId = null, log =
 
 /** 把检查报告里的某一条标为已忽略/已处理（open | ignored | resolved | manual）。 */
 export function markConsistencyItem(db, novelId, reportId, index, status) {
-    if (!["open", "ignored", "resolved", "manual"].includes(status)) throw Object.assign(new Error("状态不合法"), { status: 400 });
+    if (!["open", "ignored", "resolved", "manual", "confirmed"].includes(status)) throw Object.assign(new Error("状态不合法"), { status: 400 });
     const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
     if (!row) throw Object.assign(new Error("检查报告不存在"), { status: 404 });
     const items = uj(row.items, []);
@@ -692,7 +691,7 @@ export async function summarizeChapter(db, novelId, chapterId, ai) {
     const v = ch.current_version_id ? ns.getVersion(db, ch.current_version_id, novelId) : null;
     if (!v) throw Object.assign(new Error("这一章还没有正文"), { status: 404 });
     const raw = await ai({
-        task: "organize", outputConstraint: "只输出任务要求的 JSON。",
+        task: "organize", novelId, outputConstraint: "只输出任务要求的 JSON。",
         prompt: `请为下面这章小说正文生成结构化摘要，只输出 JSON：
 {"摘要":"120字以内","重要剧情事件":["..."],"新增伏笔":["..."],"时间线":["..."]}
 没有的项目给空数组。不要复制大段原文。

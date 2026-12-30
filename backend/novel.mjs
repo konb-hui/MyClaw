@@ -8,6 +8,7 @@
  * - 所有写操作在事务里落库；每次写作/修改都生成新版本，绝不覆盖原稿。
  * - 长任务可恢复：启动把卡在 running 的修改任务/章节标记回可重试状态。
  */
+import crypto from "node:crypto";
 import * as ns from "./novel-store.mjs";
 import * as nt from "./novel-tools.mjs";
 import * as nl from "./novel-learning.mjs";
@@ -15,8 +16,7 @@ import * as ng from "./novel-growth.mjs";
 import * as nm from "./novel-memory.mjs";
 import { tx } from "./db.mjs";
 import { runApiChat } from "./brain.mjs";
-import { STYLE_PROMPT } from "./style.mjs";
-import { wrapNovelAi, literaryStatus } from "./literary.mjs";
+import { wrapNovelAi, literaryStatus, resolveNovelProfile, literaryRequestRecords } from "./literary.mjs";
 
 const SYS = `你是「MyClaw 小说工作室」的创作助手。你与用户长期合作写小说：用户管创意与最终决定，你负责策划、写作、修改、研究、检查。
 严格遵守：不要替用户决定已经确认的重要设定；不确定的设定作为「候选」提出而不是直接写入；输出用中文；只输出要求的内容，不要解释你的过程。`;
@@ -49,8 +49,9 @@ export function createNovelService(svc, ctx = {}) {
     // Literary Engine：所有小说 AI 入口（含注入子模块的 ai）统一经 Prompt Compiler 组装；
     // API 与宿主注入的 ACP 通道收到同样的已组装请求。普通聊天不经此层。
     const rawAi = typeof ctx.novelAi === "function" ? ctx.novelAi : buildDefaultAi(svc, log);
-    const ai = wrapNovelAi(rawAi, { log, channel: typeof ctx.novelAi === "function" ? "acp-injected" : "api" });
-    const compareAi = typeof ctx.novelCompareAi === "function" ? wrapNovelAi(ctx.novelCompareAi, { log, channel: "compare" }) : null;
+    const resolveProfile = (novelId) => resolveNovelProfile(ns.getNovel(db, novelId));
+    const ai = wrapNovelAi(rawAi, { log, channel: typeof ctx.novelAi === "function" ? "acp-injected" : "api", resolveProfile });
+    const compareAi = typeof ctx.novelCompareAi === "function" ? wrapNovelAi(ctx.novelCompareAi, { log, channel: "compare", resolveProfile }) : null;
     const emit = (eventType, novelId, payload) => {
         try { ns.emitNovelEvent(db, novelId, eventType, payload); } catch (e) { log(`[novel] 事件落库失败 ${eventType}: ${e.message}`); }
         try { ctx.broadcast?.({ type: `novel.${eventType}`, novel_id: novelId, ...(payload || {}) }); } catch { /* 广播失败不影响落库 */ }
@@ -78,7 +79,7 @@ export function createNovelService(svc, ctx = {}) {
     const list = (userId, opts) => ns.listNovels(db, { userId, ...opts });
     const get = (id, userId) => ns.getNovel(db, id, userId);
     const create = (userId, input) => {
-        const novel = ns.createNovel(db, { userId, title: input.title, genre: input.genre, summary: input.summary });
+        const novel = ns.createNovel(db, { userId, title: input.title, genre: input.genre, summary: input.summary, literary_profile: input.literary_profile || null });
         emit("created", novel.id, { title: novel.title });
         return novel;
     };
@@ -115,7 +116,7 @@ export function createNovelService(svc, ctx = {}) {
 
 讨论：
 ${String(discussion || "").slice(0, 12000)}`;
-        const raw = await ai({ prompt, maxChars: 20000, signal, task: "organize", outputConstraint: "只输出任务要求的 JSON，不输出解释。" });
+        const raw = await ai({ prompt, maxChars: 20000, signal, task: "organize", novelId, outputConstraint: "只输出任务要求的 JSON，不输出解释。" });
         let content;
         try { content = JSON.parse(raw); } catch { content = { raw, note: "AI 未返回合法 JSON，原文保存待整理" }; }
         const b = tx(db, () => ns.addBible(db, novelId, { content, changeNote: "AI 整理讨论", source: "ai" }));
@@ -241,9 +242,7 @@ ${String(discussion || "").slice(0, 12000)}`;
             return { ok: false, task_id: task.id, task: ns.getRevisionTask(db, task.id, novelId), error: "章节不存在" };
         }
         const prompt = `请按下面的小说设定与章节大纲，写出这一章的正文。
-要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；遵守下面列出的小说 Skill 规则与去 AI 腔规则；不要复述本提示词；直接输出正文。
-
-${STYLE_PROMPT}
+要求：连贯、有画面感、符合写作风格与视角；不要违反「用户明确禁止的写作方向」；遵守下面列出的小说 Skill 规则；不要复述本提示词；直接输出正文。
 
 ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} ${ch.outline || ""}` })}
 【本章标题】${ch.title || "（无标题）"}
@@ -252,7 +251,7 @@ ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} 
 写完后，另起一段以「===AI_META===」开头，用 JSON 给出：本章摘要、新增人物或设定候选、重要剧情事件、新增伏笔、需后续回收的线索、连贯性检查。只输出正文与该段 JSON。`;
 
         try {
-            const raw = await ai({ prompt, maxChars: 30000, signal, task: "write-chapter", outputConstraint: "直接输出正文，另起一段以「===AI_META===」开头给出 JSON 元信息；不解释过程，不复述提示词。" });
+            const raw = await ai({ prompt, maxChars: 30000, signal, task: "write-chapter", novelId, outputConstraint: "直接输出正文，另起一段以「===AI_META===」开头给出 JSON 元信息；不解释过程，不复述提示词。" });
             const cut = raw.indexOf("===AI_META===");
             const content = (cut >= 0 ? raw.slice(0, cut) : raw).trim();
             if (!content) throw new Error("AI 返回的正文为空");
@@ -510,8 +509,6 @@ ${contextText(novelId, chapterId, { task: "write", taskText: `${ch.title || ""} 
 ${contextText(novelId, ch.id, { task: taskFor, taskText: `${anno.opinion || ""} ${anno.quote || ""}` })}
 【修改模式】${anno.mode}：${MODE_INSTRUCTION[anno.mode] || MODE_INSTRUCTION.custom}
 ${localRule}
-${STYLE_PROMPT}
-
 【用户意见】${anno.opinion}
 【选中的原文】
 ${anno.quote}
@@ -532,7 +529,7 @@ ${target.content.slice(0, 12000)}
         const stopHeartbeat = () => clearInterval(heartbeat);
         try {
             ns.updateRevisionTask(db, task.id, novelId, { progress: 15 });
-            const raw = await ai({ prompt, maxChars: 30000, signal, task: anno.mode === "polish" ? "polish" : "rewrite", outputConstraint: "输出修改后的完整正文（或任务要求的方案），另起一段以「===AI_META===」开头给出 JSON；局部修改时选区外逐字保留。" });
+            const raw = await ai({ prompt, maxChars: 30000, signal, task: anno.mode === "polish" ? "polish" : "rewrite", novelId, outputConstraint: "输出修改后的完整正文（或任务要求的方案），另起一段以「===AI_META===」开头给出 JSON；局部修改时选区外逐字保留。" });
             stopHeartbeat();
             ns.updateRevisionTask(db, task.id, novelId, { progress: 88 });
             const cut = raw.indexOf("===AI_META===");
@@ -617,6 +614,63 @@ ${target.content.slice(0, 12000)}
     const consistencyReports = (novelId) => nt.listConsistencyReports(db, novelId);
     const consistencyCheck = (novelId, chapterId) => nt.runConsistencyCheck(db, novelId, ai, { chapterId });
     const consistencyJobs = (novelId, limit) => nt.listConsistencyJobs(db, novelId, limit);
+
+    /**
+     * 常识与逻辑专项审查（七维）：真实业务入口。
+     * 流程：审查（读章节全文+上下文+人物/世界观）→ 列问题（落报告，status=open）
+     * → 作者逐项确认（markConsistencyItem 标 confirmed）→ 才能经 startConsistencyFix 改正式正文。
+     * 本函数绝不修改正文。
+     */
+    async function commonsenseReview(novelId, chapterId, { signal } = {}) {
+        const novel = ns.getNovel(db, novelId);
+        if (!novel) throw Object.assign(new Error("小说不存在"), { status: 404 });
+        const ch = chapterId ? ns.getChapter(db, chapterId, novelId) : null;
+        if (chapterId && !ch) throw Object.assign(new Error("章节不存在"), { status: 404 });
+        const chapters = ns.listChapters(db, novelId);
+        const target = ch || chapters.filter((c) => c.current_version_id).slice(-1)[0];
+        if (!target?.current_version_id) throw Object.assign(new Error("没有可审查的章节正文"), { status: 400 });
+        const version = ns.getVersion(db, target.current_version_id, novelId);
+        const prev = chapters.filter((c) => c.chapter_no < target.chapter_no && c.current_version_id).slice(-1)[0];
+        const prevVersion = prev ? ns.getVersion(db, prev.current_version_id, novelId) : null;
+        const prompt = `请对下面这一章做常识与逻辑专项审查，覆盖七个维度：物件、现实生活、人物行为、时间、空间、因果、人物认知。
+只审查、列问题，绝不修改正文。每个问题输出：dimension（七维之一）、location（位置）、quote（对应原文短引）、description（问题描述）、impact（可能影响）、suggestion（修改建议）、severity（error|high_risk|needs_confirm|suggestion）。
+只输出 JSON 数组，没有问题输出 []，不要解释。
+
+${contextText(novelId, target.id, { task: "commonsense-review", taskText: `${target.title || ""} ${target.outline || ""}` })}
+【上一章结尾（衔接上下文）】
+${prevVersion ? prevVersion.content.slice(-1500) : "（无）"}
+【本章标题】${target.title || "（无标题）"}
+【本章正文】
+${version.content.slice(0, 30000)}`;
+        const raw = await ai({ prompt, maxChars: 16000, signal, task: "commonsense-review", novelId,
+            outputConstraint: "只输出 JSON 数组（每项含 dimension/location/quote/description/impact/suggestion/severity），不解释，绝不修改正文。" });
+        let arr = null;
+        try { arr = JSON.parse(String(raw || "").replace(/^```(?:json)?|```$/g, "").trim()); } catch { arr = null; }
+        if (!Array.isArray(arr)) throw Object.assign(new Error("AI 审查结果不是合法 JSON，未生成报告，正文未改动"), { status: 502 });
+        const DIMS = ["物件", "现实生活", "人物行为", "时间", "空间", "因果", "人物认知"];
+        const items = arr.filter((x) => x && typeof x === "object" && x.description).map((x) => ({
+            dimension: DIMS.includes(x.dimension) ? x.dimension : "因果",
+            category: `常识·${DIMS.includes(x.dimension) ? x.dimension : "因果"}`,
+            level: ["error", "high_risk", "needs_confirm", "suggestion"].includes(x.severity) ? x.severity : "needs_confirm",
+            severity: ["error", "high_risk", "needs_confirm", "suggestion"].includes(x.severity) ? x.severity : "needs_confirm",
+            location: String(x.location || `第 ${target.chapter_no} 章`).slice(0, 160),
+            quote: String(x.quote || "").slice(0, 300),
+            description: String(x.description).slice(0, 800),
+            impact: String(x.impact || "").slice(0, 500),
+            suggestion: String(x.suggestion || "").slice(0, 800),
+            status: "open",
+        }));
+        const id = crypto.randomUUID();
+        const counts = {};
+        for (const x of items) counts[x.level] = (counts[x.level] || 0) + 1;
+        db.prepare(`INSERT INTO novel_consistency_reports (id, novel_id, chapter_id, scope, items, summary, created_at)
+                    VALUES (?, ?, ?, 'commonsense', ?, ?, ?)`)
+            .run(id, novelId, target.id, JSON.stringify(items),
+                JSON.stringify({ counts, mode: "commonsense-review", dimensions: DIMS }), Date.now());
+        emit("consistency.commonsense_reviewed", novelId, { report_id: id, chapter_id: target.id, items: items.length });
+        return { id, novel_id: novelId, chapter_id: target.id, scope: "commonsense", items,
+            summary: { counts, mode: "commonsense-review" }, created_at: Date.now() };
+    }
     const consistencyJob = (novelId, id) => nt.getConsistencyJob(db, novelId, id);
     const startConsistencyCheck = (novelId, chapterId) => nt.startConsistencyCheck(db, novelId, ai, { chapterId, log });
     const markConsistencyItem = (novelId, reportId, index, status) => nt.markConsistencyItem(db, novelId, reportId, index, status);
@@ -834,7 +888,7 @@ ${target.content.slice(0, 12000)}
 ${catalog}
 【检查项】
 ${itemLines}`;
-        const raw = await ai({ prompt, maxChars: 16000, task: "rewrite", outputConstraint: "只输出任务要求的一个 JSON 对象，不输出解释；只做最小必要修改，不改正文。" });
+        const raw = await ai({ prompt, maxChars: 16000, task: "rewrite", novelId, outputConstraint: "只输出任务要求的一个 JSON 对象，不输出解释；只做最小必要修改，不改正文。" });
         let parsed = null;
         try {
             const t = String(raw || "").replace(/^```(?:json)?\s*|\s*```$/g, "").trim();
@@ -887,7 +941,18 @@ ${itemLines}`;
     function startConsistencyFix(novelId, reportId, opts = {}) {
         const row = db.prepare("SELECT * FROM novel_consistency_reports WHERE id = ? AND novel_id = ?").get(reportId, novelId);
         if (!row) throw Object.assign(new Error("检查报告不存在"), { status: 404 });
-        const report = { id: row.id, chapter_id: row.chapter_id, items: nt.listConsistencyReports(db, novelId, 100).find((r) => r.id === row.id)?.items || [] };
+        const report = { id: row.id, chapter_id: row.chapter_id, scope: row.scope, items: nt.listConsistencyReports(db, novelId, 100).find((r) => r.id === row.id)?.items || [] };
+        // 作者确认闸：常识专项审查报告只有作者逐项标 confirmed 的条目才能进入改文流程；
+        // 未确认条目绝不自动修改正式正文。
+        if (report.scope === "commonsense") {
+            const confirmed = report.items.map((it, i) => (it.status === "confirmed" ? i : -1)).filter((i) => i >= 0);
+            const wanted = Array.isArray(opts.itemIndices) && opts.itemIndices.length ? opts.itemIndices.map(Number) : confirmed;
+            const unconfirmed = wanted.filter((i) => report.items[i]?.status !== "confirmed");
+            if (!confirmed.length || unconfirmed.length) {
+                throw Object.assign(new Error("常识审查条目须经作者逐项确认（confirmed）后才能修改正式正文，未确认条目已拒绝"), { status: 403, code: "author_confirmation_required" });
+            }
+            opts = { ...opts, itemIndices: wanted };
+        }
         const chapters = ns.listChapters(db, novelId);
         const requested = Array.isArray(opts.itemIndices) && opts.itemIndices.length
             ? opts.itemIndices.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n < report.items.length)
@@ -947,15 +1012,13 @@ ${itemLines}`;
                         const prompt = `你是小说连贯性修订编辑。下面是连贯性检查指出的问题，请据此修订这一章正文。
 要求：只针对这些问题做最小必要修改；其余剧情、人物、篇幅尽量保持原样；不要扩写无关情节；不要违反企划与人物设定；直接输出修订后的完整正文，不要解释，不要输出 JSON 或标记。
 
-${STYLE_PROMPT}
-
 ${contextText(novelId, ch.id, { task: "polish", taskText: issueLines }).slice(0, 12000)}
 【本章标题】${ch.title || "（无）"}
 【需要修订的问题】
 ${issueLines}
 【当前正文】
 ${cur.content.slice(0, 40000)}`;
-                        const raw = await ai({ prompt, maxChars: 60000, task: "rewrite", outputConstraint: "直接输出修订后的完整正文，不解释，不输出 JSON 或标记；只针对列出的问题做最小必要修改。" });
+                        const raw = await ai({ prompt, maxChars: 60000, task: "rewrite", novelId, outputConstraint: "直接输出修订后的完整正文，不解释，不输出 JSON 或标记；只针对列出的问题做最小必要修改。" });
                         let content = String(raw || "").trim();
                         const metaCut = content.indexOf("===AI_META===");
                         if (metaCut >= 0) content = content.slice(0, metaCut).trim();
@@ -1108,7 +1171,7 @@ ${cur.content.slice(0, 40000)}`;
         versions, version, restoreVersion, writeChapter, startWriteChapter,
         annotations, annotation, createAnnotation, updateAnnotation, deleteAnnotation, applyAnnotation, reviewAnnotation,
         skills, recommendedSkills, installSkill, toggleSkill, uninstallSkill, upgradeSkill,
-        consistencyReports, consistencyCheck,
+        consistencyReports, consistencyCheck, commonsenseReview, literaryRequestRecords,
         consistencyJobs, consistencyJob, startConsistencyCheck, markConsistencyItem, deleteConsistencyItem, startConsistencyFix,
         foreshadows, addForeshadow, setForeshadowStatus,
         timeline, addTimelineEvent, summarize,

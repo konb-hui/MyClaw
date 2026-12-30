@@ -131,7 +131,7 @@ export async function evaluateChapterQuality(db, novelId, chapterId, ai) {
     let assessment = base, mode = "local";
     try {
         const raw = await ai({
-            task: "logic-review", outputConstraint: "只输出任务要求的一个 JSON 对象；只评估，不改写正文。",
+            task: "logic-review", novelId, outputConstraint: "只输出任务要求的一个 JSON 对象；只评估，不改写正文。",
             prompt: `你是小说写作质量评估员。只评估、不改写正文。请结合下列客观指标，输出一个 JSON 对象，不要输出其他内容：
 {"overall":1到5的整数,"dimensions":{"情节推进":1到5,"人物塑造":1到5,"节奏控制":1到5,"语言表达":1到5,"阅读体验":1到5},"issues":["具体问题，最多5条"],"suggestions":["可执行建议，最多5条"]}
 要求：具体问题须指出文中依据，不许泛泛而谈；不要复制大段原文，每条引用不超过 30 字。
@@ -255,7 +255,7 @@ export async function compareModels(db, novelId, input, ai, compareAi = null) {
     for (const model of models) {
         let content = null, error = null;
         try {
-            const out = await runner({ model, prompt, maxChars: 6000, task: "write-chapter" });
+            const out = await runner({ model, prompt, maxChars: 6000, task: "write-chapter", novelId });
             content = String(out || "").trim();
             if (!content) error = "模型没有返回内容";
         } catch (e) { error = String(e?.message || e).slice(0, 400); }
@@ -311,7 +311,7 @@ export async function runDreaming(db, novelId, ai) {
     let suggestions = [], summary = "", mode = "local";
     try {
         const raw = await ai({
-            task: "plot", outputConstraint: "只输出 JSON 对象，只读归纳，不改任何正文或设定。",
+            task: "plot", novelId, outputConstraint: "只输出 JSON 对象，只读归纳，不改任何正文或设定。",
             prompt: `你是小说工作室的后台整理助手（Dreaming）。只做只读归纳，输出 JSON 对象，不要改任何正文或设定：
 {"summary":"一段话概括这段时间的创作状态","suggestions":[{"kind":"quality|learning|consistency|skill","content":"候选建议，须可由用户批准后才执行","reason":"依据"}]}
 要求：最多 5 条建议；每条必须写明依据；不许把一次意见升成永久规则，不许建议自动覆盖正文或核心 Skill。

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { styleLocalChecks, STYLE_PROMPT, STYLE_CHECKLIST } from "./style.mjs";
+import { styleLocalChecks, STYLE_CHECKLIST } from "./style.mjs";
+import * as styleModule from "./style.mjs";
 
 assert.equal(STYLE_CHECKLIST.length, 30);
-assert.ok(STYLE_PROMPT.includes("不写解释型旁白"));
-assert.match(STYLE_PROMPT, /去 AI 腔写作规则/);
+assert.equal(styleModule.STYLE_PROMPT, undefined, "旧 STYLE_PROMPT 已删除，规则统一由 Literary Engine 组装");
 
 const dirty = `他嘴角勾起一抹笑，深吸一口气。
 不是他不想走，而是腿软了。不是他怕黑，而是灯灭了。

@@ -15,12 +15,12 @@ const uj = (v) => {
 
 /* ───────────── 小说 ───────────── */
 
-export function createNovel(db, { userId = "owner", title, genre = null, summary = null }) {
+export function createNovel(db, { userId = "owner", title, genre = null, summary = null, literary_profile = null }) {
     const id = newId();
     const at = now();
-    db.prepare(`INSERT INTO novels (id, user_id, title, genre, summary, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`)
-        .run(id, userId, String(title || "未命名小说").slice(0, 120), genre, summary, at, at);
+    db.prepare(`INSERT INTO novels (id, user_id, title, genre, summary, literary_profile, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, userId, String(title || "未命名小说").slice(0, 120), genre, summary, literary_profile, at, at);
     return getNovel(db, id, userId);
 }
 
@@ -50,7 +50,7 @@ export function updateNovel(db, id, userId, patch) {
     if (!cur) return null;
     const fields = [];
     const args = [];
-    for (const k of ["title", "genre", "summary", "cover_path", "status"]) {
+    for (const k of ["title", "genre", "summary", "cover_path", "status", "literary_profile"]) {
         if (patch[k] !== undefined) { fields.push(`${k} = ?`); args.push(patch[k]); }
     }
     if (fields.length) {
@@ -82,7 +82,7 @@ export function deleteNovel(db, id, userId) {
 function rowToNovel(r) {
     return {
         id: r.id, user_id: r.user_id, title: r.title, genre: r.genre, summary: r.summary,
-        cover_path: r.cover_path, status: r.status,
+        cover_path: r.cover_path, status: r.status, literary_profile: r.literary_profile ?? null,
         chapter_count: r.chapter_count ?? 0, done_count: r.done_count ?? 0,
         created_at: r.created_at, updated_at: r.updated_at, archived_at: r.archived_at,
     };
